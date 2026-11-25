@@ -36,7 +36,7 @@ pub(crate) fn free_bus_name(session: &soundcraft_model::Session) -> String {
     let taken = |name: &str| {
         session.busses.iter().any(|bus| bus.name.eq_ignore_ascii_case(name))
             || session.track_by_name(name).is_some()
-            || session.inputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
+            || session.find_input(name).is_some()
             || session.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
     };
     (session.busses.len() + 1..).map(|n| format!("Bus {n}")).find(|name| !taken(name)).unwrap_or_else(|| "Bus".into())
@@ -106,7 +106,7 @@ pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     } else if track.mixer.input == Route::None {
         crate::localization::text("no input").to_string()
     } else if let Route::Input(name) = &track.mixer.input
-        && !app.engine.session().inputs.iter().any(|path| path.name.eq_ignore_ascii_case(name) && path.format == track.format)
+        && app.engine.session().find_input(name).is_none_or(|path| path.format() != track.format)
     {
         format!("{name} ({})", crate::localization::text("Unavailable"))
     } else {
@@ -183,13 +183,15 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         let session = app.engine.session();
         let track = session.track(id);
         if let Some(track) = track.filter(|track| track.kind == soundcraft_model::TrackKind::Audio) {
+            // Paths and sub-paths of the track's format whose channels the device has.
+            let fits = |path: &soundcraft_model::InputRoute<'_>| {
+                channels == 0 || (0..path.format().channels()).all(|k| path.channel(k).is_some_and(|c| c < channels))
+            };
             fixed.extend(
-                session
-                    .inputs
-                    .iter()
-                    .filter(|path| path.format == track.format)
-                    .filter(|path| channels == 0 || usize::from(path.first_channel) + path.format.channels() <= channels)
-                    .map(|path| (path.name.clone(), path.name.clone())),
+                soundcraft_model::input_routes(session)
+                    .filter(|path| path.format() == track.format)
+                    .filter(fits)
+                    .map(|path| (path.name().to_string(), path.name().to_string())),
             );
         }
         let width = track.map_or(1, |track| track.channels().max(1));
@@ -313,6 +315,37 @@ mod tests {
         for listed in ["In 1", "In 2", "In 3"] {
             assert!(h.query_by_label(listed).is_some(), "{listed} is listed for a mono track");
         }
+    }
+
+    #[test]
+    fn a_mono_track_lists_the_sub_path_of_a_stereo_input() {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"format": "mono", "name": "Vox"})).unwrap();
+        engine.execute("setup.io", &json!({"action": "create_input", "name": "Pair", "format": "stereo", "channels": [17, 14]})).unwrap();
+        engine.execute("setup.io", &json!({"action": "create_subpath", "parent": "Pair", "name": "Pair R", "channels": [1]})).unwrap();
+        let id = engine.session().tracks[0].id;
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(egui::vec2(360.0, 290.0)).with_max_steps(32).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                if !ready {
+                    crate::fonts::install(ui.ctx(), true);
+                    crate::theme::apply(ui.ctx(), false);
+                    ready = true;
+                }
+                let button = ui.button("Choose input");
+                egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| route_menu(app, ui, id, true, 30));
+            },
+            SoundApp::new(engine, None, Services::default()),
+        );
+        h.run();
+        h.get_by_label("Choose input").click();
+        h.run();
+        // The stereo path does not fit the mono track; its right side does.
+        assert!(h.query_by_label("Pair").is_none());
+        h.get_by_label("Pair R").click();
+        h.run();
+        assert_eq!(h.state().engine.session().track(id).unwrap().mixer.input, super::Route::Input("Pair R".into()));
+        assert_eq!(input_name(h.state(), h.state().engine.session().track(id).unwrap()), "Pair R");
     }
 
     #[test]

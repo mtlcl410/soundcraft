@@ -1112,11 +1112,11 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std:
         .iter()
         .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
         .map(|t| {
-            let first = soundcraft_model::hardware_input_start(s, t, input_channels).ok_or_else(|| {
+            let input = soundcraft_model::hardware_input(s, t, input_channels).ok_or_else(|| {
                 if let soundcraft_model::Route::Input(name) = &t.mixer.input {
-                    let reason = match s.inputs.iter().find(|input| input.name.eq_ignore_ascii_case(name)) {
+                    let reason = match s.find_input(name) {
                         None => "the path is missing",
-                        Some(path) if path.format != t.format => "the path format differs from the track",
+                        Some(path) if path.format() != t.format => "the path format differs from the track",
                         Some(_) => "the path is outside the device range",
                     };
                     format!("{}: input path `{name}` is unavailable ({reason})", t.name)
@@ -1127,7 +1127,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std:
             let inputs = if t.mixer.input == soundcraft_model::Route::None {
                 vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
             } else {
-                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+                (0..t.channels()).filter_map(|k| input.channel(k)).collect()
             };
             let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
             let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));

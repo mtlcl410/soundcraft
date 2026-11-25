@@ -1476,7 +1476,7 @@ fn a_track_with_no_input_monitors_nothing() {
 #[test]
 fn monitor_follows_named_hardware_path_and_silences_unavailable_routes() {
     let (mut s, t) = session_with_dc(0.5, 4800);
-    s.inputs.push(soundcraft_model::InputPath { name: "Last".into(), first_channel: 63, format: ChannelFormat::Mono });
+    s.inputs.push(soundcraft_model::InputPath::new("Last", 63, ChannelFormat::Mono));
     let track = s.track_mut(t).unwrap();
     track.mixer.input_monitor = true;
     track.mixer.input = Route::Input("Last".into());
@@ -1489,6 +1489,39 @@ fn monitor_follows_named_hardware_path_and_silences_unavailable_routes() {
     eng.input.pop();
     eng.render(&s, 512, 512, &mut out);
     assert_eq!(out[0][100], 0.0);
+}
+
+#[test]
+fn monitor_follows_listed_channels_and_sub_paths() {
+    let mut s = Session::default();
+    let stereo = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let mono = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    // A stereo path on hardware channels 7 (left) and 2 (right), and its right side as a sub-path.
+    let mut path = soundcraft_model::InputPath::new("Pair", 7, ChannelFormat::Stereo);
+    path.channels = vec![7, 2];
+    path.subpaths.push(soundcraft_model::InputSubpath { name: "Pair R".into(), format: ChannelFormat::Mono, channels: vec![1] });
+    s.inputs.push(path);
+    for (id, route) in [(stereo, "Pair"), (mono, "Pair R")] {
+        let track = s.track_mut(id).unwrap();
+        track.mixer.input_monitor = true;
+        track.mixer.input = Route::Input(route.into());
+    }
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    eng.input = vec![vec![0.0; 512]; 8];
+    eng.input[7].fill(0.5);
+    eng.input[2].fill(0.25);
+    let mut out = vec![vec![0.0; 512]; 2];
+    // The stereo track alone: channel 7 on the left, channel 2 on the right.
+    s.track_mut(mono).unwrap().mixer.mute = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!((out[0][100] - 0.5).abs() < 1e-3 && (out[1][100] - 0.25).abs() < 1e-3, "{} {}", out[0][100], out[1][100]);
+    // The sub-path alone: channel 2 only, centred.
+    s.track_mut(mono).unwrap().mixer.mute = false;
+    s.track_mut(stereo).unwrap().mixer.mute = true;
+    eng.render(&s, 512, 512, &mut out);
+    let centred = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!((out[0][100] - centred).abs() < 1e-3 && (out[1][100] - centred).abs() < 1e-3, "{} {}", out[0][100], out[1][100]);
 }
 
 #[test]

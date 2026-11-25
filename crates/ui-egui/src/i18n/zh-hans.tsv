@@ -1427,6 +1427,12 @@ automation	trim	微调
 	New Output	新建输出
 	Restore the default output paths of the current device	恢复当前设备的默认输出路径
 	First channel	起始通道
+	Hardware channels	硬件通道
+	Hardware channels of {name}	{name} 的硬件通道
+	New Sub-Path	新建子路径
+	Sub-path name	子路径名称
+	Channels of {path} in {name}	{name} 使用的 {path} 通道
+	Type channel numbers, such as 5, 7	请输入通道编号，例如 5, 7
 	Output path name	输出路径名称
 	Default paths	默认路径
 	Mono: In 1 to In {n}	单声道：输入 1 至输入 {n}

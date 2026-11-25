@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_input|set_input|rename_input|delete_input|create_output|set_output|rename_output|delete_output|default_inputs|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)}",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_input|set_input|rename_input|delete_input|create_subpath|create_output|set_output|rename_output|delete_output|default_inputs|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: [hardware channel per path channel, 0-based] (inputs) or [path channel per sub-path channel] (create_subpath; set_input on a sub-path) or device outputs (default_outputs), parent?: path name (create_subpath; format defaults to mono)}",
             always,
             io_setup
         ),
@@ -326,7 +326,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let s = e.session_mut();
     match action {
-        "create_input" | "set_input" | "rename_input" | "delete_input" => {
+        "create_input" | "set_input" | "rename_input" | "delete_input" | "create_subpath" => {
             edit_input_path(s, p, action, &name, new_name, format)?;
         }
         "create_bus" => {
@@ -405,69 +405,188 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(io_state(s))
 }
 
+/// Every path and sub-path name, for the checks that keep them one namespace.
+fn input_names(s: &Session) -> impl Iterator<Item = &str> {
+    s.inputs.iter().flat_map(|path| std::iter::once(path.name.as_str()).chain(path.subpaths.iter().map(|sub| sub.name.as_str())))
+}
+
+/// `proposed` may name a path or sub-path: not reserved for routing, not taken (except by the
+/// route being renamed, `current`), and not still named by a track whose path was deleted.
+fn check_input_name(s: &Session, proposed: &str, current: Option<&str>) -> Result<()> {
+    let id = "setup.io";
+    let lower = proposed.to_ascii_lowercase();
+    if proposed.chars().count() > soundcraft_model::MAX_NAME_CHARS
+        || matches!(lower.as_str(), "none" | "no input" | "no output" | "main" | "master" | "out 1-2")
+        || lower.starts_with("in ")
+    {
+        return Err(bad(id, "choose a distinct input path name"));
+    }
+    let renaming_itself = current.is_some_and(|c| c.eq_ignore_ascii_case(proposed));
+    if !renaming_itself && input_names(s).any(|n| n.eq_ignore_ascii_case(proposed)) {
+        return Err(bad(id, format!("an input named `{proposed}` exists")));
+    }
+    check_name_free_of_busses(s, proposed)?;
+    if !renaming_itself && s.tracks.iter().any(|track| matches!(&track.mixer.input, Route::Input(path) if path.eq_ignore_ascii_case(proposed))) {
+        return Err(bad(id, format!("tracks still refer to the unavailable input `{proposed}`; change their inputs first")));
+    }
+    Ok(())
+}
+
+fn tracks_use(s: &Session, name: &str) -> bool {
+    s.tracks.iter().any(|track| matches!(&track.mixer.input, Route::Input(path) if path.eq_ignore_ascii_case(name)))
+}
+
 fn edit_input_path(s: &mut Session, p: &Value, action: &str, name: &str, new_name: Option<String>, format: ChannelFormat) -> Result<()> {
     let id = "setup.io";
-    let index = s.inputs.iter().position(|path| path.name.eq_ignore_ascii_case(name));
-    if action == "rename_input" || action == "create_input" {
-        let proposed = if action == "create_input" { name } else { new_name.as_deref().ok_or_else(|| bad(id, "`new_name` required"))? };
-        if proposed.chars().count() > soundcraft_model::MAX_NAME_CHARS
-            || matches!(proposed.to_ascii_lowercase().as_str(), "none" | "no input" | "no output" | "main" | "master" | "out 1-2")
-            || proposed.to_ascii_lowercase().starts_with("in ")
-        {
-            return Err(bad(id, "choose a distinct input path name"));
-        }
-        if s.inputs.iter().enumerate().any(|(i, path)| (action == "create_input" || Some(i) != index) && path.name.eq_ignore_ascii_case(proposed)) {
-            return Err(bad(id, format!("an input named `{proposed}` exists")));
-        }
-        check_name_free_of_busses(s, proposed)?;
-        if index.is_none_or(|current| !s.inputs[current].name.eq_ignore_ascii_case(proposed))
-            && s.tracks.iter().any(|track| matches!(&track.mixer.input, Route::Input(path) if path.eq_ignore_ascii_case(proposed)))
-        {
-            return Err(bad(id, format!("tracks still refer to the unavailable input `{proposed}`; change their inputs first")));
-        }
-    }
-    if action == "create_input" {
-        let first_channel = input_channel(p, 0, format)?;
-        s.inputs.push(InputPath { name: name.into(), first_channel, format });
-        return Ok(());
-    }
-    let index = index.ok_or_else(|| bad(id, format!("no input `{name}`")))?;
+    let format_given = p.get("format").is_some();
     match action {
-        "set_input" => {
-            let input = &s.inputs[index];
-            let format = if p.get("format").is_some() { format } else { input.format };
-            if format != input.format
-                && s.tracks.iter().any(|track| matches!(&track.mixer.input, Route::Input(path) if path.eq_ignore_ascii_case(&input.name)))
-            {
-                return Err(bad(id, "tracks use this input; change their inputs first to change its format"));
+        "create_input" => {
+            check_input_name(s, name, None)?;
+            let mut path = InputPath::new(name, input_channel(p, 0, format)?, format);
+            if let Some(channels) = hardware_channels(p, format)? {
+                path.first_channel = channels[0];
+                path.channels = channels;
             }
-            let input = &mut s.inputs[index];
-            input.first_channel = input_channel(p, input.first_channel, format)?;
-            input.format = format;
+            s.inputs.push(path);
+        }
+        "create_subpath" => {
+            let parent = str_param(p, "parent").ok_or_else(|| bad(id, "`parent` required"))?;
+            check_input_name(s, name, None)?;
+            let index =
+                s.inputs.iter().position(|path| path.name.eq_ignore_ascii_case(parent)).ok_or_else(|| bad(id, format!("no input `{parent}`")))?;
+            let format = if format_given { format } else { ChannelFormat::Mono };
+            let channels = subpath_channels(p, format, s.inputs[index].format)?;
+            s.inputs[index].subpaths.push(soundcraft_model::InputSubpath { name: name.into(), format, channels });
         }
         "rename_input" => {
             let to = new_name.ok_or_else(|| bad(id, "`new_name` required"))?;
-            let input = s.inputs.get_mut(index).ok_or_else(|| bad(id, "input path is missing"))?;
-            let old = std::mem::replace(&mut input.name, to.clone());
+            let old = s.find_input(name).map(|route| route.name().to_string()).ok_or_else(|| bad(id, format!("no input `{name}`")))?;
+            check_input_name(s, &to, Some(&old))?;
+            for path in &mut s.inputs {
+                if path.name.eq_ignore_ascii_case(&old) {
+                    path.name.clone_from(&to);
+                }
+                for sub in &mut path.subpaths {
+                    if sub.name.eq_ignore_ascii_case(&old) {
+                        sub.name.clone_from(&to);
+                    }
+                }
+            }
             for track in &mut s.tracks {
                 if matches!(&track.mixer.input, Route::Input(path) if path.eq_ignore_ascii_case(&old)) {
                     track.mixer.input = Route::Input(to.clone());
                 }
             }
         }
-        // As Pro Tools does (Reference Guide, "Deleting Paths", printed p. 85), the tracks on the
-        // path are reset to No Input. A track that still names a missing path (an older session)
-        // keeps it unavailable; creation and rename refuse that name while it is referenced.
+        "set_input" => {
+            let index = s.inputs.iter().position(|path| path.name.eq_ignore_ascii_case(name));
+            let Some(index) = index else {
+                return set_subpath(s, p, name, format_given.then_some(format));
+            };
+            let input = &s.inputs[index];
+            let format = if format_given { format } else { input.format };
+            if format != input.format && tracks_use(s, &input.name) {
+                return Err(bad(id, "tracks use this input; change their inputs first to change its format"));
+            }
+            if let Some(sub) = input.subpaths.iter().find(|sub| sub.channels.iter().any(|&at| usize::from(at) >= format.channels())) {
+                return Err(bad(id, format!("sub-path `{}` needs more channels; change or delete it first", sub.name)));
+            }
+            let listed = hardware_channels(p, format)?;
+            let input = &mut s.inputs[index];
+            match listed {
+                Some(channels) => {
+                    input.first_channel = channels[0];
+                    input.channels = channels;
+                }
+                // A first channel alone, or a new width, makes the path consecutive again.
+                None if p.get("first_channel").is_some() || format != input.format => {
+                    input.first_channel = input_channel(p, input.first_channel, format)?;
+                    input.channels.clear();
+                }
+                None => {}
+            }
+            input.format = format;
+        }
+        // Delete a path (with its sub-paths) or a sub-path. The tracks on any deleted route are
+        // reset to No Input. A track that still names a missing path (an older session) keeps it
+        // unavailable; creation and rename refuse that name while it is referenced.
         _ => {
-            let path = s.inputs.remove(index);
+            let gone: Vec<String> = if let Some(index) = s.inputs.iter().position(|path| path.name.eq_ignore_ascii_case(name)) {
+                let path = s.inputs.remove(index);
+                std::iter::once(path.name).chain(path.subpaths.into_iter().map(|sub| sub.name)).collect()
+            } else {
+                let path = s.inputs.iter_mut().find(|path| path.subpaths.iter().any(|sub| sub.name.eq_ignore_ascii_case(name)));
+                let path = path.ok_or_else(|| bad(id, format!("no input `{name}`")))?;
+                path.subpaths.retain(|sub| !sub.name.eq_ignore_ascii_case(name));
+                vec![name.to_string()]
+            };
             for track in &mut s.tracks {
-                if matches!(&track.mixer.input, Route::Input(name) if name.eq_ignore_ascii_case(&path.name)) {
+                if matches!(&track.mixer.input, Route::Input(route) if gone.iter().any(|g| g.eq_ignore_ascii_case(route))) {
                     track.mixer.input = Route::None;
                 }
             }
         }
     }
     Ok(())
+}
+
+fn set_subpath(s: &mut Session, p: &Value, name: &str, format: Option<ChannelFormat>) -> Result<()> {
+    let id = "setup.io";
+    let used = tracks_use(s, name);
+    let path = s.inputs.iter_mut().find(|path| path.subpaths.iter().any(|sub| sub.name.eq_ignore_ascii_case(name)));
+    let path = path.ok_or_else(|| bad(id, format!("no input `{name}`")))?;
+    let parent = path.format;
+    let Some(sub) = path.subpaths.iter_mut().find(|sub| sub.name.eq_ignore_ascii_case(name)) else {
+        return Err(bad(id, format!("no input `{name}`")));
+    };
+    let format = format.unwrap_or(sub.format);
+    if format != sub.format && used {
+        return Err(bad(id, "tracks use this input; change their inputs first to change its format"));
+    }
+    if p.get("channels").is_some() || format != sub.format {
+        sub.channels = subpath_channels(p, format, parent)?;
+    }
+    sub.format = format;
+    Ok(())
+}
+
+/// The `channels` parameter of a path: one hardware channel (0-based) per channel of `format`,
+/// each once, within the supported range. `None` when absent.
+fn hardware_channels(p: &Value, format: ChannelFormat) -> Result<Option<Vec<u16>>> {
+    let Some(list) = p.get("channels") else { return Ok(None) };
+    let channels = u16_list(list, soundcraft_mix::MAX_HARDWARE_CHANNELS)?;
+    if channels.len() != format.channels() || !distinct(&channels) {
+        return Err(bad("setup.io", format!("`channels` needs {} different hardware channels", format.channels())));
+    }
+    Ok(Some(channels))
+}
+
+/// The `channels` parameter of a sub-path: which of the parent's channels (0-based positions) it
+/// takes, one per channel of `format`. Without it, the parent's first channels in order.
+fn subpath_channels(p: &Value, format: ChannelFormat, parent: ChannelFormat) -> Result<Vec<u16>> {
+    let width = format.channels();
+    let channels = match p.get("channels") {
+        Some(list) => u16_list(list, parent.channels())?,
+        None => (0..width).filter_map(|k| u16::try_from(k).ok()).collect(),
+    };
+    if channels.len() != width || !distinct(&channels) || channels.iter().any(|&at| usize::from(at) >= parent.channels()) {
+        return Err(bad(
+            "setup.io",
+            format!("a {width}-channel sub-path takes {width} different channels of its {}-channel path", parent.channels()),
+        ));
+    }
+    Ok(channels)
+}
+
+fn u16_list(list: &Value, below: usize) -> Result<Vec<u16>> {
+    let bad_list = || bad("setup.io", format!("`channels` is a list of channel numbers from 0 to {}", below.saturating_sub(1)));
+    let items = list.as_array().ok_or_else(bad_list)?;
+    items.iter().map(|v| v.as_u64().filter(|&n| (n as usize) < below).and_then(|n| u16::try_from(n).ok()).ok_or_else(bad_list)).collect()
+}
+
+fn distinct(values: &[u16]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    values.iter().all(|v| seen.insert(*v))
 }
 
 fn input_channel(p: &Value, default: u16, format: ChannelFormat) -> Result<u16> {
@@ -482,30 +601,45 @@ fn input_channel(p: &Value, default: u16, format: ChannelFormat) -> Result<u16> 
     Ok(first as u16)
 }
 
-/// The Input page's Default, as in Pro Tools (Reference Guide, "Restoring Default Paths and Path
-/// Names", printed p. 82–83): delete the input paths no track uses, and give a path in use that
+/// The Input page's Default: delete the input paths no track uses, and give a path in use that
 /// sits where a default path does its default name back. The default paths are the numbered inputs
-/// every device offers (stereo pairs In 1-2, In 3-4 … and mono In 1 … In N), so its tracks move to
-/// that numbered input, on the same channels, and the path goes. A path in use with no default
-/// name (a pair off the defaults, or a wider path) stays.
+/// every device offers (stereo pairs In 1-2, In 3-4 … and mono In 1 … In N), so the tracks on the
+/// path or on one of its sub-paths move to that numbered input, on the same channels, and the path
+/// goes. A path with a route in use that has no default name (a pair off the defaults, listed
+/// channels out of order, or a wider route) stays, with its sub-paths.
 fn default_inputs(s: &mut Session) {
+    let routes: Vec<(String, Option<String>)> = soundcraft_model::input_routes(s)
+        .map(|route| {
+            let channels: Vec<usize> = (0..route.format().channels()).filter_map(|k| route.channel(k)).collect();
+            let default = match channels.as_slice() {
+                [c] => Some(format!("In {}", c + 1)),
+                [l, r] if l % 2 == 0 && *r == l + 1 => Some(format!("In {}-{}", l + 1, r + 1)),
+                _ => None,
+            };
+            (route.name().to_string(), default)
+        })
+        .collect();
+    let default_of = |name: &str| routes.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).and_then(|(_, d)| d.clone());
     for path in std::mem::take(&mut s.inputs) {
-        let uses = |route: &Route| matches!(route, Route::Input(name) if name.eq_ignore_ascii_case(&path.name));
-        if !s.tracks.iter().any(|t| uses(&t.mixer.input)) {
+        let names: Vec<&str> = std::iter::once(path.name.as_str()).chain(path.subpaths.iter().map(|sub| sub.name.as_str())).collect();
+        let used: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| s.tracks.iter().any(|t| matches!(&t.mixer.input, Route::Input(r) if r.eq_ignore_ascii_case(n))))
+            .collect();
+        if used.is_empty() {
             continue;
         }
-        let first = usize::from(path.first_channel);
-        let default = match path.format.channels() {
-            1 => Some(format!("In {}", first + 1)),
-            2 if first % 2 == 0 => Some(format!("In {}-{}", first + 1, first + 2)),
-            _ => None,
-        };
-        let Some(default) = default else {
+        if used.iter().any(|n| default_of(n).is_none()) {
             s.inputs.push(path);
             continue;
-        };
-        for t in s.tracks.iter_mut().filter(|t| uses(&t.mixer.input)) {
-            t.mixer.input = Route::Hardware(default.clone());
+        }
+        for t in &mut s.tracks {
+            if let Route::Input(r) = &t.mixer.input
+                && let Some(default) = used.iter().find(|n| n.eq_ignore_ascii_case(r)).and_then(|n| default_of(n))
+            {
+                t.mixer.input = Route::Hardware(default);
+            }
         }
     }
 }
@@ -589,10 +723,10 @@ fn check_name_free_of_outputs(s: &Session, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A track input names a bus or an input path (`track.input`), so a bus never takes an input
-/// path's name.
+/// A track input names a bus or an input path or sub-path (`track.input`), so a bus never takes
+/// one of their names.
 fn check_name_free_of_inputs(s: &Session, name: &str) -> Result<()> {
-    if s.inputs.iter().any(|path| path.name.eq_ignore_ascii_case(name)) {
+    if input_names(s).any(|n| n.eq_ignore_ascii_case(name)) {
         return Err(bad("setup.io", format!("an input named `{name}` exists")));
     }
     Ok(())
@@ -820,15 +954,24 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         };
         tr.mixer.input = if let Route::Input(name) = &tr.mixer.input {
-            let local = s.inputs.iter().find(|input| input.name.eq_ignore_ascii_case(name));
-            let donor = other.inputs.iter().find(|input| input.name.eq_ignore_ascii_case(name));
+            // The same route here: same format on the same hardware channels.
+            let same = |a: &soundcraft_model::InputRoute<'_>, b: &soundcraft_model::InputRoute<'_>| {
+                a.format() == b.format() && (0..a.format().channels()).all(|k| a.channel(k) == b.channel(k))
+            };
+            let local = s.find_input(name).map(|l| (l.name().to_string(), other.find_input(name).is_some_and(|d| same(&l, &d))));
+            let donor = other.find_input(name);
             match (local, donor) {
-                (Some(local), Some(donor)) if local.format == donor.format && local.first_channel == donor.first_channel => {
-                    Route::Input(local.name.clone())
-                }
-                (None, Some(donor)) if donor.format == tr.format => {
-                    s.inputs.push(donor.clone());
-                    Route::Input(donor.name.clone())
+                (Some((local, true)), _) => Route::Input(local),
+                // Bring the donor's whole path along, unless one of its names is taken here.
+                (None, Some(donor))
+                    if donor.format() == tr.format
+                        && std::iter::once(&donor.path.name)
+                            .chain(donor.path.subpaths.iter().map(|sub| &sub.name))
+                            .all(|n| s.find_input(n).is_none()) =>
+                {
+                    let route = donor.name().to_string();
+                    s.inputs.push(donor.path.clone());
+                    Route::Input(route)
                 }
                 _ => {
                     missing.push(format!("{}: input path `{name}` is unavailable or different in this session", tr.name));
@@ -946,6 +1089,94 @@ mod tests {
         assert_eq!(input(&e, "Keys"), Route::Input("PC1X".into()));
         assert_eq!(e.session().inputs.len(), 1);
     }
+    #[test]
+    fn a_path_on_listed_channels_and_its_sub_path_record_those_channels() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name":"Pair","format":"stereo"})).unwrap();
+        e.execute("track.new", &json!({"name":"Side","format":"mono"})).unwrap();
+        // ADAT 4 on the left, ADAT 1 on the right (hardware channels 17 and 14 of an RME UFX).
+        e.execute("setup.io", &json!({"action":"create_input","name":"ADAT 4+1","format":"stereo","channels":[17, 14]})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"ADAT 4+1","name":"ADAT 1 only","channels":[1]})).unwrap();
+        e.execute("track.input", &json!({"track":"Pair","input":"adat 4+1"})).unwrap();
+        e.execute("track.input", &json!({"track":"Side","input":"ADAT 1 ONLY"})).unwrap();
+        assert_eq!(e.session().track_by_name("Side").unwrap().mixer.input, Route::Input("ADAT 1 only".into()));
+        e.execute("mix.record_arm", &json!({"tracks":["Pair","Side"],"value":true})).unwrap();
+        let dir = std::env::temp_dir().join(format!("sc-listed-input-{}", std::process::id()));
+        let takes = crate::io::plan_takes(&e, &dir, 30).unwrap();
+        let channels: Vec<_> = takes.iter().map(|take| take.1.clone()).collect();
+        assert_eq!(channels, [vec![17, 14], vec![14]]);
+        // A device without channel 17 cannot record the pair; the sub-path on channel 14 still fits.
+        assert!(crate::io::plan_takes(&e, &dir, 16).unwrap_err().contains("Pair"));
+        // The path's first channel follows its list, for readers that only know consecutive paths.
+        assert_eq!(e.session().inputs[0].first_channel, 17);
+    }
+
+    #[test]
+    fn sub_paths_share_names_with_paths_and_follow_renames() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name":"Vox","format":"mono"})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_input","name":"Booth","format":"stereo","first_channel":4})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"Booth","name":"Booth L"})).unwrap();
+        // The name space is shared: no path may take a sub-path's name, nor the other way round.
+        assert!(e.execute("setup.io", &json!({"action":"create_input","name":"booth l","format":"mono"})).is_err());
+        assert!(e.execute("setup.io", &json!({"action":"create_subpath","parent":"Booth","name":"BOOTH"})).is_err());
+        // A sub-path takes distinct channels of its path, within the path's width.
+        assert!(e.execute("setup.io", &json!({"action":"create_subpath","parent":"Booth","name":"Far","channels":[2]})).is_err());
+        assert!(
+            e.execute("setup.io", &json!({"action":"create_subpath","parent":"Booth","name":"Both","format":"stereo","channels":[1, 1]})).is_err()
+        );
+        e.execute("track.input", &json!({"track":"Vox","input":"Booth L"})).unwrap();
+        e.execute("setup.io", &json!({"action":"rename_input","name":"Booth L","new_name":"Talkback"})).unwrap();
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::Input("Talkback".into()));
+        // Moving the parent moves the sub-path with it.
+        e.execute("setup.io", &json!({"action":"set_input","name":"Booth","channels":[9, 3]})).unwrap();
+        assert_eq!(e.session().find_input("talkback").unwrap().channel(0), Some(9));
+        e.execute("setup.io", &json!({"action":"set_input","name":"Talkback","channels":[1]})).unwrap();
+        assert_eq!(e.session().find_input("talkback").unwrap().channel(0), Some(3));
+        // The parent cannot narrow under its sub-path, and the sub-path's format is held by its track.
+        assert!(e.execute("setup.io", &json!({"action":"set_input","name":"Booth","format":"mono"})).is_err());
+        assert!(e.execute("setup.io", &json!({"action":"set_input","name":"Talkback","format":"stereo","channels":[0, 1]})).is_err());
+        // Deleting the sub-path resets its track to No Input, as deleting a path does.
+        e.execute("setup.io", &json!({"action":"delete_input","name":"Talkback"})).unwrap();
+        assert!(e.session().find_input("Talkback").is_none());
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::None);
+        // Deleting a path resets the tracks on its sub-paths too.
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"Booth","name":"Talkback","channels":[1]})).unwrap();
+        e.execute("track.input", &json!({"track":"Vox","input":"Talkback"})).unwrap();
+        let reopened = Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(reopened.inputs, e.session().inputs);
+        e.execute("setup.io", &json!({"action":"delete_input","name":"Booth"})).unwrap();
+        assert!(e.session().find_input("Talkback").is_none());
+        assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::None);
+        // A bus never takes a sub-path's name, nor a sub-path a bus's.
+        e.execute("setup.io", &json!({"action":"create_input","name":"Desk","format":"stereo"})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"Desk","name":"Desk R","channels":[1]})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action":"create_bus","name":"desk r"})).is_err());
+        e.execute("setup.io", &json!({"action":"create_bus","name":"Cue"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action":"create_subpath","parent":"Desk","name":"CUE"})).is_err());
+    }
+
+    /// Default on the Inputs page moves a track on a sub-path to the numbered input on the same
+    /// channel; a path with a route in use off the defaults stays, with its sub-paths.
+    #[test]
+    fn default_inputs_moves_tracks_on_sub_paths_and_keeps_paths_off_the_defaults() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name":"Kick","format":"mono"})).unwrap();
+        e.execute("track.new", &json!({"name":"Pair","format":"stereo"})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_input","name":"Drums","format":"stereo","first_channel":4})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"Drums","name":"Drums R","channels":[1]})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_input","name":"Odd","format":"stereo","channels":[7, 2]})).unwrap();
+        e.execute("setup.io", &json!({"action":"create_subpath","parent":"Odd","name":"Odd L"})).unwrap();
+        e.execute("track.input", &json!({"track":"Kick","input":"Drums R"})).unwrap();
+        e.execute("track.input", &json!({"track":"Pair","input":"Odd"})).unwrap();
+        e.execute("setup.io", &json!({"action":"default_inputs"})).unwrap();
+        let input = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().mixer.input.clone();
+        assert_eq!(input(&e, "Kick"), Route::Hardware("In 6".into()), "the sub-path's channel, numbered");
+        assert!(e.session().find_input("Drums").is_none(), "the path goes once nothing on it is left");
+        assert_eq!(input(&e, "Pair"), Route::Input("Odd".into()));
+        assert!(e.session().find_input("Odd L").is_some(), "a path off the defaults stays with its sub-paths");
+    }
+
     #[test]
     fn named_inputs_round_trip_distinct_non_ascii_keys() {
         let mut engine = Engine::default();

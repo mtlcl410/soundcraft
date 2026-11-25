@@ -1065,6 +1065,9 @@ fn physical_paths(app: &mut SoundApp, ui: &mut egui::Ui, input: bool, channels: 
             ui.strong(crate::localization::text("Path"));
             let format_label = ui.strong(crate::localization::text("Format"));
             let channel_label = ui.strong(crate::localization::text("First channel"));
+            if input {
+                ui.strong(crate::localization::text("Hardware channels"));
+            }
             ui.label("");
             ui.end_row();
             for (index, (path_name, first_channel, path_format)) in paths.iter().enumerate() {
@@ -1116,8 +1119,22 @@ fn physical_paths(app: &mut SoundApp, ui: &mut egui::Ui, input: bool, channels: 
                     }
                     let _ = io_run(app, ui.ctx(), "setup.io", args);
                 }
+                if input {
+                    hardware_channels_field(app, ui, path_name);
+                }
                 ui.horizontal(|ui| {
-                    if channels > 0 && first - 1 + format.channels() > channels && (!main || first > 1) {
+                    if input && ui.small_button(crate::localization::text("New Sub-Path")).clicked() {
+                        new_subpath(app, path_name);
+                    }
+                    let outside = if input {
+                        app.engine
+                            .session()
+                            .find_input(path_name)
+                            .is_some_and(|path| (0..path.format().channels()).any(|k| path.channel(k).is_none_or(|c| c >= channels)))
+                    } else {
+                        first - 1 + format.channels() > channels
+                    };
+                    if channels > 0 && outside && (!main || first > 1) {
                         ui.label(crate::localization::text(if main { "Playing from channel 1" } else { "Unavailable" }));
                     }
                     if !main && ui.small_button(crate::localization::text("Delete")).clicked() {
@@ -1125,6 +1142,9 @@ fn physical_paths(app: &mut SoundApp, ui: &mut egui::Ui, input: bool, channels: 
                     }
                 });
                 ui.end_row();
+                if input {
+                    subpath_rows(app, ui, path_name, format_label.id);
+                }
             }
         });
     });
@@ -1154,6 +1174,128 @@ fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Res
 /// `error` without the "bad parameters for `command`: " that names the command.
 fn plain_error(error: &str) -> &str {
     error.strip_prefix("bad parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, why)| why)
+}
+
+/// Channel numbers as the window shows them: 1-based, comma-separated.
+fn channel_list_text(channels: impl Iterator<Item = usize>) -> String {
+    channels.map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// A typed channel list (`5, 7`, `5 7` or `5-6`), 1-based, as 0-based numbers.
+fn parse_channel_list(text: &str) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in text.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?);
+                if a == 0 || b < a {
+                    return None;
+                }
+                out.extend(a - 1..b);
+            }
+            None => out.push(part.parse::<usize>().ok()?.checked_sub(1)?),
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// A text field holding `value`; returns the typed text once the field loses focus changed.
+fn list_field(ui: &mut egui::Ui, key: egui::Id, value: &str, label: &str) -> Option<String> {
+    let mut text: String = ui.data(|data| data.get_temp(key)).unwrap_or_else(|| value.to_string());
+    let field = ui.add_sized([90.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut text));
+    let field = crate::widgets::named_text_field(field, label);
+    if field.lost_focus() {
+        ui.data_mut(|data| data.remove::<String>(key));
+        return (text.trim() != value).then_some(text);
+    }
+    if field.has_focus() {
+        ui.data_mut(|data| data.insert_temp(key, text));
+    }
+    None
+}
+
+/// The hardware channels of input path `name`, editable as a list such as `15, 18`.
+fn hardware_channels_field(app: &mut SoundApp, ui: &mut egui::Ui, name: &str) {
+    let Some(path) = app.engine.session().find_input(name) else {
+        ui.label("");
+        return;
+    };
+    let value = channel_list_text((0..path.format().channels()).filter_map(|k| path.channel(k)));
+    let label = crate::localized_format!("Hardware channels of {name}", name = name);
+    if let Some(typed) = list_field(ui, ui.scope_id().with(("hw_channels", name)), &value, &label) {
+        let result = match parse_channel_list(&typed) {
+            Some(list) => io_run(app, &ui.ctx().clone(), "setup.io", json!({"action": "set_input", "name": name, "channels": list})).map(|_| ()),
+            None => Err(crate::localization::text("Type channel numbers, such as 5, 7").to_string()),
+        };
+        if let Err(error) = result {
+            app.ui.status = error;
+        }
+    }
+}
+
+/// Add a mono sub-path on the first channel of input path `parent`, with a free name.
+fn new_subpath(app: &mut SoundApp, parent: &str) {
+    let session = app.engine.session();
+    let name = (1..=64).map(|n| format!("{parent} {n}")).find(|name| session.find_input(name).is_none());
+    if let Some(name) = name
+        && let Err(error) =
+            app.run("setup.io", json!({"action": "create_subpath", "parent": parent, "name": name, "format": "mono", "channels": [0]}))
+    {
+        app.ui.status = error;
+    }
+}
+
+/// The sub-path rows under input path `parent`: name, format, the path channels it takes, Delete.
+fn subpath_rows(app: &mut SoundApp, ui: &mut egui::Ui, parent: &str, format_label: egui::Id) {
+    use soundcraft_model::ChannelFormat;
+    let Some(path) = app.engine.session().inputs.iter().find(|path| path.name.eq_ignore_ascii_case(parent)) else { return };
+    let width = path.format.channels();
+    let subs: Vec<(String, ChannelFormat, Vec<u16>)> = path.subpaths.iter().map(|sub| (sub.name.clone(), sub.format, sub.channels.clone())).collect();
+    for (sub_name, sub_format, positions) in subs {
+        ui.push_id(("subpath", &sub_name), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("↳");
+                let key = ui.scope_id().with("name");
+                if let Some(to) = list_field(ui, key, &sub_name, crate::localization::text("Sub-path name"))
+                    && let Err(error) =
+                        io_run(app, &ui.ctx().clone(), "setup.io", json!({"action": "rename_input", "name": sub_name, "new_name": to.trim()}))
+                {
+                    app.ui.status = error;
+                }
+            });
+        });
+        let mut format = sub_format;
+        let options =
+            egui::ComboBox::from_id_salt(("subpath_format", &sub_name)).selected_text(crate::localization::text(format.label())).show_ui(ui, |ui| {
+                for option in ChannelFormat::ALL.into_iter().filter(|option| (1..=width).contains(&option.channels())) {
+                    ui.selectable_value(&mut format, option, crate::localization::text(option.label()));
+                }
+            });
+        options.response.labelled_by(format_label);
+        if format != sub_format
+            && let Err(error) = io_run(app, &ui.ctx().clone(), "setup.io", json!({"action": "set_input", "name": sub_name, "format": format.label()}))
+        {
+            app.ui.status = error;
+        }
+        ui.label("");
+        let value = channel_list_text(positions.iter().map(|&at| usize::from(at)));
+        let label = crate::localized_format!("Channels of {path} in {name}", path = parent, name = sub_name);
+        if let Some(typed) = list_field(ui, ui.scope_id().with(("sub_channels", &sub_name)), &value, &label) {
+            let result = match parse_channel_list(&typed) {
+                Some(list) => {
+                    io_run(app, &ui.ctx().clone(), "setup.io", json!({"action": "set_input", "name": sub_name, "channels": list})).map(|_| ())
+                }
+                None => Err(crate::localization::text("Type channel numbers, such as 5, 7").to_string()),
+            };
+            if let Err(error) = result {
+                app.ui.status = error;
+            }
+        }
+        if ui.small_button(crate::localization::text("Delete")).clicked() {
+            let _ = io_run(app, &ui.ctx().clone(), "setup.io", json!({"action": "delete_input", "name": sub_name}));
+        }
+        ui.end_row();
+    }
 }
 
 /// Setup › Keyboard Shortcuts.
@@ -1312,5 +1454,44 @@ mod io_setup_tests {
         h.run();
         assert!(h.query_by_label("New Output").is_some());
         assert!(h.query_by_label("New Input").is_none());
+    }
+
+    #[test]
+    fn input_tab_maps_a_path_to_listed_channels_and_adds_a_sub_path() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("setup.io", &json!({"action": "create_input", "name": "Pair", "format": "stereo", "first_channel": 4})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.ui.show_io_setup = true;
+        let mut initialized = false;
+        let mut h = Harness::builder().with_size(egui::vec2(800.0, 520.0)).with_max_steps(24).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                if !initialized {
+                    crate::fonts::install(ui.ctx(), true);
+                    crate::theme::apply(ui.ctx(), false);
+                    initialized = true;
+                }
+                io_setup(app, ui.ctx());
+            },
+            app,
+        );
+        h.run();
+        // The field names the path's hardware channels, 1-based: 5 and 6.
+        let field = h.get_by_label("Hardware channels of Pair");
+        assert_eq!(field.value().as_deref(), Some("5, 6"));
+        field.focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text("18, 15".into()));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let path = &h.state().engine.session().inputs[0];
+        assert_eq!((path.first_channel, path.channels.clone()), (17, vec![17, 14]));
+        h.get_by_label("New Sub-Path").click();
+        h.run();
+        let sub = h.state().engine.session().find_input("Pair 1").map(|route| (route.format(), route.channel(0)));
+        assert_eq!(sub, Some((soundcraft_model::ChannelFormat::Mono, Some(17))));
+        assert!(h.query_by_label("Sub-path name").is_some());
+        assert!(h.query_by_label("Channels of Pair in Pair 1").is_some());
     }
 }

@@ -263,10 +263,9 @@ fn monitor_input(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput<'_>
     if t.mixer.input == Route::None {
         return;
     }
-    let Some(first) = soundcraft_model::hardware_input_start(s, t, live.input.len()) else { return };
-    let n_in = live.input.len().max(1);
+    let Some(input) = soundcraft_model::hardware_input(s, t, live.input.len()) else { return };
     for (k, dst) in strip.buf.iter_mut().enumerate() {
-        if let Some(src) = live.input.get(first.saturating_add(k) % n_in) {
+        if let Some(src) = input.channel(k).and_then(|c| live.input.get(c)) {
             for (d, x) in dst.iter_mut().zip(src.iter()).take(frames) {
                 *d = *x;
             }
