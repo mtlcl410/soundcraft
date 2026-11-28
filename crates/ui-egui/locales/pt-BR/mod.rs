@@ -270,9 +270,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Texto para nomear os clipes criados ao editar os clipes selecionados:"
         }
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => {
-            "A mixagem é processada em blocos de 512 amostras; o tamanho do buffer define a latência do dispositivo."
-        }
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",
         "This plugin has no editor of its own, or it is not loaded" => "Este plugin não tem editor próprio ou não está carregado",

@@ -210,3 +210,18 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.run_steps(3);
     assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
 }
+
+/// Pro Tools' Playback Engine has no line about an internal block: the H/W Buffer Size is the
+/// buffer for host-based processing (Reference Guide p. 117). Up to 512 samples the mix renders
+/// blocks the size of the device callback (`short_device_callbacks_render_short_mix_blocks` in
+/// `soundcraft-playback`), so the window must not say the mix runs in fixed 512-sample blocks.
+#[test]
+fn the_playback_engine_does_not_claim_a_fixed_mix_block() {
+    for buffer in [64, 256, 1024] {
+        let h = playback_engine_harness(buffer);
+        assert!(shows(&h, &format!("{buffer} samples")), "the window shows the {buffer}-sample choice");
+        for claim in ["512-sample blocks", "Mix block size"] {
+            assert!(h.query_by_label_contains(claim).is_none(), "at {buffer} samples the window says \"{claim}\"");
+        }
+    }
+}
