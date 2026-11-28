@@ -96,6 +96,11 @@ did not answer at the end of the pass (an audio device that stopped): the last n
 then be missing, and a new pass that records MIDI does not start until the audio engine answers. The MIDI inputs section of Setup › Playback Engine
 shows how many messages were dropped.
 
+On Windows, when any MIDI device is plugged in or removed, SoundCraft reopens every MIDI input,
+and once more at its next check about two seconds later: Windows can leave the other devices'
+connections open but silent. Notes held on any device at that moment end, as if it had been
+unplugged.
+
 ## For agents
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)

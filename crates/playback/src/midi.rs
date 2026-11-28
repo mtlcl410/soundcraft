@@ -748,6 +748,41 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
     }
 }
 
+/// When a rescan replaces every open connection because the system's port list changed.
+///
+/// On Windows (WinMM, here through Windows MIDI Services) a connection opened while a port was
+/// being removed and added again was seen to stay open and silent, and a port that never went
+/// away was torn down at the same time: nothing tells the program which connections still
+/// deliver. So there, a scan that sees the list change (a port added, removed, renamed or
+/// moved to another place in the list) closes and reopens every connection, and the next scan
+/// that sees the list unchanged does it once more, to replace connections made while the system
+/// was still settling. Elsewhere (ALSA, CoreMIDI) the other connections keep working and nothing
+/// is reopened.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Default)]
+struct Renewal {
+    /// The ports of the last scan, as the system listed them (identities, in order).
+    last: Option<Vec<String>>,
+    /// The list changed at a scan and has not been seen unchanged since.
+    settling: bool,
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Renewal {
+    /// Whether every connection is to be replaced at this scan, which lists `listed` (port
+    /// identities, in the system's order). The first scan replaces nothing.
+    fn renew(&mut self, listed: &[String]) -> bool {
+        let changed = self.last.as_deref().is_some_and(|l| l != listed);
+        self.last = Some(listed.to_vec());
+        if changed {
+            self.settling = true;
+            true
+        } else {
+            std::mem::take(&mut self.settling)
+        }
+    }
+}
+
 /// Whether a connection still delivers: its callback asks under the feed's lock
 /// ([`MidiFeed::receive_while_open`]), and [`MidiFeed::close_port`] says no.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -802,7 +837,7 @@ fn unique_names(raw: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod backend {
-    use super::{Gate, MidiFeed, MidiPort, assign_names};
+    use super::{Gate, MidiFeed, MidiPort, Renewal, assign_names};
     use midir::{Ignore, MidiInput, MidiInputConnection, MidiInputPort};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
@@ -818,7 +853,12 @@ mod backend {
         names: Vec<(String, String)>,
         /// The open connections: `(identity, name, gate, connection)`.
         open: Vec<(String, String, Gate, MidiInputConnection<()>)>,
+        /// When a change in the port list replaces every connection, see `Renewal`.
+        renewal: Renewal,
     }
+
+    /// Whether a change in the port list replaces every connection (Windows), see `Renewal`.
+    const RENEW_ON_CHANGE: bool = cfg!(target_os = "windows");
 
     /// What tells a port apart from another with the same name: the system's id for it (an ALSA
     /// address, a CoreMIDI unique id, a Windows device id), with its name.
@@ -865,7 +905,14 @@ mod backend {
             // One that goes says so, before anything is opened: a device replugged between two
             // scans comes back under the same name, and its old connection's releases never
             // come. What the new connection sends is stamped after this and is kept.
-            super::retire(&mut self.open, &listed, disabled, feed);
+            let ids: Vec<String> = listed.iter().map(|(id, _)| id.clone()).collect();
+            if self.renewal.renew(&ids) && RENEW_ON_CHANGE && !self.open.is_empty() {
+                // Every connection goes as if its port had gone away, and is made again below.
+                log::info!("MIDI input: the list of ports changed; reopening every input");
+                super::retire(&mut self.open, &[], disabled, feed);
+            } else {
+                super::retire(&mut self.open, &listed, disabled, feed);
+            }
             let mut out = Vec::with_capacity(names.len());
             for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
                 let enabled = !disabled.contains(&name);
@@ -1090,6 +1137,43 @@ mod tests {
         // The lists of open ports before and after both show an open "Keys": nothing to see there.
         let port = |name: &str| MidiPort { name: name.to_string(), enabled: true, open: true };
         assert_eq!(closed_ports(&[port("Keys"), port("Pad")], &[port("Keys"), port("Pad")]).count(), 0);
+    }
+
+    /// The Windows rig: KB and SYN are open, KB is removed and added again. Every scan that sees
+    /// the list change, and the first one after it that sees it unchanged, replaces every
+    /// connection, including SYN's, which never went away.
+    #[test]
+    fn a_change_in_the_port_list_renews_every_connection_until_the_list_is_steady() {
+        let ids = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (both, syn) = (ids(&["kb\u{1f}KB", "syn\u{1f}SYN"]), ids(&["syn\u{1f}SYN"]));
+        let mut r = Renewal::default();
+        assert!(!r.renew(&both), "the first scan opens what is there and replaces nothing");
+        assert!(!r.renew(&both), "nothing changed");
+        assert!(r.renew(&syn), "KB was removed: SYN is reopened too");
+        assert!(r.renew(&syn), "the list is steady again: reopen once more, past the settling");
+        assert!(!r.renew(&syn), "then leave the connections alone");
+        assert!(r.renew(&both), "KB is back");
+        assert!(r.renew(&both), "and the connection made while it was arriving is made again");
+        assert!(!r.renew(&both));
+        // Two changes in a row: each replaces, and the steady scan after the last one too.
+        assert!(r.renew(&syn) && r.renew(&both) && r.renew(&both) && !r.renew(&both));
+        // A port that keeps its name but moves in the list (WinMM numbers shift) is a change.
+        assert!(r.renew(&ids(&["syn\u{1f}SYN", "kb\u{1f}KB"])));
+    }
+
+    /// Renewing closes every connection the way a port that went away does: each one is shut
+    /// off and its port releases what it held, so the reopened connection starts clean.
+    #[test]
+    fn renewing_closes_every_connection_and_releases_its_port() {
+        let feed = MidiFeed::default();
+        let (kb, syn) = (feed.ports().assign("KB"), feed.ports().assign("SYN"));
+        let gate = || Arc::new(AtomicBool::new(true));
+        let mut open = vec![("kb".to_string(), "KB".to_string(), gate(), ()), ("syn".to_string(), "SYN".to_string(), gate(), ())];
+        let gates: Vec<Gate> = open.iter().map(|(_, _, g, _)| Arc::clone(g)).collect();
+        retire(&mut open, &[], &[], &feed);
+        assert!(open.is_empty());
+        assert!(gates.iter().all(|g| !g.load(Ordering::Acquire)), "nothing more gets in through the old connections");
+        assert_eq!(feed.take_lost(), midi_port_bit(kb) | midi_port_bit(syn));
     }
 
     #[test]
