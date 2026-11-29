@@ -166,6 +166,7 @@ where
 {
     use cpal::Sample;
     use cpal::traits::DeviceTrait;
+    crate::process_buffer::prepare(device, config, T::FORMAT, false);
     let (sh, errors) = (Arc::clone(shared), Arc::clone(shared));
     let mon = Arc::clone(monitor);
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
