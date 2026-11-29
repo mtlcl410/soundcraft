@@ -21,6 +21,20 @@ pub fn configure(options: &mut NativeOptions, backend_override: Option<Backends>
         // indirect-validation pipeline and loses the device before the first frame
         // (issue #185). FXC uses the compiler that is part of Windows.
         create.instance_descriptor.backend_options.dx12.shader_compiler = compiler_override.unwrap_or(Dx12Compiler::Fxc);
+        // DIAGNOSTIC ONLY (#405 measurement, never for a PR): SOUNDCRAFT_DIAG_ADAPTER=cpu
+        // picks the software (WARP) adapter, as on a GPU without DirectX 12 support.
+        if std::env::var("SOUNDCRAFT_DIAG_ADAPTER").as_deref() == Ok("cpu") {
+            create.native_adapter_selector = Some(std::sync::Arc::new(|adapters, _surface| {
+                for a in adapters {
+                    log::info!("diag adapter: {:?}", a.get_info());
+                }
+                adapters
+                    .iter()
+                    .find(|a| a.get_info().device_type == eframe::wgpu::DeviceType::Cpu)
+                    .cloned()
+                    .ok_or_else(|| "no CPU (WARP) adapter".to_owned())
+            }));
+        }
         log::info!(
             "Windows graphics: backends={:?}, DX12 compiler={:?}",
             create.instance_descriptor.backends,
