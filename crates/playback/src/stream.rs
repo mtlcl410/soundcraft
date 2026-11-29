@@ -1,5 +1,5 @@
 use super::callback::{AudioState, Fault, guarded_block};
-use super::{Arc, AudioConfig, Cmd, Ordering, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -65,6 +65,8 @@ where
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    #[cfg(not(target_arch = "wasm32"))]
+    let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -76,6 +78,8 @@ where
             };
             let _ = info;
             mark_audio_thread();
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = std::time::Instant::now();
             let frames = data.len() / frame;
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -91,6 +95,8 @@ where
                     *o = T::from_sample(*x);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            failed.note_callback(started.elapsed(), data.len() / frame, rate);
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
@@ -100,9 +106,7 @@ where
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
             // route, and an xrun is transient, so neither counts as losing the stream.
-            if devices::stream_lost(&e) {
-                gone.gone.store(true, Ordering::Relaxed);
-            }
+            gone.note_stream_error(&e);
             log::warn!("audio stream error: {e}");
         },
         None,

@@ -48,6 +48,20 @@ fn delay_line_change_keeps_buffers_and_history() {
 }
 
 #[test]
+fn note_off_at_the_clip_end_on_a_block_boundary_releases_the_note() {
+    // The note ends with its 24,000-sample clip; 480-frame blocks put that
+    // note-off at the first sample of the block after the clip.
+    let mut s = synth_session(-6.0);
+    if let Some(ins) = s.tracks[0].instrument.as_mut() {
+        ins.params.insert("amp_release".into(), 20.0);
+    }
+    let out = render_range(&s, Range::new(0, 48_000), 480);
+    let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak(12_000..24_000) > 0.01, "the synth should sound");
+    assert!(peak(30_000..48_000) < 1e-4, "the note must be released at the clip end");
+}
+
+#[test]
 fn stored_instrument_params_reach_the_plugin() {
     // #152: a saved instrument level of -12 dB must render quieter than -6 dB.
     // RMS over the held part of the note, past any parameter smoothing.
@@ -530,6 +544,36 @@ impl Plugin for Ears {
 }
 
 #[test]
+fn notes_held_across_a_seek_are_struck_again() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    // A two-note chord over the first two beats at 120 BPM (0..48_000), then a note from beat 3.
+    for pitch in [60, 64] {
+        seq.notes.push(soundcraft_midi::Note { pitch, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    }
+    seq.notes.push(soundcraft_midi::Note { pitch: 67, velocity: 90, release_velocity: 64, channel: 0, start: 1920, length: 960 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    render_block(&mut eng, &s, 512);
+    assert!(heard.lock().unwrap().is_empty(), "continuing playback does not strike held notes again");
+    // Seek into the middle of the chord: both notes sound again from the block start.
+    render_block(&mut eng, &s, 24_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(60, 90), (64, 90)]);
+    // Seek past the chord into the later note: only that one is chased.
+    render_block(&mut eng, &s, 60_000);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(67, 90)]);
+}
+
+#[test]
 fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
     let mut s = Session::default();
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
@@ -650,7 +694,8 @@ impl Plugin for Wire {
 /// The external MIDI output reads clips through `clip_events` in windows of its own size. The
 /// instrument, fed block by block, must hear the same events at the same places, with Real-Time
 /// Properties and the MIDI Track Offset applied, including events on block boundaries, and the
-/// same chased controllers when it starts.
+/// same chased controllers when it starts. The instrument also strikes the notes already sounding
+/// where it starts (its chase), so the walk places those at 0.
 #[test]
 fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
     for (rtp, offset) in [(false, 0.0), (true, -700.0), (true, 1300.0)] {
@@ -688,7 +733,8 @@ fn the_shared_clip_walk_matches_what_the_instrument_plays_block_by_block() {
         chase_events(&s, track, -shift, |message| walked.push((0, message)));
         clip_events(&s, track, -shift, 24 * 512 - shift, |event| match event {
             ClipEvent::Note { on, off, pitch, velocity } => {
-                walked.push((on + shift, [0x90, pitch, velocity]));
+                let struck = if on + shift < 0 && off + shift > 0 { 0 } else { on + shift };
+                walked.push((struck, [0x90, pitch, velocity]));
                 walked.push((off + shift, [0x80, pitch, 0]));
             }
             ClipEvent::Ctrl { at, message } => walked.push((at + shift, message)),
