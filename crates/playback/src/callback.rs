@@ -727,8 +727,14 @@ impl AudioState {
         let lead = self.shared.output_latency.get().unwrap_or_default().as_secs_f64() + into;
         let Some(at) = super::latency::shift(called, lead) else { return };
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
-        // The next output frame: `read` frames into the pending block, which ends at `pos`.
-        let sample = self.pos as f64 - self.pending_len as f64 + self.read;
+        // The next output frame: `read` frames into the pending block, which ends at `pos`. Once
+        // that block is used up at the loop end, the next one starts at the loop start
+        // (`render_next`), so that is where the frame is.
+        let unread = self.read - self.pending_len as f64;
+        let sample = match self.looped {
+            Some(l) if unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
+            _ => self.pos as f64 + unread,
+        };
         let heard = super::latency::Heard { sample, when, speed };
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
         if let Some(n) = self.record_begun.take() {
@@ -802,6 +808,10 @@ impl AudioState {
         let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
             self.drop_midi();
+            // An input opened with the output sends while nothing listens: that is not kept.
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
