@@ -47,6 +47,10 @@ muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
 
+[target.'cfg(unix)'.dependencies]
+# DIAGNOSTIC ONLY (#405): process CPU time for diag_warp.rs.
+nix = { version = "0.31", features = ["resource"] }
+
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
 # The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
