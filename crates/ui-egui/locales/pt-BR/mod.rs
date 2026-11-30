@@ -1562,6 +1562,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Nothing was recorded: the record-enabled tracks received no input" => {
             "Nada foi gravado: as faixas habilitadas para gravação não receberam entrada"
         }
+        "placed by the record offset only: the audio devices gave no timing for this take" => {
+            "posicionado apenas pelo deslocamento de gravação: os dispositivos de áudio não informaram o tempo deste take"
+        }
         "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
             "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
         }

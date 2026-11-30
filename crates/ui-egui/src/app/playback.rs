@@ -251,7 +251,8 @@ impl SoundApp {
     /// playback the sample at `start` is heard once a round: the round the take began in counts,
     /// as latched when the pass began. Only when nothing was latched (no output stamp yet) is it
     /// the round nearest the capture, which is right while the take's offset is under half a round.
-    fn placement_offset(&self, start: Samples, looped: Option<Range>) -> Samples {
+    /// With it, whether the device timing placed the take (`false`: the record offset alone did).
+    fn placement_offset(&self, start: Samples, looped: Option<Range>) -> (Samples, bool) {
         let rate = self.engine.session().sample_rate.as_f64();
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
@@ -273,23 +274,23 @@ impl SoundApp {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
                 if offset.unsigned_abs() as f64 >= rate {
-                    log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
-                    0
+                    log::warn!("recording placed by the record offset only: {offset} samples between capture and playback");
+                    None
                 } else {
-                    offset
+                    Some(offset)
                 }
             }
             None => {
-                log::info!(
-                    "recording placed without device timing (heard {}, captured {}, latencies {})",
+                log::warn!(
+                    "recording placed by the record offset only: no device timing (heard {}, captured {}, latencies {})",
                     heard.is_some(),
                     captured.is_some(),
                     round_trip.is_some()
                 );
-                0
+                None
             }
         };
-        measured.saturating_sub(self.ui.record_offset)
+        (measured.unwrap_or(0).saturating_sub(self.ui.record_offset), measured.is_some())
     }
 
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then
@@ -381,7 +382,9 @@ impl SoundApp {
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
         // pass start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
-        plan.placement_offset = self.placement_offset(plan.start, looped);
+        // A pass without audio takes (MIDI only) has nothing to place by device timing.
+        let (offset, timed) = if takes.is_empty() { (plan.placement_offset, true) } else { self.placement_offset(plan.start, looped) };
+        plan.placement_offset = offset;
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -409,6 +412,11 @@ impl SoundApp {
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        // Audio clips placed without the devices' timing may sit off by the round trip: say so.
+        if !ids.is_empty() && !timed {
+            let note = crate::localization::text("placed by the record offset only: the audio devices gave no timing for this take");
+            self.ui.status = format!("{} ({note})", self.ui.status);
         }
         if let Some(p) = problem {
             log::warn!("recording: {p}");
@@ -772,12 +780,12 @@ mod tests {
     #[test]
     fn without_device_timing_only_the_record_offset_places_a_take() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        assert_eq!(app.placement_offset(48_000, None), 0);
+        assert_eq!(app.placement_offset(48_000, None), (0, false));
         // A positive record offset places takes later: their first sample follows the start.
         app.ui.record_offset = 100;
-        assert_eq!(app.placement_offset(48_000, None), -100);
+        assert_eq!(app.placement_offset(48_000, None), (-100, false));
         app.ui.record_offset = -64;
-        assert_eq!(app.placement_offset(48_000, None), 64);
+        assert_eq!(app.placement_offset(48_000, None), (64, false));
     }
 
     #[test]
@@ -789,7 +797,7 @@ mod tests {
         // placed on finishing without device timing.
         let saved = app.take_plan.as_ref().map(|p| p.placement_offset);
         assert_eq!(saved, Some(128));
-        assert_eq!(saved, Some(app.placement_offset(app.record_start, None)));
+        assert_eq!(saved, Some(app.placement_offset(app.record_start, None).0));
     }
 
     #[test]
@@ -841,6 +849,36 @@ mod tests {
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// Without a capture and a playback stamp (here: no devices at all) the take is placed by the
+    /// record offset alone, and the status line says so instead of reporting it as measured.
+    #[test]
+    fn a_take_placed_without_device_timing_says_so_in_the_status_line() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-untimed-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 4_800]] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.ui.record_offset = 100;
+        app.record_start = 48_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: -100,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.engine.transport.recording = true;
+        app.stop_play();
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(clips.len(), 1, "the take is placed");
+        assert_eq!(clips[0].start, 48_100, "by the record offset");
+        assert!(app.ui.status.contains("placed by the record offset only"), "{}", app.ui.status);
         let _ = std::fs::remove_file(&take);
     }
 

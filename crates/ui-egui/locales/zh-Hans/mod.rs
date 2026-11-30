@@ -673,6 +673,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Notes" => "音符",
         "Nothing to record on yet: add a track with Track › New…, then click its R button." => "还没有可录音的轨道：先用 轨道 › 新建… 添加一条轨道，再单击它的 R 按钮。",
         "Nothing was recorded: the record-enabled tracks received no input" => "没有录到内容：已启用录音的轨道没有收到输入",
+        "placed by the record offset only: the audio devices gave no timing for this take" => "仅按录音偏移放置：音频设备没有提供这次录音的时间信息",
         "Nudge" => "微移",
         "Nudge Clip Gain Down" => "向下微调片段增益",
         "Nudge Clip Gain Up" => "向上微调片段增益",
