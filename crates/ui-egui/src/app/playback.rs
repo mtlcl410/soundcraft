@@ -290,7 +290,14 @@ impl SoundApp {
                 None
             }
         };
-        (measured.unwrap_or(0).saturating_sub(self.ui.record_offset), measured.is_some())
+        let placed = measured.unwrap_or(0).saturating_sub(self.ui.record_offset);
+        log::info!(
+            "diag record placement: start {start}, device {measured:?}, record offset {}, placed {placed} samples earlier, latencies out {:?} in {:?}",
+            self.ui.record_offset,
+            output,
+            self.recorder.as_ref().and_then(|r| r.input_latency())
+        );
+        (placed, measured.is_some())
     }
 
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then

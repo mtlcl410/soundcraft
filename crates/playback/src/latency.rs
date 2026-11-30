@@ -251,6 +251,11 @@ impl HeardStamps {
             return Some((p.when, p.speed));
         }
         let last = self.last.lock().ok().and_then(|l| *l)?;
+        log::info!(
+            "diag heard_at: no pass stamp for sample {sample} (pass {:?}, latest {latest}); projected from the latest callback at sample {}",
+            pass.map(|(n, p)| (n, p.sample)),
+            last.sample
+        );
         Some((last.when.shifted((sample - last.sample) / (rate * last.speed).max(1.0))?, last.speed))
     }
 }
@@ -297,6 +302,12 @@ pub fn placement_offset(heard: Moment, captured: Moment, rate: f64, round_trip: 
         -captured.at.duration_since(heard.at).as_secs_f64()
     };
     let by_callbacks = (seconds * rate).round() as i64;
+    log::info!(
+        "diag placement: by callbacks {by_callbacks}, heard clock {:?}, captured clock {:?}, by clock {:?}, round trip {round_trip:?}",
+        heard.clock,
+        captured.clock,
+        heard.clock.zip(captured.clock).map(|(h, c)| ((h - c) * rate).round() as i64)
+    );
     let Some(by_clock) = heard.clock.zip(captured.clock).map(|(h, c)| ((h - c) * rate).round() as i64) else {
         return by_callbacks;
     };
@@ -663,6 +674,41 @@ mod tests {
         assert_eq!(place("ALSA", 0.005), 588, "the input's own start is not the output's");
         for host in ["CoreAudio", "WASAPI", "ASIO"] {
             assert_eq!(place(host, 0.0), 607, "{host}: one clock for both streams decides");
+        }
+    }
+
+    /// ASIO (cpal 0.18.2, `host/asio/stream.rs`): both streams of one driver are called from the
+    /// same buffer switch with its one system time; the capture time is that time less the
+    /// driver's input latency and the playback time that time plus its output latency (332 each
+    /// for ASIO4ALL at 256 frames). Whichever stream is called first, and in whichever cycle the
+    /// take's first sample and the record start fall, the placement holds both latencies.
+    #[test]
+    #[cfg(not(target_os = "freebsd"))]
+    fn asio_stamps_place_the_take_by_both_reported_latencies() {
+        let rate = 48_000.0;
+        let (n, lat) = (256.0, 332.0);
+        let t = Instant::now() + Duration::from_secs(1);
+        let secs = |s: f64| StreamInstant::from_nanos((s * 1e9).round() as u64);
+        let rt = Some(Duration::from_secs_f64(2.0 * lat / rate));
+        let shared = shares_stream_clock("ASIO");
+        // Buffer switch `k` at 10 s + k buffers; the input callback runs 0.3 ms after it, the
+        // output callback 0.1 ms after the input (#1737's input-first order) or before it.
+        let place = |input_cycle: f64, output_cycle: f64, output_first: bool| {
+            let (ti, to) = (10.0 + input_cycle * n / rate, 10.0 + output_cycle * n / rate);
+            let input = InputCallbackInfo::new(InputStreamTimestamp { callback: secs(ti), capture: secs(ti - lat / rate) });
+            let output = OutputCallbackInfo::new(OutputStreamTimestamp { callback: secs(to), playback: secs(to + lat / rate) });
+            let called_in = shift(t, ti - 10.0 + 0.0003).unwrap();
+            let called_out = shift(t, to - 10.0 + if output_first { 0.0002 } else { 0.0004 }).unwrap();
+            let reported_in = input_report(&input).unwrap().as_secs_f64();
+            let reported_out = output_report(&output).unwrap().as_secs_f64();
+            let captured = Moment { at: shift(called_in, -reported_in).unwrap(), clock: capture_clock(&input, None, shared) };
+            let heard = Moment { at: shift(called_out, reported_out).unwrap(), clock: playback_clock(&output, None, shared) };
+            placement_offset(heard, captured, rate, rt)
+        };
+        for output_first in [false, true] {
+            assert_eq!(place(0.0, 0.0, output_first), 664, "same cycle, output first {output_first}");
+            assert_eq!(place(0.0, 1.0, output_first), 920, "start heard a cycle after the first capture");
+            assert_eq!(place(2.0, 0.0, output_first), 152, "first capture two cycles after the start");
         }
     }
 
