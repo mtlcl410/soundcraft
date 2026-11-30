@@ -496,6 +496,57 @@ fn a_moved_insertion_point_shows_at_once_even_mid_blink() {
     assert!(!insertion_rows(&h).is_empty());
 }
 
+/// How long the last frame asked egui to wait before the next one.
+fn repaint_delay(h: &Harness<SoundApp>) -> f64 {
+    h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(f64::INFINITY, |v| v.repaint_delay.as_secs_f64())
+}
+
+/// Moves the pointer off the window and lets hover and tooltip state settle, so the frame left
+/// asks only for what an untouched window would.
+fn settle_idle(h: &mut Harness<SoundApp>) {
+    h.remove_cursor();
+    h.run_steps(30);
+}
+
+// #405: every frame costs the whole CPU when Windows draws in software (WARP), so an idle window
+// may ask for the next frame only through the one-second heartbeat. A blinking insertion point is
+// the one exception, and only where it is seen.
+#[test]
+fn an_idle_window_without_an_insertion_point_waits_a_second_between_frames() {
+    let mut h = harness(4);
+    h.state_mut().engine.session_mut().edit.selected_tracks.clear();
+    settle_idle(&mut h);
+    assert!(insertion_rows(&h).is_empty());
+    assert!(repaint_delay(&h) >= 0.99, "an idle window asked for its next frame after {} s", repaint_delay(&h));
+}
+
+#[test]
+fn a_blinking_insertion_point_asks_for_frames_only_at_its_blink() {
+    let mut h = harness(4);
+    let a = lane_point(&h, 2);
+    click(&mut h, a);
+    settle_idle(&mut h);
+    let delay = repaint_delay(&h);
+    assert!(delay > 0.0 && delay <= 0.5, "the blink should ask for its next change, not every frame: {delay} s");
+}
+
+#[test]
+fn an_unfocused_window_shows_the_insertion_point_steady_and_asks_for_no_blink() {
+    let mut h = harness(4);
+    let a = lane_point(&h, 2);
+    click(&mut h, a);
+    h.input_mut().focused = false;
+    h.remove_cursor();
+    for _ in 0..90 {
+        h.step();
+        assert_eq!(insertion_rows(&h), [2], "a window in the background shows the insertion point steady");
+    }
+    assert!(repaint_delay(&h) >= 0.99, "a window in the background asked for its next frame after {} s", repaint_delay(&h));
+    h.input_mut().focused = true;
+    h.step();
+    assert!(repaint_delay(&h) <= 0.5, "the blink resumes when the window has the keyboard again");
+}
+
 #[test]
 fn the_insertion_point_shows_only_on_selected_tracks() {
     let mut h = harness(4);

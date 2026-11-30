@@ -50,14 +50,22 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             *since
         });
         let phase = (now - since) * 2.0;
-        if (phase as i64) % 2 == 0 {
-            for (id, r) in &app.edit_layout.rows {
-                if s.edit.selected_tracks.contains(&TrackId(*id)) {
-                    painter.line_segment([pos2(x, r[1].max(tl.min.y)), pos2(x, r[3])], Stroke::new(1.0, t.insertion));
-                }
+        // Each blink redraws the whole window, which Windows' software renderer (WARP, used on a
+        // GPU without DirectX 12) draws on every core (#405). So it blinks only where it is seen:
+        // on a selected track's row, inside the timeline, in the window that has the keyboard. A
+        // window in the background shows it steady, as text carets do, and asks for no frames.
+        let rows: Vec<[f32; 4]> =
+            app.edit_layout.rows.iter().filter(|(id, _)| s.edit.selected_tracks.contains(&TrackId(*id))).map(|(_, r)| *r).collect();
+        let shown = !rows.is_empty() && x >= tl.min.x && x <= tl.max.x;
+        let blinking = shown && ui.input(|i| i.focused);
+        if !blinking || (phase as i64) % 2 == 0 {
+            for r in &rows {
+                painter.line_segment([pos2(x, r[1].max(tl.min.y)), pos2(x, r[3])], Stroke::new(1.0, t.insertion));
             }
         }
-        ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+        if blinking {
+            ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+        }
     }
     if app.is_playing() {
         let x = x_of(s, tl, app.position());
