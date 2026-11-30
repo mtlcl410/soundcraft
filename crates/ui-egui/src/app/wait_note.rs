@@ -204,6 +204,7 @@ impl SoundApp {
         }
         // At the rate the takes are recorded at.
         let Some(r) = &self.recorder else { return };
+        self.loop_lead = lead;
         let hz = i128::from(self.engine.session().sample_rate.hz());
         let frames = (i128::from(lead) * i128::from(plan.rate) + hz / 2).checked_div(hz).unwrap_or(0);
         r.lead(u64::try_from(frames).unwrap_or(0));
@@ -227,7 +228,7 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = Some(dir.clone());
         let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(Recording { start: 48_000, pass: None, punch: None, placement_offset: 0, rate: 48_000, takes: vec![take] });
         // As `plan_recording` does when the pass starts.
         app.queue_autosave(dir.clone());
         app.place_audio_after(480);
