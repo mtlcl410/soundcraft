@@ -188,10 +188,12 @@ impl SoundApp {
         }
         let now = std::time::Instant::now();
         if may_reopen(self.auto_reopened, now) {
+            log::info!("audio device reset: {cause}; reopening the devices on the next frame");
             self.auto_reopened = Some(now);
             self.reopen_pending = Some(cause.to_string());
             crate::localization::text("SoundCraft reopens it in a moment.")
         } else {
+            log::warn!("audio device reset: {cause}; left to the user (it reset again within {AUTO_REOPEN_GAP:?} of the last automatic reopen)");
             crate::localization::text("Use Reconnect audio device in Setup › Playback Engine.")
         }
     }
@@ -283,6 +285,12 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
+        log::info!(
+            "audio devices opened: output {} (silent {}), input {}",
+            player.device_name,
+            player.silent,
+            if input.is_some() { "opened first, with the output" } else { "opens on the next record or monitor" }
+        );
         self.attach_midi(&player);
         player.locate(at);
         self.recorder = input;
