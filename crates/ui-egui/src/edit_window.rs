@@ -129,6 +129,27 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
+/// The window's background in `full`, under neither the rulers (`rulers_opaque`) nor the bands of the timeline's rows
+/// `covered` from the left edge to the timeline's right edge; the strips beside and under the timeline keep it.
+fn window_background(full: Rect, tl: Rect, rulers: Rect, covered: &[egui::Rangef], fill: Color32, rulers_opaque: bool) -> Shape {
+    let mut rects = Vec::new();
+    if !rulers_opaque {
+        rects.push(rulers);
+    }
+    let mut bands: Vec<egui::Rangef> = covered.iter().map(|band| band.intersection(tl.y_range())).filter(|band| band.span() > 0.0).collect();
+    bands.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let mut y = tl.min.y;
+    for band in bands.iter().chain([&egui::Rangef::point(tl.max.y)]) {
+        if band.min > y {
+            rects.push(Rect::from_min_max(pos2(full.min.x, y), pos2(tl.max.x, band.min)));
+        }
+        y = y.max(band.max);
+    }
+    rects.push(Rect::from_min_max(pos2(tl.max.x, tl.min.y), pos2(full.max.x, tl.max.y)));
+    rects.push(Rect::from_min_max(pos2(full.min.x, tl.max.y), full.max));
+    Shape::Vec(rects.into_iter().filter(|r| r.is_positive()).map(|r| Shape::rect_filled(r, 0.0, fill)).collect())
+}
+
 /// Lay out the Edit window: rulers, track headers and lanes, empty-area selection, overlays and both scrollbars.
 fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
@@ -150,7 +171,9 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, full.min.y + rulers_h));
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);
-    ui.painter().rect_filled(full, 0.0, t.window_bg);
+    // The window's background goes where the rulers and the track rows leave it showing, set once the rows have said
+    // what they cover: every pixel painted twice costs a renderer without a GPU (WARP) as much as one seen (#405).
+    let background = ui.painter().add(Shape::Noop);
     scroll_and_zoom(app, ui, full, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
@@ -172,14 +195,16 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
+    let mut covered = Vec::new();
     for (id, r) in app.edit_layout.rows.clone() {
         let row = rect(r);
         if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
             child.set_clip_rect(clip_rect);
-            track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
+            covered.extend(track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid));
         }
     }
+    ui.painter().set(background, window_background(full, tl, rulers_rect, &covered, t.window_bg, t.ruler_bg.is_opaque()));
     // Keep one consistent grid snapshot during this pass, then refresh after a row edits it.
     if app.engine.revision != grid_revision {
         ui.ctx().request_repaint();

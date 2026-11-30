@@ -7,6 +7,7 @@ use super::{
     Align2, AutoParam, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2, regular,
     rgb, vec2,
 };
+use egui::Rangef;
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
     ops::shown(s, t)
@@ -58,11 +59,13 @@ pub(crate) fn click_track(app: &mut SoundApp, id: TrackId, mods: egui::Modifiers
 
 // ---- track rows ------------------------------------------------------------------------------
 
-/// Draw one track with grid positions shared by all lanes in the current frame.
-pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column], grid: &GridLines) {
+/// Draw one track with grid positions shared by all lanes in the current frame. Returns the band of the row that its
+/// header, columns and main lane fill opaquely from the row's left edge to the timeline's right edge, so the window's
+/// background need not be painted under it.
+pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect, tl: Rect, cols: &[Column], grid: &GridLines) -> Option<Rangef> {
     let t = Tokens::current();
     let s = app.engine.session_arc();
-    let Some(track) = s.track(id) else { return };
+    let track = s.track(id)?;
     let selected = s.edit.selected_tracks.contains(&id);
     let head = Rect::from_min_max(row.min, pos2(row.min.x + HEADER_W, row.max.y));
     let (head_bg, lane_bg) = crate::theme::track_backgrounds(track.color, selected, app.ui.track_tint);
@@ -73,6 +76,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let main_h = track.height.points();
     let lane = lane_rect(track, row, tl);
+    // The columns fill with `head_bg` or `slot_well` (`header_column`).
+    let covered = (head_bg.is_opaque() && lane_bg.is_opaque() && (cols.is_empty() || t.slot_well.is_opaque()))
+        .then(|| Rangef::new(row.min.y, lane.max.y.min(row.max.y)));
     ui.painter().rect_filled(head, 0.0, head_bg);
     ui.painter().rect_filled(Rect::from_min_size(head.min, vec2(STRIP_W, head.height())), 0.0, rgb(track.color));
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
@@ -126,6 +132,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if track.view == "playlists" {
         playlist_lanes(app, ui, track, row, main_h, tl);
     }
+    covered
 }
 
 /// Alternate playlists as lanes under the main one; clicking a clip promotes it (comping).

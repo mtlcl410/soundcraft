@@ -728,10 +728,10 @@ impl DockPanels<Panel> for Panels<'_> {
         // Declared before the widgets drawn over it, for its place in Tab order, and again after this pass's input has
         // changed what Tab has to do.
         crate::framework::host_canvas(ui.ctx(), id, keeps_tab(self.app));
-        ui.painter().rect_filled(rect, 0.0, crate::theme::Tokens::current().window_bg);
         if self.edit {
             crate::edit_window::main_area(self.app, ui);
         } else {
+            ui.painter().rect_filled(rect, 0.0, crate::theme::Tokens::current().window_bg);
             crate::mix_window::content(self.app, ui);
         }
         focus_session_view(self.app, ui, self.edit, rect);
