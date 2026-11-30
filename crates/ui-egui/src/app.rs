@@ -153,6 +153,7 @@ impl SoundApp {
     /// Each host iteration starts with `raw_input_hook`; its editor-poll admission prevents an
     /// empty queue on a discarded pass from ending a still-active plugin gesture.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        diag_frames::logic();
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
@@ -411,6 +412,7 @@ impl SoundApp {
             let dt = self.last_rendered_tick.replace(now).map_or(1.0 / 60.0, |prev| now.duration_since(prev).as_secs_f64()) as f32;
             self.frame_ms = self.frame_ms.mul_add(0.9, dt.clamp(0.0, 0.25) * 1000.0 * 0.1);
             crate::control::issue_screenshots(self, &ctx);
+            diag_frames::frame(&ctx);
         }
         // Here, not in logic(): a covered or minimized window runs only logic(), with no vsync to pace it.
         if self.meters_live() {
@@ -420,6 +422,78 @@ impl SoundApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
+        }
+    }
+}
+
+/// DIAGNOSTIC ONLY (#405 measurement, never for a PR): with SOUNDCRAFT_DIAG_FRAMES set, logs every
+/// 5 s the frames drawn per second, logic ticks per second, frames drawn with the window focused,
+/// the longest gap between two drawn frames, and what asked for the frames (egui's repaint causes).
+mod diag_frames {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    struct S {
+        start: Instant,
+        frames: u32,
+        logic: u32,
+        focused: u32,
+        last: Option<Instant>,
+        max_gap: f64,
+        causes: HashMap<String, u32>,
+    }
+    static ST: Mutex<Option<S>> = Mutex::new(None);
+    fn on() -> bool {
+        std::env::var_os("SOUNDCRAFT_DIAG_FRAMES").is_some()
+    }
+    pub fn logic() {
+        if !on() {
+            return;
+        }
+        let mut g = ST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s =
+            g.get_or_insert_with(|| S { start: Instant::now(), frames: 0, logic: 0, focused: 0, last: None, max_gap: 0.0, causes: HashMap::new() });
+        s.logic += 1;
+        flush(s);
+    }
+    pub fn frame(ctx: &egui::Context) {
+        if !on() {
+            return;
+        }
+        let mut g = ST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s =
+            g.get_or_insert_with(|| S { start: Instant::now(), frames: 0, logic: 0, focused: 0, last: None, max_gap: 0.0, causes: HashMap::new() });
+        s.frames += 1;
+        s.focused += u32::from(ctx.input(|i| i.focused));
+        let now = Instant::now();
+        if let Some(prev) = s.last.replace(now) {
+            s.max_gap = s.max_gap.max(now.duration_since(prev).as_secs_f64());
+        }
+        for c in ctx.repaint_causes() {
+            let c = format!("{c}").replace('\\', "/");
+            let c = c.rfind("crates/").map_or(c.clone(), |i| c[i..].to_owned());
+            *s.causes.entry(c).or_default() += 1;
+        }
+        flush(s);
+    }
+    fn flush(s: &mut S) {
+        let el = s.start.elapsed().as_secs_f64();
+        if el >= 5.0 {
+            let mut v: Vec<_> = s.causes.drain().collect();
+            v.sort_by_key(|c| std::cmp::Reverse(c.1));
+            log::info!(
+                "DIAG_FRAMES fps={:.2} logic/s={:.2} focused_frames={} max_gap_ms={:.0} causes={:?}",
+                s.frames as f64 / el,
+                s.logic as f64 / el,
+                s.focused,
+                s.max_gap * 1000.0,
+                &v[..v.len().min(8)]
+            );
+            s.start = Instant::now();
+            s.frames = 0;
+            s.logic = 0;
+            s.focused = 0;
+            s.max_gap = 0.0;
         }
     }
 }
