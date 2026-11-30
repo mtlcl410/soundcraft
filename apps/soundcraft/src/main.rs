@@ -16,6 +16,7 @@ mod build_channel;
 mod build_flavor;
 mod config;
 mod control_server;
+mod diag_warp;
 mod env;
 #[cfg(any(target_os = "windows", test))]
 mod graphics;
@@ -103,7 +104,13 @@ impl eframe::App for App {
         self.0.before_input(ctx);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        diag_warp::frame_cpu(frame.info().cpu_usage);
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
+        // DIAGNOSTIC ONLY (#405): SOUNDCRAFT_DIAG_BLANK=1 draws one label instead of SoundCraft's interface.
+        if diag_warp::blank() {
+            ui.label("SOUNDCRAFT_DIAG_BLANK: SoundCraft's interface is not drawn");
+            return;
+        }
         self.0.guarded(|app| app.ui(ui));
     }
     fn on_exit(&mut self) {
@@ -377,11 +384,14 @@ fn main() -> eframe::Result {
         let shown = unclean_notice_shown.clone();
         move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
     };
+    diag_warp::apply_overrides(&mut options);
+    let diag_options = diag_warp::DiagOptions::of(&options);
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
         options,
         Box::new(move |cc| {
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+            diag_warp::install(cc, &diag_options);
             let player =
                 if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
             let mut app = SoundApp::new(engine, player, services());
