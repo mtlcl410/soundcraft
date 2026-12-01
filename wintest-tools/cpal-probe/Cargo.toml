@@ -15,6 +15,8 @@ cpal = "=0.18.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = { version = "=0.18.2", features = ["asio"] }
+# `--host asio-direct`: the same asio-sys cpal 0.18.2's asio feature uses, driven directly.
+asio-sys = "=0.4.0"
 
 [profile.release]
 debug = false

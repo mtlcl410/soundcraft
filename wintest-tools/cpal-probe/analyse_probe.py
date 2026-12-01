@@ -20,18 +20,35 @@ from collections import Counter
 
 
 def parse_log(path):
-    meta, sections, cur = [], {"out": [], "in": []}, None
+    # [out]/[in]: idx,frames,cb_ns,ts_ns,wall_ns. asio-direct logs also have [asio]
+    # (idx,buffer_index,callback_flag,sys_ns,dur_ns) and [pulses] (pulse,buffer_index,switch).
+    meta, sections, cur = [], {"out": [], "in": [], "asio": [], "pulses": []}, None
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\n")
             if line.startswith("#"):
                 meta.append(line[1:].strip())
-            elif line in ("[out]", "[in]"):
-                cur = line[1:-1]
-            elif cur and line and not line.startswith("idx"):
-                idx, frames, cb, ts, wall = line.split(",")
-                sections[cur].append((int(idx), int(frames), int(cb), int(ts), int(wall)))
+            elif line.startswith("[") and line.endswith("]"):
+                cur = line[1:-1] if line[1:-1] in sections else None
+            elif cur and line and not line[0].isalpha():
+                sections[cur].append(tuple(int(v) for v in line.split(",")))
     return meta, sections
+
+
+def asio_report(rows, pulses):
+    """asio-direct only: buffer index sequence, callback durations, pulses per buffer half."""
+    if not rows:
+        return
+    idx = [r[1] for r in rows]
+    repeats = sum(1 for a, b in zip(idx, idx[1:]) if a == b)
+    dur = sorted(r[4] / 1e3 for r in rows)
+    print(f"[asio] switches logged: {len(rows)}; index repeats (same half twice in a row): {repeats};"
+          f" first indices {''.join(map(str, idx[:24]))}")
+    print(f"  callback duration us: p50 {dur[int((len(dur) - 1) * 0.5)]:.1f}  p99 {dur[int((len(dur) - 1) * 0.99)]:.1f}"
+          f"  max {dur[-1]:.1f}")
+    if pulses:
+        halves = "".join(str(p[1]) for p in pulses)
+        print(f"  pulses written: {len(pulses)}; buffer half per pulse: {halves}")
 
 
 def read_wav(path):
@@ -186,11 +203,22 @@ def main():
     if w_out is not None and w_in is not None:
         d = (w_in - w_out) / 1e9
         print(f"first callback: in - out = {d * 1e3:+.3f} ms ({d * period:+.0f} frames)")
+    asio_report(sec["asio"], sec["pulses"])
     if len(args) > 1:
         rate, samples = read_wav(args[1])
         if rate != period:
             print(f"  note: WAV rate {rate} != period {period}")
-        wav_report(samples, period, thr)
+        pulses = wav_report(samples, period, thr)
+        if sec["pulses"] and pulses:
+            # Which written pulses arrived: pulse number k is expected near k * period + round trip.
+            rt = pulses[0] % period
+            got = {round((p - rt) / period) for p in pulses}
+            marks = "".join("x" if p[0] in got else "." for p in sec["pulses"])
+            miss = [(p[0], p[1]) for p in sec["pulses"] if p[0] not in got]
+            print(f"  arrived per written pulse (x = found, . = missing): {marks}")
+            if miss:
+                c = Counter(h for _, h in miss)
+                print(f"  missing pulses by buffer half: {dict(sorted(c.items()))}; first (pulse, half): {miss[:10]}")
 
 
 if __name__ == "__main__":

@@ -21,8 +21,16 @@
 //!              [--in-chans N] [--out-chans N] [--out-only]
 //!              [--teardown legacy|drop|pause-then-drop]
 //!              [--reopen K] [--reopen-secs 8] [--enum all|lazy]
+//!   cpal-probe --host asio-direct [--list] --out "<driver>" --in "<driver>" [--in-ch N]
+//!              [--in-chans N] [--out-chans N] [--secs 60] [--buffer N] [--reopen K]
+//!              [--reopen-secs 8] [--wav <path>] [--log <path>]      (Windows only)
 //!
 //! `--out` or `--in` may be left out to run one direction only.
+//!
+//! * `--host asio-direct` (Windows): no cpal host at all; asio-sys 0.4.0 directly, loading only
+//!   the named driver, one ASIOCreateBuffers for inputs + outputs, one ASIOStart, and an explicit,
+//!   logged ASIOStop / ASIODisposeBuffers / ASIOExit. See `asio_direct.rs`. `--order`,
+//!   `--teardown` and `--enum` do not apply there.
 //!
 //! * `--in-chans N` / `--out-chans N`: open only the first N channels of that direction (default:
 //!   all the device reports). On ASIO, cpal creates ASIO buffers for channels 0..N only.
@@ -45,6 +53,9 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig, I24};
+
+#[cfg(windows)]
+mod asio_direct;
 
 const RATE: u32 = 48_000;
 const PULSE: f32 = 0.1; // -20 dBFS
@@ -97,7 +108,9 @@ fn usage() -> ! {
          [--out \"<device>\"] [--in \"<device>\"] [--in-ch N] [--secs 60]\n             \
          [--order in-first|out-first] [--buffer N] [--wav <path>] [--log <path>]\n             \
          [--in-chans N] [--out-chans N] [--out-only] [--teardown legacy|drop|pause-then-drop]\n             \
-         [--reopen K] [--reopen-secs 8] [--enum all|lazy]"
+         [--reopen K] [--reopen-secs 8] [--enum all|lazy]\n  cpal-probe --host asio-direct (Windows) \
+         [--list] --out \"<driver>\" --in \"<driver>\" [--in-ch N] [--in-chans N] [--out-chans N]\n             \
+         [--secs 60] [--buffer N] [--reopen K] [--reopen-secs 8] [--wav <path>] [--log <path>]"
     );
     std::process::exit(2);
 }
@@ -178,6 +191,9 @@ fn parse_args() -> Args {
     }
     if !a.list && a.host.is_empty() {
         usage();
+    }
+    if a.host == "asio-direct" && a.list {
+        return a;
     }
     if !a.list && a.out.is_none() && a.inp.is_none() {
         eprintln!("give --out and/or --in");
@@ -791,6 +807,23 @@ fn run_take(a: &Args, host: &cpal::Host, proc_start: Instant, take: u32, secs: u
 fn main() {
     let a = parse_args();
     let proc_start = Instant::now();
+    if a.host == "asio-direct" {
+        // Never create a cpal host here: cpal's ASIO host and this mode would share asio-sys's
+        // global callback tables.
+        #[cfg(windows)]
+        {
+            // Every take has torn the driver down (logged) before this returns.
+            if !asio_direct::run(&a, proc_start) {
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("--host asio-direct is Windows only (ASIO)");
+            std::process::exit(2);
+        }
+    }
     let host = pick_host(&a.host);
     if a.list {
         list(&host);

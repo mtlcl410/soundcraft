@@ -19,7 +19,8 @@ arrays; the log gets a summary (`#` lines) plus `[out]` and `[in]` CSV sections.
 **Turn the monitors and headphones down**: every output gets one click per second.
 
 Follow-up stages (fewer channels, teardown variants, in-process reopen): see
-[WINDOWS-STEPS-VARIANTS.md](WINDOWS-STEPS-VARIANTS.md).
+[WINDOWS-STEPS-VARIANTS.md](WINDOWS-STEPS-VARIANTS.md). asio-sys driven directly, without cpal's
+ASIO host (`--host asio-direct`): see [WINDOWS-STEPS-DIRECT.md](WINDOWS-STEPS-DIRECT.md).
 
 ## 0. Pre-check (PowerShell)
 
