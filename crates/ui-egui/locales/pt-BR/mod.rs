@@ -1377,6 +1377,22 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
         "is available again" => "está disponível novamente",
         "SoundCraft reopens it when it is back." => "O SoundCraft o reabrirá quando ele voltar.",
+        "Audio device “{name}” is disconnected. SoundCraft reopens it when it is back." => {
+            "O dispositivo de áudio “{name}” está desconectado. O SoundCraft o reabrirá quando ele voltar."
+        }
+        "Audio device “{name}” is back. SoundCraft reopened it." => "O dispositivo de áudio “{name}” voltou. O SoundCraft o reabriu.",
+        "Audio device “{want}” is not available: SoundCraft opened “{opened}” instead. Choose the device again in Setup › Playback Engine once it is connected." => {
+            "O dispositivo de áudio “{want}” não está disponível: o SoundCraft abriu “{opened}” no lugar dele. Escolha o dispositivo de novo em Configuração › Mecanismo de reprodução quando ele estiver conectado."
+        }
+        "Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface." => {
+            "Entrada de áudio “{name}”: {inputs} entrega apenas silêncio. Verifique o cabo ou a interface."
+        }
+        "Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface." => {
+            "Entrada de áudio “{name}”: {inputs} entregam apenas silêncio. Verifique o cabo ou a interface."
+        }
+        "{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface." => {
+            "{done}, mas {inputs} gravou apenas silêncio (todas as amostras exatamente zero). Verifique o cabo ou a interface."
+        }
         "marker" => "marcador",
         "modified" => "modificado",
         "movie offline" => "filme indisponível",
