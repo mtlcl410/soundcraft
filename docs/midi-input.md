@@ -88,6 +88,12 @@ stop goes to the start of the pass; in loop recording, a key heard just before t
 belongs to that round. Without a reported output latency, the position the engine was rendering is
 used. What the instrument plays live is not delayed by this.
 
+A driver that leaves part of its output latency out of its report leaves recorded MIDI late by that
+part. Setup › Playback Engine › **Driver error compensation** › **Output** (in samples, kept for the
+devices in use) moves recorded MIDI earlier by that much; audio takes move by Input and Output
+together. Measure the total with a click through a loopback cable and enter it as Input; move a part
+to Output only when recorded MIDI still lands late against the heard click.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
 

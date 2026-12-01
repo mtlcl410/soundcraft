@@ -252,9 +252,11 @@ impl SoundApp {
     }
 
     /// Session samples the take's first sample precedes `start` by: from when the input captured
-    /// it to when the output played the sample at `start`, both as the devices report them, less
-    /// the record offset. Without both moments (no device), without both reported latencies, or
-    /// with an implausible difference of a second or more, only the record offset applies. In `looped`
+    /// it to when the output played the sample at `start`, both as the devices report them, plus
+    /// the latency the drivers leave out of those reports (the driver error compensation of the
+    /// devices in use), less the record offset (see [`placed`]). Without both moments (no device),
+    /// without both reported latencies, or with an implausible difference of a second or more,
+    /// only the record offset applies. In `looped`
     /// playback the sample at `start` is heard once a round: the round the take began in counts,
     /// as latched when the pass began. Only when nothing was latched (no output stamp yet) is it
     /// the round nearest the capture, which is right while the take's offset is under half a round.
