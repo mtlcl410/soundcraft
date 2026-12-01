@@ -1432,6 +1432,36 @@ mod tests {
         }
     }
 
+    /// The driver error compensation belongs to the audio choice it was measured on: another choice
+    /// starts at none, and going back finds the value again. A layout recall keeps it.
+    #[test]
+    fn the_driver_error_compensation_is_kept_per_audio_choice() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app.ui.audio.output = Some("ASIO4ALL v2".into());
+        app.ui.set_driver_error(Some(645), None);
+        app.ui.set_driver_error(None, Some(-10));
+        assert_eq!(app.ui.driver_error(), (645, -10));
+        // The buffer is not part of the choice: the error measured does not change with it.
+        app.ui.audio.buffer_size = Some(1024);
+        assert_eq!(app.ui.driver_error(), (645, -10));
+        app.ui.audio.output = Some("Model 12 ASIO".into());
+        assert_eq!(app.ui.driver_error(), (0, 0), "another driver has its own");
+        app.ui.audio.output = Some("ASIO4ALL v2".into());
+        let saved = serde_json::to_value(crate::UiState::default()).unwrap();
+        crate::windows::recall_configuration(&mut app, &saved).unwrap();
+        app.ui.audio = crate::UiState::default().audio;
+        app.ui.audio.system = Some("ASIO".into());
+        app.ui.audio.output = Some("ASIO4ALL v2".into());
+        assert_eq!(app.ui.driver_error(), (645, -10), "a layout recall keeps the calibration");
+        // Back at 0 both ways the entry goes.
+        app.ui.set_driver_error(Some(0), Some(0));
+        assert!(app.ui.driver_errors.is_empty());
+        // `ui.set` refuses a share out of range.
+        let bad = json!({"driver_errors": [{"system": "ASIO", "input": crate::DRIVER_ERROR_LIMIT + 1}]});
+        assert!(app.run("ui.set", bad).is_err());
+    }
+
     /// `ui.set` holds the record offset to the range Setup > Playback Engine allows: a punch
     /// waits a negative offset out, so an unbounded one would never finish.
     #[test]

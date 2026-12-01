@@ -880,6 +880,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             let limit = crate::RECORD_OFFSET_LIMIT;
                             return Some(Err(format!("`record_offset` must be a whole number of samples within ±{limit}")));
                         }
+                        let limit = crate::DRIVER_ERROR_LIMIT;
+                        if ns.driver_errors.iter().any(|e| e.input.abs() > limit || e.output.abs() > limit) {
+                            return Some(Err(format!("`driver_errors` shares must be whole numbers of samples within ±{limit}")));
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;

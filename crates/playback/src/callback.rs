@@ -426,12 +426,15 @@ impl AudioState {
     }
 
     /// How far behind `pos` the playhead the player hears is: the output latency the stream
-    /// reports (from a callback to when its first frame is heard), in session frames at the
-    /// transport speed `speed`. The device buffer is filled with whole blocks, so the next frame
-    /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
-    /// stream has not reported a latency (the silent clock, or before its first report).
+    /// reports (from a callback to when its first frame is heard) plus the output latency the
+    /// driver leaves out of that report (the driver error compensation's output share), in
+    /// session frames at the transport speed `speed` (see [`super::latency::heard_lag`]). The
+    /// device buffer is filled with whole blocks, so the next frame out is the one at `pos` (to
+    /// within a frame when the device rate differs). 0 when the stream has not reported a latency
+    /// (the silent clock, or before its first report).
     fn heard_lag(&self, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * self.session.sample_rate.as_f64() * speed).round() as i64)
+        let missing = self.shared.output_error.load(Ordering::Relaxed);
+        super::latency::heard_lag(self.shared.output_latency.get(), missing, self.session.sample_rate.as_f64(), speed)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.

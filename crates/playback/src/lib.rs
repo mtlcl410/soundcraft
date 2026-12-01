@@ -156,6 +156,9 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`Player::output_latency`]).
     output_latency: latency::ReportedLatency,
+    /// Session samples of output latency the driver leaves out of its report (see
+    /// [`Player::set_output_error`]).
+    output_error: AtomicI64,
     /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
     heard: latency::HeardStamps,
 }
@@ -254,6 +257,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
+            output_error: AtomicI64::new(0),
             heard: latency::HeardStamps::default(),
         });
         let want = session.sample_rate.hz();
@@ -600,10 +604,20 @@ impl Player {
     }
 
     /// How far behind the audio engine's playhead the player hears, in session frames at
-    /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
+    /// `rate` Hz and the transport speed: the output latency the stream reports plus the output
+    /// share of the driver error compensation ([`Player::set_output_error`]), 0 while none is
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
     pub fn heard_lag(&self, rate: u32) -> Samples {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+        let missing = self.shared.output_error.load(Ordering::Relaxed);
+        latency::heard_lag(self.shared.output_latency.get(), missing, f64::from(rate), f64::from(self.speed()))
+    }
+
+    /// Set the session samples of output latency the driver leaves out of its report (the output
+    /// share of the driver error compensation; negative when it reports too much). Recorded MIDI
+    /// is placed that much earlier on top of the reported output latency ([`Player::heard_lag`]);
+    /// nothing else the player does changes.
+    pub fn set_output_error(&self, samples: Samples) {
+        self.shared.output_error.store(samples, Ordering::Relaxed);
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

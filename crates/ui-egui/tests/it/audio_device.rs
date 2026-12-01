@@ -53,6 +53,46 @@ fn the_record_offset_is_set_by_command_within_its_range_without_reopening_the_de
     assert_eq!((r["record_offset"].as_i64(), app.ui.record_offset), (Some(128), 128));
 }
 
+#[test]
+fn the_driver_error_compensation_is_set_by_command_for_the_device_choice_without_reopening_it() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let before = app.ui.audio.clone();
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["driver_error"], json!({"input": 0, "output": 0}), "none until set");
+    let r = app.run("ui.audio_device", json!({"driver_error": {"input": 645}})).unwrap();
+    assert_eq!(r["driver_error"], json!({"input": 645, "output": 0}));
+    assert_eq!(app.ui.audio, before, "the device choice is untouched");
+    for bad in [json!({"input": 48_001}), json!({"output": 1.5}), json!({"input": "12"}), json!({"total": 5}), json!(645)] {
+        assert!(app.run("ui.audio_device", json!({"driver_error": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(app.ui.driver_error(), (645, 0), "a refused value changes nothing");
+    let r = app.run("setup.playback_engine", json!({"driver_error": {"output": 120}})).unwrap();
+    assert_eq!(r["driver_error"], json!({"input": 645, "output": 120}), "one share set, the other kept");
+    let r = app.run("setup.hardware", json!({})).unwrap();
+    assert_eq!(r["driver_error"], json!({"input": 645, "output": 120}));
+}
+
+/// The Playback Engine's driver error compensation fields edit the value of the choice in use.
+#[test]
+fn the_playback_engine_edits_the_driver_error_compensation_of_the_choice_in_use() {
+    let mut h = playback_engine_harness(256);
+    let field = |h: &Harness<'_, SoundApp>, name: &str| h.get_by_label(name).value().unwrap_or_default();
+    assert_eq!(field(&h, "Driver error compensation, input"), "0");
+    h.get_by_label("Driver error compensation, input").set_value_accesskit(645.0);
+    h.run_steps(2);
+    h.get_by_label("Driver error compensation, output").set_value_accesskit(-20.0);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.driver_error(), (645, -20));
+    // Out of range is held to the range.
+    h.get_by_label("Driver error compensation, output").set_value_accesskit(1e9);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.driver_error(), (645, 48_000));
+    // Another device choice shows its own (none).
+    h.state_mut().ui.audio.output = Some("Elsewhere".into());
+    h.run_steps(3);
+    assert_eq!(field(&h, "Driver error compensation, input"), "0");
+}
+
 fn new_app() -> SoundApp {
     SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
 }

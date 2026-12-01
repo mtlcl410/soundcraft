@@ -147,6 +147,9 @@ impl SoundApp {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
+            // The pass places its MIDI with the output share of the driver error compensation of
+            // the devices it records on.
+            p.set_output_error(self.ui.driver_error().1);
             p.set_recording(true);
         }
         let already_playing = self.is_playing();
@@ -278,9 +281,9 @@ impl SoundApp {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
                 if offset.unsigned_abs() as f64 >= rate {
                     log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
-                    0
+                    None
                 } else {
-                    offset
+                    Some(offset)
                 }
             }
             None => {
@@ -290,10 +293,11 @@ impl SoundApp {
                     captured.is_some(),
                     round_trip.is_some()
                 );
-                0
+                None
             }
         };
-        measured.saturating_sub(self.ui.record_offset)
+        let (input_error, output_error) = self.ui.driver_error();
+        placed(measured, input_error.saturating_add(output_error), self.ui.record_offset)
     }
 
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then
@@ -317,7 +321,9 @@ impl SoundApp {
             && let Some(wait) = punch_tail(
                 self.player.as_ref().and_then(|p| p.output_latency()),
                 self.recorder.as_ref().and_then(|r| r.input_latency()),
-                self.ui.record_offset,
+                // The driver error compensation places the take earlier, as a negative record
+                // offset does.
+                self.ui.record_offset.saturating_sub(driver_error_total(self.ui.driver_error())),
                 self.engine.session().sample_rate.as_f64(),
             )
         {
@@ -700,9 +706,48 @@ fn punch_tail(
     Some(round_trip + earlier).filter(|wait| !wait.is_zero())
 }
 
+/// Where a take goes, as session samples it is placed earlier by: `measured` from the device
+/// timing (see `SoundApp::placement_offset`) plus `driver_error`, the latency the drivers leave out
+/// of their reports (the driver error compensation, input and output together), less the
+/// `record_offset`. Without the device timing (`None`) only the record offset applies: the
+/// compensation corrects the reports, and the take was not placed by them.
+fn placed(measured: Option<Samples>, driver_error: Samples, record_offset: Samples) -> Samples {
+    measured.map_or(0, |m| m.saturating_add(driver_error)).saturating_sub(record_offset)
+}
+
+/// Input and output shares of the driver error compensation together: the round trip the
+/// reports leave out.
+fn driver_error_total((input, output): (Samples, Samples)) -> Samples {
+    input.saturating_add(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_error_compensation_moves_a_take_placed_by_the_device_timing_by_exactly_that_much() {
+        // 1305 measured from the reports, record offset 0.
+        assert_eq!(placed(Some(1_305), 0, 0), 1_305, "no compensation: as the reports place it");
+        for n in [1, 645, -50] {
+            assert_eq!(placed(Some(1_305), n, 0) - placed(Some(1_305), 0, 0), n, "{n}");
+        }
+        // The record offset still applies on top, positive later.
+        assert_eq!(placed(Some(1_305), 645, 100), 1_305 + 645 - 100);
+        // Without the device timing only the record offset places the take.
+        assert_eq!(placed(None, 645, 100), -100);
+        assert_eq!(driver_error_total((600, 45)), 645);
+    }
+
+    #[test]
+    fn a_punch_keeps_recording_for_the_driver_error_compensation_too() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // 645 samples at 48 kHz place the take 13.4375 ms earlier: the input records that much longer.
+        let base = punch_tail(Some(ms(5)), Some(ms(5)), 0, 48_000.0).unwrap();
+        let longer = punch_tail(Some(ms(5)), Some(ms(5)), -645, 48_000.0).unwrap();
+        assert_eq!(longer - base, Duration::from_micros(13_437) + Duration::from_nanos(500));
+    }
 
     #[test]
     fn a_punch_keeps_recording_for_the_reported_round_trip() {

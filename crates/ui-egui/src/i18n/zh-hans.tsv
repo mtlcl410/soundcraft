@@ -1424,6 +1424,10 @@ automation	trim	微调
 	Latency	延迟
 	Record offset	录音偏移
 	Moves recorded takes by this many samples: positive places them later, negative earlier.	将录音移动此数量的采样：大于零时后移，小于零时前移。
+	Driver error compensation	驱动误差补偿
+	Driver error compensation, input	驱动误差补偿（输入）
+	Driver error compensation, output	驱动误差补偿（输出）
+	Latency the driver leaves out of its reports, kept for these devices. Audio takes move earlier by input and output together, recorded MIDI by the output part. Negative: the driver reports too much.	驱动在其报告中遗漏的延迟，按这些设备分别保存。音频录音按输入与输出之和前移，录制的 MIDI 只按输出部分前移。为负值时表示驱动报告的延迟过多。
 	samples	采样
 	not reported	未报告
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）

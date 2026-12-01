@@ -79,6 +79,38 @@ pub use state::{DragSource, MainWindow};
 /// The record offset's range in session samples, either way: two seconds at 48 kHz.
 pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
 
+/// The driver error compensation's range in session samples, for each of input and output and
+/// either way: one second at 48 kHz, where a take placed by the device timing is already refused
+/// as implausible.
+pub(crate) const DRIVER_ERROR_LIMIT: i64 = 48_000;
+
+/// Driver error compensation for one audio choice (Setup › Playback Engine): the latency a
+/// driver leaves out of its reports, as measured for that choice. Kept per machine, like the
+/// record offset, and per audio system, output and input device as [`UiState::audio`] names them
+/// (`None`: the default), so a value measured for one driver is not applied to another. The
+/// buffer size and sample rate are not part of the key: the error measured is the part that does
+/// not change with the buffer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DriverError {
+    pub system: Option<String>,
+    pub output_device: Option<String>,
+    pub input_device: Option<String>,
+    /// Session samples of input latency the driver leaves out of its report (negative: it reports
+    /// that much too much). An audio take is placed this much earlier.
+    pub input: i64,
+    /// Session samples of output latency the driver leaves out of its report (negative: it
+    /// reports that much too much). An audio take, and recorded MIDI, are placed this much
+    /// earlier: MIDI is placed where it was heard, one output latency behind the render.
+    pub output: i64,
+}
+
+impl DriverError {
+    fn is_for(&self, audio: &soundcraft_playback::AudioConfig) -> bool {
+        self.system == audio.system && self.output_device == audio.output && self.input_device == audio.input
+    }
+}
+
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
 static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -160,6 +192,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Driver error compensation (Setup › Playback Engine), one entry per audio choice that has
+    /// one (see [`DriverError`]); each share within ±[`DRIVER_ERROR_LIMIT`].
+    pub driver_errors: Vec<DriverError>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -190,6 +225,40 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+}
+
+impl UiState {
+    /// The driver error compensation of the audio choice in use, `(input, output)` in session
+    /// samples, each held to ±[`DRIVER_ERROR_LIMIT`]; `(0, 0)` when that choice has none.
+    pub fn driver_error(&self) -> (i64, i64) {
+        let clamp = |n: i64| n.clamp(-DRIVER_ERROR_LIMIT, DRIVER_ERROR_LIMIT);
+        self.driver_errors.iter().find(|e| e.is_for(&self.audio)).map_or((0, 0), |e| (clamp(e.input), clamp(e.output)))
+    }
+
+    /// Set the input and/or output share of the driver error compensation for the audio choice in
+    /// use; a choice back at 0 both ways keeps no entry.
+    pub(crate) fn set_driver_error(&mut self, input: Option<i64>, output: Option<i64>) {
+        let index = match self.driver_errors.iter().position(|e| e.is_for(&self.audio)) {
+            Some(i) => i,
+            None => {
+                let a = &self.audio;
+                let entry =
+                    DriverError { system: a.system.clone(), output_device: a.output.clone(), input_device: a.input.clone(), input: 0, output: 0 };
+                self.driver_errors.push(entry);
+                self.driver_errors.len() - 1
+            }
+        };
+        let e = &mut self.driver_errors[index];
+        if let Some(n) = input {
+            e.input = n;
+        }
+        if let Some(n) = output {
+            e.output = n;
+        }
+        if e.input == 0 && e.output == 0 {
+            self.driver_errors.remove(index);
+        }
+    }
 }
 
 impl Default for UiState {
@@ -239,6 +308,7 @@ impl Default for UiState {
             sends_default: preferences::SendsDefault::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             record_offset: 0,
+            driver_errors: Vec::new(),
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,

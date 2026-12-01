@@ -148,6 +148,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -260,6 +261,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -325,6 +327,7 @@ fn audio_state_plays_and_stops_at_end() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -345,6 +348,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -376,6 +380,7 @@ fn audio_output_state_and_commands(format: soundcraft_model::ChannelFormat, chan
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -575,6 +580,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -610,6 +616,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -753,6 +760,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -784,6 +792,7 @@ fn looping_wraps() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -818,6 +827,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             heard: Default::default(),
+            output_error: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -851,6 +861,7 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -881,6 +892,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -1028,6 +1040,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -1192,6 +1205,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
         heard: Default::default(),
+        output_error: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2091,6 +2105,36 @@ fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rend
     rec.clear();
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96]);
+}
+
+/// Where one key, pressed 2 ms before the fourth callback of a pass from 48 000, is recorded
+/// with `missing` samples of output latency the driver leaves out of its 480-frame report.
+fn recorded_with_output_error(missing: Samples) -> Samples {
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    st.shared.output_error.store(missing, Ordering::Relaxed);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    rec[0].at
+}
+
+#[test]
+fn the_output_share_of_the_driver_error_compensation_moves_recorded_midi_by_exactly_that_much() {
+    let reported = recorded_with_output_error(0);
+    // That callback renders from 51 072; the player hears 480 reported frames behind it.
+    assert_eq!(reported, 51_072 - 96 - 480, "no compensation: the reported latency alone");
+    for missing in [1, 64, 645, -100] {
+        assert_eq!(recorded_with_output_error(missing), reported - missing, "{missing}");
+    }
 }
 
 #[test]

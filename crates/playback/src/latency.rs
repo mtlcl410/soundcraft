@@ -412,6 +412,16 @@ pub fn frames(latency: Duration, rate: u32) -> u64 {
     (latency.as_secs_f64() * f64::from(rate)).round() as u64
 }
 
+/// How far behind the audio engine's playhead the player hears, in session frames at `rate` Hz
+/// and the transport speed `speed`: the reported output `latency` plus `missing`, the session
+/// samples of output latency the driver leaves out of its report (the output share of the driver
+/// error compensation, negative for a driver that reports too much). Never below 0: the player
+/// does not hear ahead of the render. 0 when nothing was reported (the silent clock, or before the
+/// stream's first report): the compensation corrects a report and does not stand in for one.
+pub fn heard_lag(latency: Option<Duration>, missing: i64, rate: f64, speed: f64) -> i64 {
+    latency.map_or(0, |l| ((l.as_secs_f64() * rate + missing as f64) * speed).round().max(0.0) as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +718,19 @@ mod tests {
         assert_eq!(shown(Some(Duration::ZERO)), None);
         assert_eq!(shown(Some(Duration::from_micros(6750))), Some(Duration::from_micros(6750)));
         assert_eq!(shown(None), None);
+    }
+
+    #[test]
+    fn the_heard_lag_adds_the_output_latency_the_driver_leaves_out() {
+        let reported = Some(Duration::from_millis(10));
+        assert_eq!(heard_lag(reported, 0, 48_000.0, 1.0), 480, "no compensation: the report alone");
+        assert_eq!(heard_lag(reported, 300, 48_000.0, 1.0), 780);
+        assert_eq!(heard_lag(reported, -200, 48_000.0, 1.0), 280, "a driver that reports too much");
+        assert_eq!(heard_lag(reported, -900, 48_000.0, 1.0), 0, "never ahead of the render");
+        // At half speed the same time covers half the session frames.
+        assert_eq!(heard_lag(reported, 300, 48_000.0, 0.5), 390);
+        // Nothing reported: the compensation does not stand in for a report.
+        assert_eq!(heard_lag(None, 300, 48_000.0, 1.0), 0);
     }
 
     #[test]

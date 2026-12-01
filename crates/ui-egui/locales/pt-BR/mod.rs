@@ -127,6 +127,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Input" => "Entrada",
         "Latency" => "Latência",
         "Record offset" => "Deslocamento de gravação",
+        "Driver error compensation" => "Compensação de erro do driver",
+        "Driver error compensation, input" => "Compensação de erro do driver, entrada",
+        "Driver error compensation, output" => "Compensação de erro do driver, saída",
+        "Latency the driver leaves out of its reports, kept for these devices. Audio takes move earlier by input and output together, recorded MIDI by the output part. Negative: the driver reports too much." => {
+            "Latência que o driver deixa de informar, guardada para estes dispositivos. As tomadas de áudio vão para antes pela soma de entrada e saída; o MIDI gravado, só pela parte de saída. Negativo: o driver informa latência demais."
+        }
         "Moves recorded takes by this many samples: positive places them later, negative earlier." => {
             "Desloca as tomadas gravadas por este número de amostras: positivo as coloca mais tarde, negativo mais cedo."
         }

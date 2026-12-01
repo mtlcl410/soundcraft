@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
 use crate::theme::{Tokens, mono, rgb};
-use crate::{RECORD_OFFSET_LIMIT, SoundApp};
+use crate::{DRIVER_ERROR_LIMIT, RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -447,8 +447,10 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
-    // The record offset calibrates this machine's interface, not a window layout.
+    // The record offset and the driver error compensation calibrate this machine's interface, not
+    // a window layout.
     st.record_offset = app.ui.record_offset;
+    st.driver_errors = app.ui.driver_errors.clone();
     st.sends_default = app.ui.sends_default;
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
@@ -742,6 +744,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(crate::localization::text("samples"));
             });
             ui.end_row();
+            driver_error_row(app, ui);
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -787,14 +790,66 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_playback_engine = open;
 }
 
+/// The Playback Engine's driver error compensation row: the input and output latency the drivers
+/// of the chosen devices leave out of their reports, kept for that choice (see
+/// [`crate::DriverError`]).
+fn driver_error_row(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let label = ui.label(crate::localization::text("Driver error compensation"));
+    let hint = crate::localization::text(
+        "Latency the driver leaves out of its reports, kept for these devices. Audio takes move earlier by input and output together, recorded MIDI by the output part. Negative: the driver reports too much.",
+    );
+    label.on_hover_text(hint);
+    ui.horizontal(|ui| {
+        let (mut input, mut output) = app.ui.driver_error();
+        let range = -DRIVER_ERROR_LIMIT..=DRIVER_ERROR_LIMIT;
+        ui.label(crate::localization::text("Input"));
+        let field = ui.add(egui::DragValue::new(&mut input).range(range.clone())).on_hover_text(hint);
+        if field.accessible_name(crate::localization::text("Driver error compensation, input")).changed() {
+            app.ui.set_driver_error(Some(input), None);
+        }
+        ui.label(crate::localization::text("Output"));
+        let field = ui.add(egui::DragValue::new(&mut output).range(range)).on_hover_text(hint);
+        if field.accessible_name(crate::localization::text("Driver error compensation, output")).changed() {
+            app.ui.set_driver_error(None, Some(output));
+        }
+        ui.label(crate::localization::text("samples"));
+    });
+    ui.end_row();
+}
+
+/// `driver_error` of `ui.audio_device` / `setup.playback_engine`: `{input?, output?}`, each whole
+/// samples within ±48000. `None` when absent.
+fn driver_error_param(p: &serde_json::Value) -> Result<Option<(Option<i64>, Option<i64>)>, String> {
+    let Some(v) = p.get("driver_error") else { return Ok(None) };
+    let message = || format!("`driver_error` must be {{input?, output?}}, each a whole number of samples within ±{DRIVER_ERROR_LIMIT}");
+    let obj = v.as_object().ok_or_else(message)?;
+    if obj.keys().any(|k| k != "input" && k != "output") {
+        return Err(message());
+    }
+    let share = |key: &str| match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_i64().filter(|n| (-DRIVER_ERROR_LIMIT..=DRIVER_ERROR_LIMIT).contains(n)).map(Some).ok_or_else(message),
+    };
+    Ok(Some((share("input")?, share("output")?)))
+}
+
+/// The driver error compensation of the audio choice in use, as the commands return it.
+fn driver_error_json(app: &SoundApp) -> serde_json::Value {
+    let (input, output) = app.ui.driver_error();
+    json!({"input": input, "output": output})
+}
+
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
-/// record offset without reopening them. Always returns the choice, the open device (with the
+/// record offset without reopening them; `driver_error?: {input?, output?}` (whole samples within
+/// ±48000 each) sets the driver error compensation of the choice in use, after any device change
+/// in the same call. Always returns the choice, the open device (with the
 /// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
 /// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
 /// the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
-/// nothing was reported, the report was zero, or the stream was lost) and the `record_offset`.
+/// nothing was reported, the report was zero, or the stream was lost), the `record_offset` and the
+/// `driver_error` (`{input, output}`).
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let record_offset = match p.get("record_offset") {
@@ -805,6 +860,7 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
                 .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
         ),
     };
+    let driver_error = driver_error_param(p)?;
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -832,12 +888,16 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
     }
+    if let Some((input, output)) = driver_error {
+        app.ui.set_driver_error(input, output);
+    }
     let mut out = json!({
         "config": app.ui.audio,
         "device": device,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "driver_error": driver_error_json(app),
     });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
@@ -907,12 +967,13 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 
 /// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
-/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// `record_offset` is whole samples within ±96000 and `driver_error` `{input?, output?}` whole
+/// samples within ±48000 each (no reopen); all go through
 /// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
 /// after the device change has been accepted. The result is the open device: its name, the buffer
 /// actually in use (`buffer_size`, null for the device default), a `buffer_note` when that is not
 /// the chosen size, its sample rate, the reported output and input `latency`, the `record_offset`,
-/// and delay compensation. `applied` is true only when an audio device is open.
+/// the `driver_error` and delay compensation. `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -925,8 +986,10 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
     }
-    if let Some(offset) = p.get("record_offset") {
-        audio.insert("record_offset".to_string(), offset.clone());
+    for key in ["record_offset", "driver_error"] {
+        if let Some(v) = p.get(key) {
+            audio.insert(key.to_string(), v.clone());
+        }
     }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
@@ -956,6 +1019,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "bit_depth": app.engine.session().bit_depth,
         "latency": latency_json(app),
         "record_offset": app.ui.record_offset,
+        "driver_error": driver_error_json(app),
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
