@@ -232,6 +232,11 @@ impl SoundApp {
         self.watch_output();
         self.watch_input();
         self.watch_signal();
+        // An input not yet heard is looked at again soon, so its silence is said within a frame of
+        // the second that tells it, not at the idle repaint.
+        if self.recorder.as_ref().is_some_and(|r| r.signal() == soundcraft_playback::record::InputSignal::Waiting) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         // A device reset is reopened on the next frame (`watch_output`): ask for it now rather
         // than at the idle repaint up to a second later.
         if self.reopen_pending.is_some() {
