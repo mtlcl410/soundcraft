@@ -280,57 +280,227 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_event_list = open;
 }
 
+/// How many notes the MIDI Keyboard window shows: four octaves.
+const KEYBOARD_NOTES: u8 = 48;
+/// The highest lowest note the window shows (C6), so the octave at C8 is drawn too; the keys end at
+/// G8, the highest MIDI note.
+const KEYBOARD_TOP_BASE: u8 = 84;
+
+fn is_black(note: u8) -> bool {
+    matches!(note % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// The lowest note the MIDI Keyboard window shows for the computer keys' `octave`: an octave below
+/// it, so those keys and their letters are drawn with room to either side (C2 for the first octave,
+/// C3) wherever Z/X move it, C-2 to C8.
+fn keyboard_base(octave: u8) -> u8 {
+    octave.saturating_sub(12).min(KEYBOARD_TOP_BASE)
+}
+
+/// Each key of the MIDI Keyboard window drawn in `r` from `base`: its note and rectangle, the white
+/// keys first, then the black keys that sit over them. The white keys share the width, so the
+/// shorter top range (C6 to G8) fills it too.
+fn keyboard_keys(r: egui::Rect, base: u8) -> Vec<(u8, egui::Rect)> {
+    let notes = base..base.saturating_add(KEYBOARD_NOTES).min(128);
+    let w = r.width() / notes.clone().filter(|n| !is_black(*n)).count().max(1) as f32;
+    let mut keys = Vec::with_capacity(usize::from(KEYBOARD_NOTES));
+    let mut white = 0usize;
+    let mut blacks = Vec::new();
+    for note in notes {
+        if is_black(note) {
+            blacks
+                .push((note, egui::Rect::from_min_size(egui::pos2(r.min.x + white as f32 * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6))));
+        } else {
+            keys.push((note, egui::Rect::from_min_size(egui::pos2(r.min.x + white as f32 * w, r.min.y), vec2(w - 1.0, r.height()))));
+            white += 1;
+        }
+    }
+    keys.extend(blacks);
+    keys
+}
+
+/// The key of the MIDI Keyboard window under `pos`: a black key where one is (they sit over the
+/// white keys), else the white key.
+fn keyboard_key_at(keys: &[(u8, egui::Rect)], pos: egui::Pos2) -> Option<u8> {
+    keys.iter().rev().find(|(_, r)| r.contains(pos)).map(|(n, _)| *n)
+}
+
+/// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device called
+/// "MIDI Keyboard" (#1752): record-enabled and monitored instruments play it, a record pass
+/// captures it, MIDI Thru and the input filter apply.
+pub(crate) fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
+    if let Some(m) = &app.midi_inputs {
+        let feed = m.feed();
+        feed.receive(feed.ports().assign(KEYBOARD_PORT), &bytes);
+    }
+}
+
+/// The port name the MIDI Keyboard window plays as.
+pub(crate) const KEYBOARD_PORT: &str = "MIDI Keyboard";
+
+/// How long a step-entered note is: an eighth note.
+const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 2;
+
+/// Step input: add `pitch` at the insertion point (relative to the clip) of the selected MIDI clip.
+/// Not during a record pass: that records what is played. Returns whether a note was added.
+pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
+    if app.engine.transport.recording {
+        return false;
+    }
+    let Some(cid) = crate::midi_editor::target_clip(app) else { return false };
+    let s = app.engine.session();
+    let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
+    let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let velocity = crate::panels::midi_keyboard_keys::velocity(app);
+    app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": STEP_TICKS, "velocity": velocity}))
+        .is_ok()
+}
+
+/// Step input: move the insertion point on by one step, after [`step_add`]. Not during a record
+/// pass: a key that step-entered before the pass started may come up during it, and the transport
+/// must not jump then.
+pub(crate) fn step_advance(app: &mut SoundApp) {
+    if app.engine.transport.recording {
+        return;
+    }
+    let s = app.engine.session();
+    let at = s.edit.selection.start;
+    let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + STEP_TICKS, s.sample_rate);
+    let _ = app.run("transport.locate", json!({"at": next}));
+}
+
+/// Where the MIDI Keyboard window keeps the key held down between passes.
+fn keyboard_held_id() -> egui::Id {
+    egui::Id::unique("midi-keyboard-held")
+}
+
+/// The key of the MIDI Keyboard window held down with the pointer (or kept from a quick click), so
+/// the computer keys leave a pitch it holds sounding.
+pub(crate) fn clicked_note(ctx: &egui::Context) -> Option<u8> {
+    ctx.data(|d| d.get_temp::<Option<u8>>(keyboard_held_id())).flatten()
+}
+
+/// Let go of the keys held down in the MIDI Keyboard window, clicked or typed. A tick while the
+/// window is hidden runs no UI pass that would see the button or key come up, so the notes end here
+/// instead.
+pub(crate) fn release_midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
+    if let Some(n) = ctx.data_mut(|d| d.remove_temp::<Option<u8>>(keyboard_held_id())).flatten() {
+        keyboard_send(app, [0x80, n, 0]);
+    }
+    crate::panels::midi_keyboard_keys::release(app, ctx);
+}
+
 fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
+    use crate::panels::midi_keyboard_keys as keys;
     let mut open = app.ui.show_midi_keyboard;
-    win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 110.0), |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::click());
-        let whites = 28;
-        let w = r.width() / whites as f32;
-        let mut wi = 0;
-        let base = 48u8;
-        let mut clicked: Option<u8> = None;
-        let pos = resp.interact_pointer_pos();
-        for p in base..base + 48 {
-            if !matches!(p % 12, 1 | 3 | 6 | 8 | 10) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w, r.min.y), vec2(w - 1.0, r.height()));
-                ui.painter().rect_filled(kr, 2.0, Color32::from_rgb(235, 235, 235));
-                if resp.clicked() && pos.is_some_and(|q| kr.contains(q)) {
-                    clicked = Some(p);
+    // The key held down, so it is let go however the press ends.
+    let held_id = keyboard_held_id();
+    let mut held: Option<u8> = ctx.data(|d| d.get_temp(held_id)).flatten();
+    // Whether `held` is kept from a quick click, to be let go on this pass rather than held down.
+    let quick_id = held_id.with("quick");
+    let kept = ctx.data(|d| d.get_temp::<bool>(quick_id)).unwrap_or(false);
+    let mut quick = false;
+    keys::update(app, ctx);
+    let typed = keys::held_notes(ctx);
+    win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 150.0), |ui| {
+        ui.horizontal(|ui| {
+            let mut on = app.ui.midi_keyboard_computer_keys;
+            // A framed button lit while on, as the Mix window's OBJECT/BED switch: unlike egui's
+            // toggle (a bare label when off) it reads as a switch in both states, and it tells
+            // assistive technology whether it is pressed.
+            let switch = ui.add(egui::Button::new(crate::localization::text("Computer Keyboard")).selected(on));
+            if switch.clicked() {
+                on = !on;
+                // Switched on, the keys play at once: the switch does not keep the keyboard.
+                if on {
+                    switch.surrender_focus();
                 }
-                wi += 1;
+            }
+            switch.on_hover_text(crate::localization::text("Play notes from the computer keyboard: A to K play the octave, Z/X move it down/up, C/V lower/raise the velocity. While on, those keys do not run shortcuts."));
+            app.ui.midi_keyboard_computer_keys = on;
+            ui.label(crate::localized_format!(
+                "Octave: {} · Velocity: {}",
+                soundcraft_midi::note_name(keys::octave(app)),
+                keys::velocity(app)
+            ));
+            // Switched off, the letters run shortcuts again (C copies, V pastes in Commands
+            // Keyboard Focus): say so where the keys are typed.
+            if !on {
+                ui.label(crate::localization::text("Computer Keyboard off: keys go to shortcuts"));
+            }
+        });
+        let base = keyboard_base(keys::octave(app));
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localization::text("MIDI Keyboard keys")));
+        let rects = keyboard_keys(r, base);
+        let lit = |p: u8| held == Some(p) || typed.contains(&p);
+        let letters = app.ui.midi_keyboard_computer_keys;
+        let first = keys::octave(app);
+        for (p, kr) in &rects {
+            let (fill, text) = match (is_black(*p), lit(*p)) {
+                (false, false) => (Color32::from_rgb(235, 235, 235), Color32::from_rgb(40, 40, 40)),
+                (false, true) => (Color32::from_rgb(170, 200, 235), Color32::from_rgb(20, 20, 20)),
+                (true, false) => (Color32::from_rgb(20, 20, 20), Color32::from_rgb(235, 235, 235)),
+                (true, true) => (Color32::from_rgb(60, 90, 130), Color32::WHITE),
+            };
+            ui.painter().rect_filled(*kr, 2.0, fill);
+            // The key-to-note mappings are shown on the keyboard itself (p.827).
+            if letters && let Some((_, letter)) = p.checked_sub(first).and_then(|i| keys::NOTE_KEYS.get(usize::from(i))) {
+                ui.painter().text(egui::pos2(kr.center().x, kr.max.y - 4.0), egui::Align2::CENTER_BOTTOM, *letter, mono(10.0), text);
             }
         }
-        wi = 0;
-        for p in base..base + 48 {
-            if matches!(p % 12, 1 | 3 | 6 | 8 | 10) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6));
-                ui.painter().rect_filled(kr, 2.0, Color32::from_rgb(20, 20, 20));
-                if resp.clicked() && pos.is_some_and(|q| kr.contains(q)) {
-                    clicked = Some(p);
-                }
-            } else {
-                wi += 1;
-            }
+        // Play: note on while a key is held (sliding to another key moves the note), note off when
+        // it is let go.
+        // A click on the keys leaves the keyboard to their computer keys rather than taking it.
+        if resp.is_pointer_button_down_on() || resp.clicked() {
+            resp.surrender_focus();
         }
-        if let Some(p) = clicked
-            && let Some(cid) = crate::midi_editor::target_clip(app)
+        let under = resp.interact_pointer_pos().and_then(|q| keyboard_key_at(&rects, q));
+        let down = resp.is_pointer_button_down_on();
+        let mut now = if down { under } else { None };
+        // A press and release within one pass (a quick click on a slow frame) is a click with the
+        // button already up: play the key until the next pass lets it go. A quick click or a
+        // press on the next pass replaces the kept note (or plays the same key again).
+        if now.is_none() && (held.is_none() || kept) && resp.clicked() {
+            now = under;
+            quick = now.is_some();
+            ui.ctx().request_repaint();
+        }
+        if now != held || (kept && now.is_some()) {
+            // A pitch a computer key still holds sounds until that key comes up.
+            if let Some(n) = held.filter(|n| !typed.contains(n)) {
+                keyboard_send(app, [0x80, n, 0]);
+            }
+            if let Some(n) = now {
+                keyboard_send(app, [0x90, n, keys::velocity(app)]);
+            }
+            held = now;
+        }
+        // Step input: a click adds the note at the insertion point and moves on.
+        if resp.clicked()
+            && let Some(p) = under
+            && step_add(app, p)
         {
-            // Step input: add the note at the insertion point (relative to the clip) and advance.
-            let s = app.engine.session();
-            let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
-            let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-            let len = soundcraft_time::TICKS_PER_QUARTER / 2;
-            let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": p, "start_ticks": rel.max(0), "length_ticks": len}));
-            let s = app.engine.session();
-            let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-            let _ = app.run("transport.locate", json!({"at": next}));
+            step_advance(app);
         }
         ui.label(
-            egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
-                .small(),
+            egui::RichText::new(crate::localization::text(
+                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.",
+            ))
+            .small(),
         );
     });
+    if !open && let Some(n) = held.take().filter(|n| !typed.contains(n)) {
+        keyboard_send(app, [0x80, n, 0]);
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(held_id, held);
+        d.insert_temp(quick_id, quick);
+    });
     app.ui.show_midi_keyboard = open;
+    if !keys::active(app) {
+        keys::release(app, ctx);
+    }
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {
@@ -450,6 +620,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
     // window layout.
     st.midi_sync = app.ui.midi_sync.clone();
+    st.sends_default = app.ui.sends_default;
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -595,14 +766,50 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(debug_id, debug));
 }
 
+/// What the Playback Engine says when a change made elsewhere replaced its unapplied edits.
+const REPLACED_EDITS: &str = "The audio settings were changed outside this window; your unapplied changes were replaced.";
+
+/// Drop the replacement notice from the status line when it is still this notice, so a later edit
+/// or closing the window does not leave it there. Leave any other status message alone.
+fn clear_replaced_edits_status(app: &mut SoundApp) {
+    if app.ui.status == crate::localization::text(REPLACED_EDITS) {
+        app.ui.status.clear();
+    }
+}
+
 /// Setup › Playback Engine / Hardware: choose the audio system, devices, rate and buffer size.
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_playback_engine;
+    // The window's unapplied edits, with the choice they started from. A choice changed elsewhere
+    // (`ui.audio_device`, `setup.playback_engine`) replaces them, so the window never shows, or
+    // applies, an earlier choice. A reconnect reopens the same choice and leaves them alone.
+    let draft_id = egui::Id::unique("audio_draft");
+    // Set while the window shows a choice made elsewhere that replaced its unapplied edits.
+    let replaced_id = egui::Id::unique("audio_draft_replaced");
     if !open {
+        // Closed from the menu or by command: unapplied edits go, as with the close button.
+        clear_replaced_edits_status(app);
+        ctx.data_mut(|d| {
+            d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
+            d.remove_temp::<bool>(replaced_id);
+        });
         return;
     }
-    let draft_id = egui::Id::unique("audio_draft");
-    let mut draft = ctx.data(|d| d.get_temp::<AudioConfig>(draft_id)).unwrap_or_else(|| app.ui.audio.clone());
+    // Pro Tools' Playback Engine is modal, so nothing else changes the device under its edits
+    // (Reference Guide p. 109). This window is not: a change made elsewhere wins, and when it
+    // replaces unapplied edits the window and the status line say so.
+    let mut draft = match ctx.data(|d| d.get_temp::<(AudioConfig, AudioConfig)>(draft_id)) {
+        Some((from, draft)) if from == app.ui.audio => draft,
+        Some((from, draft)) => {
+            if draft != from && draft != app.ui.audio {
+                let note = crate::localization::text(REPLACED_EDITS);
+                app.ui.status = note.to_string();
+                ctx.data_mut(|d| d.insert_temp(replaced_id, true));
+            }
+            app.ui.audio.clone()
+        }
+        None => app.ui.audio.clone(),
+    };
     let mut refresh = false;
     let mut apply = false;
     let systems = audio_systems(ctx, false);
@@ -661,6 +868,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 draft = app.ui.audio.clone();
             }
         });
+        if draft != app.ui.audio {
+            // A new edit: the replaced ones are no longer the news.
+            ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
+            clear_replaced_edits_status(app);
+        } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
+            ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
+        }
         ui.separator();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
@@ -675,6 +889,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }));
             ui.end_row();
+            if let Some(note) = buffer_note(app) {
+                ui.label("");
+                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
@@ -712,11 +931,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.status = e;
     }
     if open {
-        ctx.data_mut(|d| d.insert_temp(draft_id, draft));
+        ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
     } else {
         // Closing discards unapplied edits and the device list (re-read on the next open).
+        clear_replaced_edits_status(app);
         ctx.data_mut(|d| {
-            d.remove_temp::<AudioConfig>(draft_id);
+            d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
+            d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
         });
     }
@@ -725,7 +946,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice and the open device.
+/// the choice and reopens the devices. Always returns the choice, the open device (with the
+/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
+/// reports it runs at) and a `buffer_note` when the device does not run at the chosen buffer size.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut changed = false;
@@ -749,21 +972,55 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         app.apply_audio_config(cfg)?;
     }
     let device = app.player.as_ref().map(|pl| {
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "silent": pl.silent})
+        let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device});
+    let mut out = json!({"config": app.ui.audio, "device": device, "buffer_note": buffer_note(app).map(|n| n.english())});
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
     Ok(out)
 }
 
+/// Why the open output does not run at the chosen buffer, when it does not (#1757).
+fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+    let player = app.player.as_ref().filter(|p| !p.silent)?;
+    soundcraft_playback::devices::buffer_note(
+        app.ui.audio.buffer_size,
+        player.device_buffer,
+        player.device_buffer_range,
+        player.device_buffer_running,
+    )
+}
+
+/// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
+fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
+    use soundcraft_playback::devices::BufferNote;
+    match note {
+        BufferNote::OutsideRange { min, max, .. } if min == max => crate::localized_format!("The device runs only at {} samples.", min),
+        BufferNote::OutsideRange { min, max, running: Some(n) } => {
+            crate::localized_format!("The device allows {}–{} samples; it runs at its default buffer, {} samples.", min, max, n)
+        }
+        BufferNote::OutsideRange { min, max, running: None } => {
+            crate::localized_format!("The device allows {}–{} samples; it runs at its default buffer.", min, max)
+        }
+        BufferNote::Refused { want, running: Some(n) } => {
+            crate::localized_format!("The device did not take {} samples; it runs at its default buffer, {} samples.", want, n)
+        }
+        BufferNote::Refused { want, running: None } => {
+            crate::localized_format!("The device did not take {} samples; it runs at its default buffer.", want)
+        }
+        BufferNote::Rounded { want, running } => crate::localized_format!("The device runs at {} samples, not {}.", running, want),
+    }
+}
+
 /// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`device_buffer`, null for the device default), its sample
-/// rate, and delay compensation. `applied` is true only when an audio device is open.
+/// its name, the buffer actually in use (`buffer_size`, null for the device default), a
+/// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
+/// `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -799,6 +1056,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "applied": applied,
         "device": device,
         "buffer_size": buffer_size,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "delay_compensation": app.engine.session().edit.delay_compensation,
@@ -979,5 +1237,27 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod midi_keyboard_range_tests {
+    use super::*;
+
+    /// Wherever Z/X move the computer-key octave (C-2 to C8, Pro Tools p.827), every note it can
+    /// play is drawn, so its letters stay in view; nothing above G8 (127) is drawn.
+    #[test]
+    fn the_drawn_keys_follow_the_computer_key_octave() {
+        let r = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 80.0));
+        for octave in (0..=120u8).step_by(12) {
+            let keys = keyboard_keys(r, keyboard_base(octave));
+            let drawn: Vec<u8> = keys.iter().map(|(n, _)| *n).collect();
+            for n in octave..=(octave + 12).min(127) {
+                assert!(drawn.contains(&n), "octave {octave}: note {n} is drawn ({drawn:?})");
+            }
+            assert!(drawn.iter().all(|n| *n <= 127), "octave {octave}: {drawn:?}");
+            assert!(keys.iter().all(|(_, k)| r.contains_rect(*k)), "octave {octave}: the keys fit the area");
+        }
+        assert_eq!(keyboard_base(60), 48, "C2 to B5 for the first octave, C3");
     }
 }

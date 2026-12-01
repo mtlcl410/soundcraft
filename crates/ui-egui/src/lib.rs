@@ -140,6 +140,12 @@ pub struct UiState {
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// Whether the MIDI Keyboard window plays notes from the computer keyboard (#1209).
+    pub midi_keyboard_computer_keys: bool,
+    /// The lowest note the MIDI Keyboard window's computer keys play (a C, C-2 to C8).
+    pub midi_keyboard_octave: u8,
+    /// The velocity the MIDI Keyboard window plays at (1–127).
+    pub midi_keyboard_velocity: u8,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -150,6 +156,8 @@ pub struct UiState {
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
+    /// The level a send made in the Mix window starts at (Preferences › Mixing).
+    pub sends_default: preferences::SendsDefault,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The MIDI output ports' native bindings and delay compensation, kept per machine.
@@ -222,6 +230,9 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            midi_keyboard_computer_keys: true,
+            midi_keyboard_octave: 60,
+            midi_keyboard_velocity: 100,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
@@ -230,6 +241,7 @@ impl Default for UiState {
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
+            sends_default: preferences::SendsDefault::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             midi_sync: Default::default(),
             mix_separate: false,
@@ -495,6 +507,8 @@ pub struct SoundApp {
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,
+    /// When a meter take last brought new audio blocks (uptime, seconds).
+    last_meter_block: f64,
     /// Movies for the Video window and Video track (decoded in the background).
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
