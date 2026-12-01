@@ -18,6 +18,9 @@ arrays; the log gets a summary (`#` lines) plus `[out]` and `[in]` CSV sections.
 
 **Turn the monitors and headphones down**: every output gets one click per second.
 
+Follow-up stages (fewer channels, teardown variants, in-process reopen): see
+[WINDOWS-STEPS-VARIANTS.md](WINDOWS-STEPS-VARIANTS.md).
+
 ## 0. Pre-check (PowerShell)
 
 ```powershell
