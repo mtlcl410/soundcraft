@@ -1292,6 +1292,8 @@ automation	trim	微调
 	file	文件
 	front	前方
 	is unavailable	不可用
+	is disconnected	已断开连接
+	Audio device “{name}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine.	音频设备“{name}”未连接。设备恢复后，SoundCraft 会打开它；如需使用其他设备，请在“设置 › 播放引擎”中选择。
 	media offline	媒体离线
 	movie missing from session	会话中缺少影片
 	no audio input device	没有音频输入设备
