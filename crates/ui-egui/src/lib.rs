@@ -353,6 +353,12 @@ pub struct SoundApp {
     device_problem: Option<String>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
+    /// The chosen device that went away, looked for until it is back (see
+    /// `SoundApp::wait_for_device`).
+    awaiting: Option<app::AwaitDevice>,
+    /// Which of the chosen audio system and devices is missing now
+    /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
+    find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
