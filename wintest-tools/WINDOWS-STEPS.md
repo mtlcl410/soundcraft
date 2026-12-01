@@ -160,7 +160,10 @@ If the Model 12 does **not** deliver all-zero on every channel at 44.1 kHz (for 
 
 Copy `E:\soundcraft2026\results\asio-auto2\` back as `asio-auto2-win\`. No GitHub writes.
 
-## Mac reference (Core Audio, RME UFX, code head `196d00be`)
+## Mac reference (Core Audio, RME UFX)
+
+At `196d00be`: fmt, clippy (also the msvc target) clean, `cargo xtask ci` 7/7, `signal_tests` 6/6, `reset_tests` 12/12; S3 with the hook ×2 PASS (status 0.5 s after the Apply to 48 kHz is not the silent-take message). Everything below was measured at `ed57cef1`:
+
 
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, and `cargo clippy -p soundcraft-playback --all-targets --target x86_64-pc-windows-msvc -D warnings` are all clean.
 - `cargo xtask ci` 7/7. `signal_tests` 6/6, `reset_tests` 12/12, and the new `record` test passes.
