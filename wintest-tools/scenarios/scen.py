@@ -197,11 +197,11 @@ class Run:
         time.sleep(0.5)
         self.say(f"setup: {n} pulses over {seconds} s, monitor {monitor}")
 
-    def take(self, name, seconds, stress=0):
-        """Arm, Record from the start (first press), stop, read the take. Returns the take row."""
+    def take(self, name, seconds, stress=0, track="cap"):
+        """Arm `track`, Record from the start (first press), stop, read the take. Returns the take row."""
         sc = self.sc
         before = self.snap()
-        sc.ex("mix.record_arm", {"tracks": ["cap"], "value": True})
+        sc.ex("mix.record_arm", {"tracks": [track], "value": True})
         s0 = json.load(open(self.sess, encoding="utf-8"))
         known = {v["id"] for v in s0["sources"]}
         workers = []
@@ -230,7 +230,7 @@ class Run:
         time.sleep(0.5 + seconds / 300)
         s = json.load(open(self.sess, encoding="utf-8"))
         srcs = {v["id"]: v for v in s["sources"]}
-        tr = next(t for t in s["tracks"] if t["name"] == "cap")
+        tr = next(t for t in s["tracks"] if t["name"] == track)
         clips = [c for pl in tr["playlists"] for c in pl["clips"] if c["content"].get("Audio") and c["content"]["Audio"]["source"] not in known]
         # Reported latencies are in device frames; takes are at the session rate (SR).
         conv = lambda s_: None if s_["input_latency"] is None else round(((s_["input_latency"] or 0) + (s_["output_latency"] or 0)) * SR / (s_["rate"] or SR))  # noqa: E731

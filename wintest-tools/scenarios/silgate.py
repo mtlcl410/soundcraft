@@ -2,7 +2,7 @@
 line within 2 s, and is an unarmed input of exact zeros never said? Item 6: is a chosen device that goes away
 at an automatic reopen kept, said, and reopened when it is back?
 
-usage: python silgate.py <exe> <outdir> <G1|G2|G3|U|D>
+usage: python silgate.py <exe> <outdir> <G1|G2|G3|U|D|R>
   G1  no false alarm: a 8 s take on SC_IN only, with pulses. SC_ZERO_IN (In 1 on the Model 12: exact zeros by
       design) is NOT armed. Never "only silence" on the status line; audio.health input.recorded lists SC_IN
       only; input.silent_inputs stays empty.
@@ -17,6 +17,10 @@ usage: python silgate.py <exe> <outdir> <G1|G2|G3|U|D>
                   silence (no false alarm on a quiet input). Recorded as INFO, then PASS on no false alarm.
   U   hands-on: unplug the interface during a 30 s take (ASIO4ALL keeps calling back with zeros): the status
       says silence within 2 s of the zeros (truth from the take file). Replug; a take records pulses.
+  R   asio-auto4 items 2+3 (RME native): rates 48 -> 96 -> 44.1 -> 48 kHz with a take at each; the input opens at
+      96 kHz (512 only there) and no stale "Cannot record" status back at 48 kHz.
+  L   asio-auto4 item 6b (hands-on): the saved device unplugged before launch: nothing else opens, "is not
+      connected" said with where to choose another, opens by itself once plugged in, Record on the first press.
   D   hands-on, item 6 (vendor ASIO, e.g. "ASIO Fireface USB"): unplug while stopped; the status says
       "“<dev>” is disconnected. SoundCraft reopens it when it is back." and no other device opens; replug; the
       status says "is back" and a take records pulses.
@@ -79,6 +83,7 @@ class Gate(scen.Run):
     def setup_tracks(self, inputs, seconds):
         src = os.path.join(self.dir, "pulses.wav")
         scen.wavio.write_pulses(src, scen.SR, seconds, scen.FIRST, scen.PERIOD, scen.AMP)
+        self.grid_len = seconds
         self.sc.ok("file.import_audio", {"path": src.replace("\\", "/"), "new_tracks": True, "at": 0})
         self.caps = {}
         for k, inp in enumerate(inputs):
@@ -204,19 +209,89 @@ def g3(r):
 
 
 def u(r):
+    """asio-auto4: unplug while recording. The status must say the recording stopped and the take is kept, and
+    that SoundCraft reopens the device when it is back (no Reconnect); after the replug "is back" comes by itself
+    and Record works on the first press (track "cap1")."""
     r.setup_tracks([scen.INP], 34)
     input("\n>>> Press Enter to start a 30 s take, then UNPLUG the interface's USB about 5 s into it: ")
     row = r.poll_take("U", 30.0)
     f = row["files"].get(scen.INP) or {}
     run = f.get("longest_zero_s") or 0
     t = said_at(row, scen.INP, after=f.get("longest_zero_at_s") or 0)
-    r.check("U/said-within-2s", "intuitive", run < 1.2 or (t is not None and t - f["longest_zero_at_s"] <= 2.0 + 0.3),
+    r.check("U/zeros-said-within-2s", "intuitive", run < 1.2 or (t is not None and t - f["longest_zero_at_s"] <= 2.0 + 0.3),
             f"exact zeros {run} s from {f.get('longest_zero_at_s')} s (take time); said at {t} s; statuses {row['statuses']}")
-    r.check("U/log", "data", any("audio input silent" in l for l in row["log"]) or run < 1.2, f"log {row['log'][:12]}")
-    input("\n>>> Plug the interface back in, wait until it is ready, then press Enter: ")
-    ev = r.watch("U-replug", time.time(), 10.0)
-    r.judge_event(ev, deadline=10.0)
-    r.judge_take(r.take("U-take", 6.0))
+    stop = next(((tt, st) for tt, st in row["statuses"] if re.search(r"Recording stopped", st or "")), None)
+    r.check("U/stop-said", "intuitive", stop is not None and "The take is kept up to there" in stop[1] and "when it is back" in stop[1]
+            and "Reconnect" not in stop[1], f"stop status {stop!r} (expect 'Recording stopped: … The take is kept up to there. "
+            f"SoundCraft reopens it when it is back.', no Reconnect)")
+    r.check("U/take-kept", "data", bool(f), f"take file {f}")
+    st = r.sc.status()
+    r.check("U/waiting", "data", None, f"status after the take window: {st!r}")
+    input("\n>>> Plug the interface back in now, then press Enter at once (do NOT press Reconnect): ")
+    t1 = time.time()
+    back, seen = None, []
+    while time.time() - t1 < 40 and back is None:
+        st = r.sc.status()
+        if not seen or seen[-1][1] != st:
+            seen.append((round(time.time() - t1, 2), st))
+        if "is back" in (st or ""):
+            back = round(time.time() - t1, 2)
+        time.sleep(0.25)
+    r.check("U/back", "intuitive", back is not None, f"“is back” after {back} s (needs <= 40 s; ASIO4ALL retries every 2/4/8 s); statuses {seen}")
+    r.say("   log:", [l[-220:] for l in r.new_log()][:30])
+    time.sleep(1.0)
+    r.judge_take(r.take("U-take", 6.0, track="cap1"))
+
+
+def rates(r):
+    """asio-auto4 items 2 and 3 (RME native ASIO, UFX): 48 -> 96 -> 44.1 -> 48 kHz with a take at each. At 96 kHz
+    the RME driver allows only 512 frames: the input must open (at the output's size). Back at 48 kHz the
+    status must not keep "Cannot record" (judge_event's status-truthful at 2 s and 5 s)."""
+    r.setup(monitor=False, seconds=12)
+    for rate in (48_000, 96_000, 44_100, 48_000):
+        label = f"R{rate}"
+        if any(e["event"] == label for e in r.res["events"]):
+            label += "b"
+        t0 = time.time()
+        rep = r.apply(sample_rate=rate)
+        ev = r.watch(label, t0, 5.0, rep)
+        r.judge_event(ev)
+        st2 = ev["status_marks"]["2.0"]["status"] or ""
+        r.check(f"{label}/no-cannot-record", "intuitive", "Cannot record" not in st2 and "No audio input" not in st2, f"status at 2 s {st2!r}")
+        r.check(f"{label}/device", "data", None, f"rate {ev['end']['rate']}, buffer {ev['end']['buffer']}, running {ev['end']['buffer_running']}")
+        r.judge_take(r.take(f"{label}-take", 6.0))
+
+
+def launch_missing(r):
+    """asio-auto4 item 6b (H5): the saved device was unplugged BEFORE this launch. Nothing else opens (no
+    "using the default", no "audio devices opened" naming another device); the status says it is not connected
+    and where to choose another; once plugged in it opens by itself; Record works on the first press."""
+    dev = scen.DEV
+    t0 = r.t_launch + r.port_s
+    polls = []
+    while time.time() - t0 < 6:
+        s = r.snap()
+        polls.append((round(s["t"] - t0, 1), s["status"], s["device"], s["silent"]))
+        time.sleep(0.25)
+    lines = r.new_log()
+    others = [l for l in lines if "audio devices opened" in l and dev not in l]
+    said = next((t for t, st, _, _ in polls if "is not connected" in (st or "")), None)
+    r.check("L/said", "intuitive", said is not None and all("Setup" in (st or "") for t, st, _, _ in polls if "is not connected" in (st or "")),
+            f"“is not connected … choose it in Setup › Playback Engine” at {said} s; statuses {sorted(set(p[1] for p in polls))[:6]}")
+    r.check("L/no-other-device", "intuitive", not others and not any("using the default" in l for l in lines),
+            f"other opens {others}; log {[l[-200:] for l in lines][:12]}")
+    r.check("L/choice-kept", "data", None, f"ui.audio_device: {json.dumps(r.sc.ex('ui.audio_device', {}), default=str)[:400]}")
+    r.setup(monitor=False, seconds=12)
+    input(f"\n>>> Plug “{dev}” back in now, then press Enter at once (do NOT press Reconnect): ")
+    t1 = time.time()
+    back = None
+    while time.time() - t1 < 30 and back is None:
+        if "is back" in (r.sc.status() or ""):
+            back = round(time.time() - t1, 2)
+        time.sleep(0.25)
+    r.check("L/back", "intuitive", back is not None, f"“is back” after {back} s")
+    time.sleep(1.0)
+    r.judge_take(r.take("L-take", 6.0))
 
 
 def d(r):
@@ -252,9 +327,11 @@ def d(r):
 
 if __name__ == "__main__":
     exe, out, name = sys.argv[1], os.path.abspath(sys.argv[2]), sys.argv[3]
+    if name == "L":
+        input(f"\n>>> UNPLUG “{scen.DEV}” now (SoundCraft is not running yet), then press Enter to launch it: ")
     run = Gate(exe, out, name, buf=256)
     try:
-        {"G1": g1, "G2": g2, "G3": g3, "U": u, "D": d}[name](run)
+        {"G1": g1, "G2": g2, "G3": g3, "U": u, "D": d, "R": rates, "L": launch_missing}[name](run)
     except Exception as e:  # noqa: BLE001
         import traceback
         run.check("harness", "data", False, f"HARNESS ERROR: {e!r}")
