@@ -9,13 +9,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_OK, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_OK, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED,
     AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_UNSUPPORTED_FORMAT,
     AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Other,
-    AudioClientProperties, DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
+    AudioClientProperties, DEVICE_STATE_ACTIVE, EDataFlow, IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioClock, IAudioRenderClient,
+    IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, PKEY_AudioEngine_DeviceFormat, WAVEFORMATEX, eCapture, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ};
@@ -514,6 +514,115 @@ impl Drop for ProAudio {
     }
 }
 
+/// TEST BUILD ONLY (wintest/1963-diag): the per-pass diagnostic of a stream ([`crate::diag`]),
+/// on when `SC_WASAPI_DIAG=1`. Built before the stream starts (it allocates its log and starts its
+/// printer thread there); [`Diag::pass`] records without allocating.
+struct Diag {
+    client: IAudioClient,
+    clock: Option<IAudioClock>,
+    log: Arc<crate::diag::DiagLog>,
+    sampler: crate::diag::Sampler,
+    pass: u64,
+    timeouts: u64,
+    frames: u64,
+    done: Arc<AtomicBool>,
+    printer: Option<JoinHandle<()>>,
+}
+
+impl Diag {
+    fn start(label: &str, o: &Opened) -> Option<Diag> {
+        if !crate::diag::enabled() {
+            return None;
+        }
+        // SAFETY: the client is initialised; COM is initialised on this thread.
+        let clock = unsafe { o.client.GetService::<IAudioClock>() }.ok();
+        // SAFETY: a live clock.
+        let hz = clock.as_ref().and_then(|c| unsafe { c.GetFrequency() }.ok()).unwrap_or(0);
+        let log = Arc::new(crate::diag::DiagLog::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let head = format!(
+            "wasapi diag {label}: {} buffer {} frames, device periods {:?} frames, IAudioClock {} ({hz} Hz), GetStreamLatency {} x 100 ns",
+            o.format.describe(),
+            o.frames,
+            o.periods,
+            if clock.is_some() { "ok" } else { "UNAVAILABLE" },
+            o.latency_hns
+        );
+        eprintln!("{head}");
+        log::info!("{head}");
+        let (l, d) = (Arc::clone(&log), Arc::clone(&done));
+        let mut printer = crate::diag::Printer::new(label.to_owned(), o.format.rate, hz);
+        let printer = std::thread::Builder::new()
+            .name("wasapi diag".into())
+            .spawn(move || {
+                let mut next = 0;
+                loop {
+                    let finished = d.load(Ordering::Acquire);
+                    let (records, n) = l.read_from(next);
+                    next = n;
+                    for r in &records {
+                        let line = printer.line(r);
+                        eprintln!("{line}");
+                        log::info!("{line}");
+                    }
+                    if finished {
+                        let end = format!("wasapi diag {}: end ({next} records, {} dropped: the log was full)", printer.label, l.dropped());
+                        eprintln!("{end}");
+                        log::info!("{end}");
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+            .ok();
+        Some(Diag { client: o.client.clone(), clock, log, sampler: crate::diag::Sampler::default(), pass: 0, timeouts: 0, frames: 0, done, printer })
+    }
+
+    /// One pass: how its wait ended, the frames it moved, the skips so far.
+    fn pass(&mut self, wait: WAIT_EVENT, frames: u32, skipped: u64) {
+        let t = now_100ns();
+        let w = match wait {
+            w if w == WAIT_OBJECT_0 => crate::diag::Wait::Signaled,
+            w if w == WAIT_TIMEOUT => crate::diag::Wait::Timeout,
+            w => crate::diag::Wait::Other(w.0),
+        };
+        self.pass += 1;
+        self.frames += u64::from(frames);
+        if w == crate::diag::Wait::Timeout {
+            self.timeouts += 1;
+        }
+        if !self.sampler.wants(t, w) {
+            return;
+        }
+        // SAFETY: the client is initialised and started.
+        let padding = unsafe { self.client.GetCurrentPadding() }.ok();
+        let position = self.clock.as_ref().and_then(|c| {
+            let (mut pos, mut qpc) = (0u64, 0u64);
+            // SAFETY: both pointers are to live locals.
+            unsafe { c.GetPosition(&mut pos, Some(&mut qpc)) }.ok().map(|()| (pos, qpc))
+        });
+        self.log.push(&crate::diag::Record {
+            pass: self.pass,
+            t_100ns: t,
+            wait: w,
+            timeouts: self.timeouts,
+            padding,
+            position,
+            frames: self.frames,
+            skipped,
+        });
+    }
+}
+
+impl Drop for Diag {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(t) = self.printer.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// A running stream on its own thread. Dropping it stops the stream and waits for the thread.
 pub struct Stream {
     stop: Arc<AtomicBool>,
@@ -642,12 +751,26 @@ where
         let ch = usize::from(o.format.channels).max(1);
         // Packets never exceed the endpoint buffer; room for twice that.
         let mut scratch = vec![0.0f32; (o.frames as usize).max(1024) * ch * 2];
+        let mut diag = Diag::start("capture", &o);
         while !stop.load(Ordering::Acquire) {
             // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            let wait = unsafe { WaitForSingleObject(event.0, WAIT_MS) };
+            if wait != WAIT_OBJECT_0 {
+                if let Some(d) = diag.as_mut() {
+                    d.pass(wait, 0, skipped.load(Ordering::Relaxed));
+                }
                 continue;
             }
-            match drain_capture(&capture, &o.format, &mut scratch, &mut on_block) {
+            let mut read = 0u32;
+            let mut counted = |b: &CaptureBlock<'_>| {
+                read += u32::try_from(b.data.len() / b.channels.max(1)).unwrap_or(0);
+                on_block(b);
+            };
+            let drained = drain_capture(&capture, &o.format, &mut scratch, &mut counted);
+            if let Some(d) = diag.as_mut() {
+                d.pass(wait, read, skipped.load(Ordering::Relaxed) + u64::from(matches!(drained, Ok(Drained::NoPacket))));
+            }
+            match drained {
                 Ok(Drained::All) => {}
                 Ok(Drained::NoPacket) => {
                     skipped.fetch_add(1, Ordering::Relaxed);
@@ -658,6 +781,7 @@ where
                 }
             }
         }
+        drop(diag);
         // SAFETY: the client is initialised; stopping a stopped client is harmless.
         let _ = unsafe { o.client.Stop() };
     })
@@ -750,9 +874,14 @@ where
         let ch = usize::from(o.format.channels).max(1);
         let mut scratch = vec![0.0f32; o.frames as usize * ch];
         let exclusive = req.mode == Mode::Exclusive;
+        let mut diag = Diag::start("render", &o);
         while !stop.load(Ordering::Acquire) {
             // SAFETY: `event` is a live event handle.
-            if unsafe { WaitForSingleObject(event.0, WAIT_MS) } != WAIT_OBJECT_0 {
+            let wait = unsafe { WaitForSingleObject(event.0, WAIT_MS) };
+            if wait != WAIT_OBJECT_0 {
+                if let Some(d) = diag.as_mut() {
+                    d.pass(wait, 0, skipped.load(Ordering::Relaxed));
+                }
                 continue;
             }
             // Exclusive event-driven mode takes the whole buffer each period; shared mode what is
@@ -761,7 +890,7 @@ where
             let room = if exclusive { Ok(o.frames) } else { unsafe { o.client.GetCurrentPadding() }.map(|pad| o.frames.saturating_sub(pad)) };
             let done = room.and_then(|n| {
                 if n == 0 {
-                    return Ok(());
+                    return Ok(0);
                 }
                 let out = scratch.get_mut(..n as usize * ch).unwrap_or_default();
                 // SAFETY: `n` frames are asked for (at most the buffer).
@@ -771,7 +900,7 @@ where
                     // next event brings the next one.
                     Err(e) if get_buffer_failure(e.code().0 as u32) == GetBufferFailure::NextPass => {
                         skipped.fetch_add(1, Ordering::Relaxed);
-                        return Ok(());
+                        return Ok(0);
                     }
                     Err(e) => return Err(e),
                 };
@@ -782,13 +911,17 @@ where
                     o.format.encode(out, unsafe { std::slice::from_raw_parts_mut(p, n as usize * o.format.block_align()) });
                 }
                 // SAFETY: releases exactly the packet GetBuffer handed out.
-                unsafe { render.ReleaseBuffer(n, 0) }
+                unsafe { render.ReleaseBuffer(n, 0) }.map(|()| n)
             });
+            if let Some(d) = diag.as_mut() {
+                d.pass(wait, *done.as_ref().unwrap_or(&0), skipped.load(Ordering::Relaxed));
+            }
             if let Err(e) = done {
                 on_error(stream_error(&e));
                 break;
             }
         }
+        drop(diag);
         // SAFETY: the client is initialised; stopping a stopped client is harmless.
         let _ = unsafe { o.client.Stop() };
     })
