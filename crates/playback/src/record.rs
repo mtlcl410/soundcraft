@@ -45,12 +45,18 @@ const RING_SECONDS: usize = 4;
 const STALL: Duration = Duration::from_secs(2);
 const GONE: u8 = 1;
 const BROKEN: u8 = 2;
+/// The stream was invalidated on a device that is still present (see `devices::stream_reset`).
+const RESET: u8 = 3;
 
 /// Why the input can't go on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trouble {
     /// The device went away or stopped sending audio, or its callback hit a bug.
     Device(String),
+    /// The device is still present but asked for the stream to be rebuilt (cpal's
+    /// `StreamInvalidated` on any audio system, such as an ASIO driver's reset request). Reopening
+    /// the device restores input.
+    Reset(String),
     /// Writing a take failed (a full disk, say).
     Disk(String),
 }
@@ -181,6 +187,20 @@ impl Shared {
     }
 }
 
+/// Why capture could not be opened on the player's audio device.
+#[derive(Debug)]
+pub struct InputOpenError {
+    pub message: String,
+    /// CPAL may have discarded the active ASIO output buffers while opening capture.
+    pub rebuild_output: bool,
+}
+
+impl From<String> for InputOpenError {
+    fn from(message: String) -> Self {
+        Self { message, rebuild_output: false }
+    }
+}
+
 pub struct Recorder {
     shared: Arc<Shared>,
     /// Live input for monitoring (always fed while the input stream runs).
@@ -257,7 +277,8 @@ where
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
             // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
             if crate::devices::stream_lost(&e) {
-                let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
+                let code = if crate::devices::stream_reset(&e) { RESET } else { GONE };
+                let _ = errors.fault.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
                 errors.input_latency.lose();
             }
             log::warn!("input stream error: {e}");
@@ -283,6 +304,47 @@ fn pick_input_config(configs: &[cpal::SupportedStreamConfigRange], rate: u32) ->
         .map(|(_, _, config)| config)
 }
 
+#[cfg(any(test, not(target_os = "freebsd")))]
+fn input_config_at_rate(
+    configs: &[cpal::SupportedStreamConfigRange],
+    preferred_rate: Option<u32>,
+    required_rate: Option<u32>,
+) -> Result<Option<cpal::SupportedStreamConfig>, String> {
+    if let Some(rate) = required_rate {
+        if configs.is_empty() {
+            return Err("the active ASIO device reports no input configurations".into());
+        }
+        // An active ASIO input and output share the same driver clock.
+        return pick_input_config(configs, rate).map(Some).ok_or_else(|| format!("ASIO input does not support the active output rate ({rate} Hz)"));
+    }
+    Ok(preferred_rate.and_then(|rate| pick_input_config(configs, rate)))
+}
+
+#[cfg(any(test, not(target_os = "freebsd")))]
+fn start_capture<S, E: std::fmt::Display>(
+    mut config: cpal::StreamConfig,
+    shared_asio: bool,
+    mut build: impl FnMut(cpal::StreamConfig) -> Result<S, E>,
+    play: impl FnOnce(&S) -> Result<(), E>,
+) -> Result<S, InputOpenError> {
+    let stream = match build(config) {
+        Err(e) if !shared_asio && config.buffer_size != cpal::BufferSize::Default => {
+            log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
+            config.buffer_size = cpal::BufferSize::Default;
+            build(config)
+        }
+        result => result,
+    };
+    // CPAL 0.18 may remove the output buffers before a duplex build fails. Retrying here
+    // could succeed with capture only. Let the player restore output before another attempt.
+    stream
+        .and_then(|stream| {
+            play(&stream)?;
+            Ok(stream)
+        })
+        .map_err(|error| InputOpenError { message: error.to_string(), rebuild_output: shared_asio })
+}
+
 impl Recorder {
     /// Open the default input device. Errors when there is none (the caller shows a message).
     pub fn open() -> Result<Recorder, String> {
@@ -292,21 +354,45 @@ impl Recorder {
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32.
-    #[cfg(not(target_os = "freebsd"))]
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
+        Recorder::open_on(audio, None)
+    }
+
+    /// [`Recorder::open_with`] on the input device `found` when the caller already looked it up
+    /// (see `devices::open_in_order`).
+    #[cfg(not(target_os = "freebsd"))]
+    pub(crate) fn open_on(audio: &crate::AudioConfig, found: Option<&cpal::Device>) -> Result<Recorder, String> {
+        let device = match found {
+            Some(d) => d.clone(),
+            None => crate::devices::device(&crate::devices::host(audio), audio.input.as_deref(), false).ok_or("no audio input device")?,
+        };
+        Self::open_on_device(&device, audio, None).map_err(|error| error.message)
+    }
+
+    /// Open capture on `device`. `shared_output` is the rate and buffer of the ASIO output already
+    /// running on the same driver, which the input must match (see `Player::open_input`); `None`
+    /// opens it at `audio`'s choices as [`Recorder::open_with`] does.
+    #[cfg(not(target_os = "freebsd"))]
+    pub(crate) fn open_on_device(
+        device: &cpal::Device,
+        audio: &crate::AudioConfig,
+        shared_output: Option<(u32, cpal::BufferSize)>,
+    ) -> Result<Recorder, InputOpenError> {
         use cpal::traits::{DeviceTrait, StreamTrait};
-        let host = crate::devices::host(audio);
-        let device = crate::devices::device(&host, audio.input.as_deref(), false).ok_or("no audio input device")?;
-        let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
+        let required_rate = shared_output.map(|(rate, _)| rate);
+        let name = crate::devices::device_name(device).unwrap_or_else(|| "Input".into());
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
-        let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
-        let at_rate = audio.sample_rate.and_then(|r| pick_input_config(&configs, r));
-        let cfg = match at_rate {
+        let configs: Vec<_> = match device.supported_input_configs() {
+            Ok(configs) => configs.collect(),
+            Err(err) if required_rate.is_some() => return Err(err.to_string().into()),
+            Err(_) => Vec::new(),
+        };
+        let cfg = match input_config_at_rate(&configs, audio.sample_rate, required_rate)? {
             Some(c) => c,
             None => {
                 let d = device.default_input_config().map_err(|e| e.to_string())?;
-                // cpal 0.18's default can name a format these callbacks do not decode (I24, F64);
+                // cpal 0.18's default can name a format these callbacks do not decode (e.g. F64);
                 // open the same rate and channels in a format they do.
                 if crate::devices::format_rank(d.sample_format()).is_some() {
                     d
@@ -318,36 +404,27 @@ impl Recorder {
         };
         let format = cfg.sample_format();
         if crate::devices::format_rank(format).is_none() {
-            return Err(format!("unsupported input sample format {format:?}"));
+            return Err(format!("unsupported input sample format {format:?}").into());
         }
         let mut config = cfg.config();
-        config.buffer_size = crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size());
+        config.buffer_size = shared_output.map_or_else(|| crate::devices::buffer_size(audio.buffer_size, cfg.buffer_size()), |(_, buffer)| buffer);
         let channels = usize::from(config.channels).max(1);
         let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
         let shared = Arc::new(Shared::new(ring));
         let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
         let build = |config: cpal::StreamConfig| match format {
-            cpal::SampleFormat::I32 => build_input::<i32>(&device, config, &shared, &monitor),
-            cpal::SampleFormat::I16 => build_input::<i16>(&device, config, &shared, &monitor),
-            _ => build_input::<f32>(&device, config, &shared, &monitor),
+            cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
+            cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, &monitor),
+            cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
+            _ => build_input::<f32>(device, config, &shared, &monitor),
         };
-        // The chosen buffer size first; if the device refuses it, its default.
-        let stream = match build(config) {
-            Ok(s) => s,
-            Err(e) if config.buffer_size != cpal::BufferSize::Default => {
-                log::warn!("cannot open the input with buffer {:?}: {e}; using the device default", config.buffer_size);
-                config.buffer_size = cpal::BufferSize::Default;
-                build(config).map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        stream.play().map_err(|e| e.to_string())?;
+        let stream = start_capture(config, shared_output.is_some(), build, StreamTrait::play)?;
         let seen = (0, Instant::now());
         Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
     }
 
     #[cfg(target_os = "freebsd")]
-    pub fn open_with(_audio: &crate::AudioConfig) -> Result<Recorder, String> {
+    pub(crate) fn open_on(_audio: &crate::AudioConfig, _found: Option<&cpal::Device>) -> Result<Recorder, String> {
         Err("recording is not supported on this platform yet".into())
     }
 
@@ -408,6 +485,7 @@ impl Recorder {
         let name = &self.device_name;
         match self.shared.fault.load(Ordering::Relaxed) {
             GONE => return Some(Trouble::Device(format!("“{name}” is unavailable"))),
+            RESET => return Some(Trouble::Reset(format!("“{name}” asked to be reopened"))),
             BROKEN => return Some(Trouble::Device("the audio input hit an internal error (see the log)".into())),
             _ => {}
         }
@@ -610,7 +688,7 @@ mod tests {
     }
 
     /// Files no take in these tests fills.
-    const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part };
+    pub(super) const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part };
 
     #[test]
     fn a_full_ring_owes_the_lost_samples_as_silence() {
@@ -675,6 +753,55 @@ mod tests {
         assert!(pick_input_config(&configs, 192_001).is_none(), "an unsupported rate falls back to the device default");
     }
 
+    #[test]
+    fn input_config_accepts_a_twelve_channel_packed_pcm_device() {
+        let configs = [range(12, 44_100, 48_000, cpal::SampleFormat::I24)];
+        let config = pick_input_config(&configs, 48_000).unwrap();
+        assert_eq!(config.channels(), 12);
+        assert_eq!(config.sample_format(), cpal::SampleFormat::I24);
+    }
+
+    #[test]
+    fn shared_asio_input_cannot_fall_back_to_another_rate() {
+        assert_eq!(input_config_at_rate(&[], None, Some(48_000)).unwrap_err(), "the active ASIO device reports no input configurations");
+        let configs = [range(12, 44_100, 48_000, cpal::SampleFormat::I24)];
+        let config = input_config_at_rate(&configs, None, Some(48_000)).unwrap().unwrap();
+        assert_eq!(config.sample_rate(), 48_000);
+        assert!(input_config_at_rate(&configs, None, Some(96_000)).is_err());
+        assert!(input_config_at_rate(&configs, Some(96_000), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_asio_build_failure_requires_output_restore_before_retry() {
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+        let mut attempted = Vec::new();
+        let build = |config: cpal::StreamConfig| {
+            attempted.push(config.buffer_size);
+            if config.buffer_size == cpal::BufferSize::Default { Ok(()) } else { Err("duplex build refused") }
+        };
+        let error = start_capture(config, true, build, |()| Ok(())).unwrap_err();
+        assert!(error.rebuild_output);
+        assert_eq!(error.message, "duplex build refused");
+        assert_eq!(attempted, [cpal::BufferSize::Fixed(256)]);
+    }
+
+    #[test]
+    fn standalone_capture_can_retry_and_shared_capture_can_succeed() {
+        let config = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+        let fallback = start_capture(
+            config,
+            false,
+            |attempt| match attempt.buffer_size {
+                cpal::BufferSize::Default => Ok(attempt.buffer_size),
+                cpal::BufferSize::Fixed(_) => Err("fixed buffer refused"),
+            },
+            |_| Ok(()),
+        );
+        assert_eq!(fallback.unwrap(), cpal::BufferSize::Default);
+        let duplex = start_capture(config, true, |attempt| Ok(attempt.buffer_size), |_| Ok::<(), &str>(()));
+        assert_eq!(duplex.unwrap(), cpal::BufferSize::Fixed(256));
+    }
+
     fn recorder(shared: &Arc<Shared>) -> Recorder {
         Recorder {
             shared: Arc::clone(shared),
@@ -712,6 +839,9 @@ mod tests {
         let gone = Arc::new(Shared::new(CaptureRing::new(64)));
         gone.fault.store(GONE, Ordering::Relaxed);
         assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+        let reset = Arc::new(Shared::new(CaptureRing::new(64)));
+        reset.fault.store(RESET, Ordering::Relaxed);
+        assert_eq!(recorder(&reset).trouble(), Some(Trouble::Reset("“Mic In” asked to be reopened".into())));
     }
 
     #[test]
@@ -859,12 +989,46 @@ mod tests {
 struct RingState {
     data: std::collections::VecDeque<f32>,
     phase: f64,
+    /// The output has read since the ring was made or last cleared: what is buffered now is no
+    /// longer a backlog from before the output started (see [`InputRing::settle`]).
+    settled: bool,
+    /// The fewest input frames buffered at the start of an output callback in this window, the
+    /// input frames the output needed in it, and its callbacks.
+    low: usize,
+    window_frames: usize,
+    window_calls: u32,
+}
+
+/// Input frames the reader keeps beyond what it outputs: it interpolates between the frame at its
+/// read position and the next one, so the next is buffered already.
+const LOOKAHEAD: usize = 1;
+
+/// The window over which a backlog has to last before it is trimmed, in seconds, and in output
+/// callbacks at the least. A backlog lasts; jitter between the input and output threads does not.
+const TRIM_WINDOW: f64 = 0.1;
+const TRIM_WINDOW_CALLS: u32 = 4;
+
+/// A trim of the monitor ring to report (see [`InputRing::take_trim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorTrim {
+    /// Input frames dropped.
+    pub frames: usize,
+    /// Input frames kept: the target depth (see [`InputRing::target`]).
+    pub target: usize,
+    /// The input's rate in Hz (0 when unknown).
+    pub rate: u32,
+    /// Dropped while monitoring ran, not when the output started reading.
+    pub running: bool,
 }
 
 /// A small interleaved FIFO from the input callback to the output callback, for input
 /// monitoring. Both sides only `try_lock`; it holds at most ~0.5 s and drops the oldest frames.
 /// The input device may run at a different rate than the session, so the reader converts
 /// rates with linear interpolation (cheap, allocation-free, fine for monitoring).
+///
+/// Every frame buffered here is heard that much later, so the output keeps it at a target depth
+/// as a jitter buffer does ([`InputRing::settle`]). Takes do not come from here: the input
+/// callback queues them separately, whole (`Shared::capture`).
 pub struct InputRing {
     state: Mutex<RingState>,
     pub channels: std::sync::atomic::AtomicUsize,
@@ -872,6 +1036,16 @@ pub struct InputRing {
     rate: u32,
     /// Most samples kept: half a second of input, or 24 000 frames when the rate is unknown.
     cap: usize,
+    /// Input frames buffered at the start of the last output callback that read, and the target
+    /// depth then (see [`InputRing::settle`]).
+    depth: AtomicUsize,
+    target: AtomicUsize,
+    /// Input frames dropped to keep the target since the ring was made or the count was taken.
+    trimmed: AtomicU64,
+    /// A trim of more than two output buffers not reported yet: frames << 1 | running.
+    notice: AtomicU64,
+    /// A trim while monitoring ran was reported already: later ones are only counted.
+    warned: AtomicBool,
 }
 
 impl InputRing {
@@ -879,10 +1053,22 @@ impl InputRing {
         let ch = channels.max(1);
         let frames = if rate == 0 { 24_000 } else { rate as usize / 2 };
         Arc::new(InputRing {
-            state: Mutex::new(RingState { data: std::collections::VecDeque::with_capacity(rate.max(48_000) as usize * ch), phase: 0.0 }),
+            state: Mutex::new(RingState {
+                data: std::collections::VecDeque::with_capacity(rate.max(48_000) as usize * ch),
+                phase: 0.0,
+                settled: false,
+                low: usize::MAX,
+                window_frames: 0,
+                window_calls: 0,
+            }),
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
+            depth: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
+            trimmed: AtomicU64::new(0),
+            notice: AtomicU64::new(0),
+            warned: AtomicBool::new(false),
         })
     }
 
@@ -925,11 +1111,114 @@ impl InputRing {
             s.phase += step;
         }
     }
+
+    /// Drop everything buffered: nothing reads the input now (no track monitors it), and what
+    /// piles up meanwhile would delay the monitor when one does.
+    pub fn clear(&self) {
+        if let Ok(mut s) = self.state.try_lock() {
+            s.data.clear();
+            s.phase = 0.0;
+            s.settled = false;
+            s.low = usize::MAX;
+            s.window_frames = 0;
+            s.window_calls = 0;
+            self.depth.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Keep the ring at its target depth: called by the output callback before it reads, with
+    /// `frames` the session frames it renders in this callback at `session_rate`.
+    ///
+    /// The target is what this callback reads (one output buffer, in input frames) plus
+    /// [`LOOKAHEAD`]. Where the input runs first in each device cycle (see
+    /// `devices::open_in_order`) that is exactly what the ring holds then: this cycle's input and
+    /// the frame the reader interpolates toward. Anything more is input from earlier cycles
+    /// waiting in line, and every frame of it is heard that much later. It builds up while the
+    /// output is still opening (the input runs first, so on a Playback Engine Apply about half a
+    /// second arrives before the output reads) and when the input runs faster than the output.
+    ///
+    /// So, as a jitter buffer does: the first time the output reads, the oldest frames beyond the
+    /// target are dropped. After that, the fewest frames buffered at the start of a callback are
+    /// watched over a short window ([`TRIM_WINDOW`]); input and output on threads of their own
+    /// (WASAPI, two devices) make that number swing by up to a buffer, but a backlog keeps it up
+    /// for the whole window. When it stayed more than half an output buffer above the target,
+    /// what was never needed in that window is dropped; with what a drifting input adds during a
+    /// window, the monitor then stays within a buffer of the target. Real-time safe: the same `try_lock` as the
+    /// reader, and no allocation.
+    pub fn settle(&self, frames: f64, session_rate: u32) {
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let Ok(mut s) = self.state.try_lock() else { return };
+        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
+        let need = (frames.max(0.0) * step).ceil() as usize;
+        let target = need + LOOKAHEAD;
+        self.target.store(target, Ordering::Relaxed);
+        // Frames the reader has moved past go first, as it would drop them itself.
+        while s.phase >= 1.0 && s.data.len() >= 2 * ch {
+            s.data.drain(..ch);
+            s.phase -= 1.0;
+        }
+        let held = s.data.len() / ch;
+        let running = s.settled;
+        let excess = if running {
+            s.low = s.low.min(held);
+            s.window_frames += need;
+            s.window_calls += 1;
+            let rate = if self.rate == 0 { 48_000.0 } else { f64::from(self.rate) };
+            if s.window_calls < TRIM_WINDOW_CALLS || (s.window_frames as f64) < rate * TRIM_WINDOW {
+                0
+            } else {
+                let low = std::mem::replace(&mut s.low, usize::MAX);
+                (s.window_frames, s.window_calls) = (0, 0);
+                if low > target + need / 2 { low - target } else { 0 }
+            }
+        } else {
+            s.settled = true;
+            held.saturating_sub(target)
+        };
+        if excess > 0 {
+            s.data.drain(..excess * ch);
+            self.trimmed.fetch_add(excess as u64, Ordering::Relaxed);
+            // More than two buffers is worth a line in the log: the first time the output reads,
+            // and the first time while monitoring runs (later ones are only counted).
+            if excess > 2 * need && !(running && self.warned.swap(true, Ordering::Relaxed)) {
+                self.notice.store(((excess as u64) << 1) | u64::from(running), Ordering::Relaxed);
+            }
+        }
+        self.depth.store(held - excess, Ordering::Relaxed);
+    }
+
+    /// Input frames buffered at the start of the last output callback that read.
+    pub fn depth(&self) -> usize {
+        self.depth.load(Ordering::Relaxed)
+    }
+
+    /// The target depth then, in input frames (see [`InputRing::settle`]).
+    pub fn target(&self) -> usize {
+        self.target.load(Ordering::Relaxed)
+    }
+
+    /// Input frames dropped to keep the target depth, since the ring was made or, with `reset`,
+    /// since the count was last taken.
+    pub fn trimmed(&self, reset: bool) -> u64 {
+        if reset { self.trimmed.swap(0, Ordering::Relaxed) } else { self.trimmed.load(Ordering::Relaxed) }
+    }
+
+    /// A trim of more than two output buffers not reported yet: the first one when the output
+    /// started reading, and the first one while monitoring ran.
+    pub fn take_trim(&self) -> Option<MonitorTrim> {
+        let n = self.notice.swap(0, Ordering::Relaxed);
+        (n != 0).then(|| MonitorTrim {
+            frames: usize::try_from(n >> 1).unwrap_or(usize::MAX),
+            target: self.target(),
+            rate: self.rate,
+            running: n & 1 == 1,
+        })
+    }
 }
 
 #[cfg(test)]
 mod ring_tests {
-    use super::InputRing;
+    use super::{InputRing, LOOKAHEAD};
 
     /// A 1 kHz sine recorded at 16 kHz must come out as a 1 kHz sine at 48 kHz, across calls.
     #[test]
@@ -973,6 +1262,203 @@ mod ring_tests {
         assert_eq!(out[0][0], 0.0);
         assert_eq!(out[1][0], 1.0);
         assert_eq!(out[0][49], 98.0);
+    }
+
+    /// Device cycles of `n` frames: the input pushes `pushes[k % len]` frames (numbered from where
+    /// it left off), then the output reads `n`. Returns, per cycle, the newest frame pushed less
+    /// the last frame read: the monitor's latency in frames.
+    fn run_cycles(ring: &InputRing, next: &mut u32, n: usize, pushes: &[usize], cycles: usize) -> Vec<i64> {
+        let mut out = vec![vec![0.0f32; n]];
+        (0..cycles)
+            .map(|k| {
+                let m = pushes[k % pushes.len()];
+                let input: Vec<f32> = (*next..*next + m as u32).map(|i| i as f32).collect();
+                *next += m as u32;
+                ring.push(&input);
+                ring.pop_into(&mut out, n, 48_000);
+                i64::from(*next) - 1 - out[0][n - 1] as i64
+            })
+            .collect()
+    }
+
+    /// When the input runs first in each cycle the ring holds only what the output needs: nothing
+    /// is dropped, the input reads through without a gap, at one frame of latency.
+    #[test]
+    fn input_first_monitoring_keeps_every_frame() {
+        let ring = InputRing::new(1, 48_000);
+        let mut next = 0u32;
+        let mut out = vec![vec![0.0f32; 256]];
+        let mut read = Vec::new();
+        for _ in 0..400 {
+            let input: Vec<f32> = (next..next + 256).map(|i| i as f32).collect();
+            next += 256;
+            ring.push(&input);
+            ring.pop_into(&mut out, 256, 48_000);
+            read.extend_from_slice(&out[0]);
+        }
+        let tail = &read[256..];
+        assert!(tail.windows(2).all(|w| w[1] == w[0] + 1.0), "a frame was dropped or repeated");
+        assert_eq!(f64::from(next - 1) - f64::from(*read.last().unwrap()), 1.0);
+    }
+
+    /// What arrives while nothing monitors is dropped, so it delays no monitor later.
+    #[test]
+    fn clearing_the_ring_drops_what_piled_up() {
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&[1.0; 24_000]);
+        ring.clear();
+        let mut next = 0u32;
+        let late = run_cycles(&ring, &mut next, 256, &[256], 2);
+        assert!(late[1] <= 1, "latency after clearing: {late:?}");
+    }
+
+    /// Output callbacks of `n` frames, each read in blocks of at most `block` (the player renders
+    /// 512 at a time), with the input pushing `pushes[k % len]` frames (numbered from where it left
+    /// off) before callback `k`, as where the input runs first in each device cycle. The output
+    /// settles the ring before it reads, as `AudioState::fill` does. Returns everything read and,
+    /// per callback, the newest frame pushed less the last frame read: the monitor's latency.
+    fn run_settled(ring: &InputRing, next: &mut u32, n: usize, block: usize, pushes: &[usize], cycles: usize) -> (Vec<f32>, Vec<i64>) {
+        let mut out = vec![vec![0.0f32; block]];
+        let mut read = Vec::new();
+        let late = (0..cycles)
+            .map(|k| {
+                let m = pushes[k % pushes.len()];
+                let input: Vec<f32> = (*next..*next + m as u32).map(|i| i as f32).collect();
+                *next += m as u32;
+                ring.push(&input);
+                ring.settle(n as f64, 48_000);
+                let mut left = n;
+                while left > 0 {
+                    let b = left.min(block);
+                    ring.pop_into(&mut out, b, 48_000);
+                    read.extend_from_slice(&out[0][..b]);
+                    left -= b;
+                }
+                i64::from(*next) - 1 - *read.last().unwrap() as i64
+            })
+            .collect();
+        (read, late)
+    }
+
+    /// Whether `read` counts up by one from its first frame: nothing dropped, repeated or silent.
+    fn contiguous(read: &[f32]) -> bool {
+        read.windows(2).all(|w| w[1] == w[0] + 1.0)
+    }
+
+    /// Input that piled up before the output's first callback (the input opens first, and the
+    /// output takes about half a second to open on a Playback Engine Apply) is dropped down to the
+    /// target when the output starts reading: the monitor is as late as it is without a backlog.
+    #[test]
+    fn a_backlog_from_before_the_output_started_is_trimmed_to_the_target() {
+        for (n, block) in [(64, 64), (256, 256), (1024, 512)] {
+            let ring = InputRing::new(1, 48_000);
+            let backlog: Vec<f32> = (0..20_000).map(|i| i as f32).collect();
+            ring.push(&backlog);
+            let mut next = 20_000u32;
+            let (read, late) = run_settled(&ring, &mut next, n, block, &[n], 200);
+            assert!(late.iter().all(|l| *l == LOOKAHEAD as i64), "{n}: latency {:?}", &late[..4]);
+            assert!(contiguous(&read), "{n}: a frame was dropped or repeated after the trim");
+            assert_eq!(read[0], (20_000 - 1) as f32, "{n}: the oldest frames went");
+            assert_eq!((ring.depth(), ring.target()), (n + LOOKAHEAD, n + LOOKAHEAD), "{n}");
+            assert_eq!(ring.trimmed(false), (20_000 - LOOKAHEAD) as u64, "{n}");
+            let trim = ring.take_trim().unwrap();
+            assert_eq!((trim.frames, trim.target, trim.running), (20_000 - LOOKAHEAD, n + LOOKAHEAD, false), "{n}");
+            assert_eq!(ring.take_trim(), None, "{n}: reported once");
+            assert_eq!(ring.trimmed(true), (20_000 - LOOKAHEAD) as u64);
+            assert_eq!(ring.trimmed(false), 0, "{n}: the count was taken");
+        }
+    }
+
+    /// The same backlog without the trim stays in line for good: what #1737's Apply measured.
+    #[test]
+    fn without_settling_a_backlog_stays() {
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&(0..20_000).map(|i| i as f32).collect::<Vec<_>>());
+        let mut next = 20_000u32;
+        let late = run_cycles(&ring, &mut next, 64, &[64], 200);
+        assert!(late.iter().all(|l| *l > 19_000), "{:?}", &late[..4]);
+    }
+
+    /// An input slightly faster than the output (two clocks): the backlog it builds is trimmed
+    /// whenever it stays more than half a buffer above the target, so the monitor stays within a
+    /// buffer of the target, and the small trims are only counted.
+    #[test]
+    fn a_drifting_input_stays_within_a_buffer_of_the_target() {
+        // One frame more every sixteenth 64-frame cycle: about 1 000 ppm fast, ten times what two
+        // free-running interface clocks usually differ by. 45 000 cycles is a minute at 48 kHz.
+        let mut pushes = [64; 16];
+        pushes[0] = 65;
+        let ring = InputRing::new(1, 48_000);
+        let mut next = 0u32;
+        let (read, late) = run_settled(&ring, &mut next, 64, 64, &pushes, 45_000);
+        let worst = late.iter().max().unwrap();
+        assert!(*worst <= (LOOKAHEAD + 64) as i64, "worst latency {worst}");
+        assert!(late.iter().all(|l| *l >= LOOKAHEAD as i64), "never earlier than the input allows");
+        assert!(ring.trimmed(false) > 2_000, "trimmed {}", ring.trimmed(false));
+        assert_eq!(ring.take_trim(), None, "trims within a buffer are not reported");
+        assert!(read.windows(2).all(|w| w[1] > w[0]), "no silence or repeat: the trims never empty the ring");
+    }
+
+    /// Input and output on threads of their own (WASAPI, two devices): the input arrives in
+    /// periods of its own, so the depth swings by a period. That is jitter, not a backlog: after
+    /// the output started, nothing is dropped and nothing goes silent.
+    #[test]
+    fn jitter_between_input_and_output_threads_is_not_trimmed() {
+        // (output buffer, input frames arriving before each output callback)
+        let cases: [(usize, &[usize]); 4] =
+            [(64, &[128, 0]), (64, &[0, 128]), (32, &[480, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), (64, &[64, 64, 0, 128])];
+        for (n, pushes) in cases {
+            let ring = InputRing::new(1, 48_000);
+            let mut next = 0u32;
+            // A first period before the output reads, as when the input opens on the first monitor.
+            ring.push(&(0..480).map(|i| i as f32).collect::<Vec<_>>());
+            next += 480;
+            run_settled(&ring, &mut next, n, n, pushes, 30);
+            let at_start = ring.trimmed(true);
+            let (read, late) = run_settled(&ring, &mut next, n, n, pushes, 30_000);
+            assert_eq!(ring.trimmed(false), 0, "{pushes:?}: jitter was trimmed (at the start: {at_start})");
+            assert!(contiguous(&read), "{pushes:?}: a frame was dropped, repeated or silent");
+            assert!(late.iter().all(|l| *l <= (480 + n) as i64), "{pushes:?}");
+        }
+    }
+
+    /// Takes do not come from the monitor ring: the input callback queues each block for the take
+    /// too, and a take keeps every frame however much the monitor drops.
+    #[test]
+    fn a_take_keeps_every_frame_while_the_monitor_is_trimmed() {
+        use super::tests::ONE_FILE;
+        use super::{CaptureRing, Shared, TakeWriter, write_takes};
+        use soundcraft_model::TrackId;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!("soundcraft-trim-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
+        let ring = InputRing::new(1, 48_000);
+        let input: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+        let mut owed = 0;
+        let mut out = vec![vec![0.0f32; 64]];
+        for (k, block) in input.chunks(64).enumerate() {
+            // The input callback's two queues, as `build_input` feeds them.
+            ring.push(block);
+            shared.capture(block, &mut owed);
+            // The output opens 0.4 s late, then falls behind for a while (a slow output thread).
+            if k >= 300 && !(400..440).contains(&k) {
+                ring.settle(64.0, 48_000);
+                ring.pop_into(&mut out, 64, 48_000);
+            }
+        }
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = writer.join().unwrap();
+        assert!(ring.trimmed(false) > 64 * 300, "the monitor was trimmed: {}", ring.trimmed(false));
+        assert_eq!(problem, None);
+        let got = craft_audio::decode(&std::fs::read(&done[0].1).unwrap(), None).unwrap().1.channels;
+        assert_eq!(got, vec![input], "the take lost or changed frames");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Nothing buffered: silence, not stale data.

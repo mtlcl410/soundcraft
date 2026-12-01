@@ -97,6 +97,9 @@ impl SoundApp {
     }
 
     fn start_recording(&mut self) {
+        // A device reset reported in this frame (ASIO4ALL asks about 95 ms after an Apply) closed
+        // the input until the next frame reopens the devices: reopen them now, so the press records.
+        self.reopen_if_pending();
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
@@ -555,9 +558,14 @@ impl SoundApp {
                         p.locate(self.engine.transport.position);
                     }
                     self.sim = None;
-                    // The old capture belongs to the replaced document, never to the new one.
-                    self.recorder = None;
-                    self.recorder_failed = false;
+                    // The old capture belongs to the replaced document, never to the new one. The
+                    // input stream stays open: reopened now it would open after the output and,
+                    // where callbacks run in open order, monitor a device cycle late (see
+                    // `open_audio_devices`).
+                    match &mut self.recorder {
+                        Some(r) => drop(r.finish()),
+                        None => self.recorder_failed = false,
+                    }
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
