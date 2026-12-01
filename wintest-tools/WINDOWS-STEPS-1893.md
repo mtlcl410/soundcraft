@@ -1,5 +1,7 @@
 # Windows steps: recorded MIDI placed where it was heard (#1893)
 
+> **Round 1 (done 12-01).** Round 2 is `WINDOWS-STEPS-1893-WASAPI.md`. The WASAPI expectation below (an under-report) turned out wrong: cpal's WASAPI report over-counts (2250–2650 samples), and the new head no longer takes it.
+
 | | Full SHA | Fork branch | What |
 |---|---|---|---|
 | Fix | `0c537248a2715b8dc5f6411f193adc2786ad778f` | `wintest/1893-midi-latency` | the PR head: on `origin/main`, not stacked |
