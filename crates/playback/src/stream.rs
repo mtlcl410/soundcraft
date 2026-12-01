@@ -65,6 +65,7 @@ where
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::device_shares_stream_clock(device);
+    let host = device.id().ok().map(|id| id.host().name());
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     device.build_output_stream(
@@ -73,7 +74,7 @@ where
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            guard.output_latency.observe(crate::latency::output_report(info));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)));
             state.callback_at = Some(std::time::Instant::now());
             state.playback_clock = crate::latency::playback_clock(info, device_latency, shared_clock);
             for (index, out) in data.chunks_mut(chunk).enumerate() {

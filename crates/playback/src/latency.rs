@@ -394,6 +394,18 @@ pub fn shown(latency: Option<Duration>) -> Option<Duration> {
     latency.filter(|l| !l.is_zero())
 }
 
+/// The output report of one callback of a stream of the audio system `host` (cpal's host name),
+/// as it is taken: `None` (not reported) on WASAPI and where the system is not known.
+///
+/// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position, plus
+/// the stream latency. The device position is already the sample playing at the speakers
+/// (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum was not the same
+/// from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a TASCAM Model 12, whose
+/// shared-mode period is 480). Taking nothing leaves recorded MIDI where the engine rendered it.
+pub(crate) fn report_of(host: Option<&str>, report: Option<Duration>) -> Option<Duration> {
+    host.filter(|h| *h != "WASAPI").and(report)
+}
+
 /// Output latency of one callback: from the callback to when its first frame is played.
 pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration> {
     let t = info.timestamp();
