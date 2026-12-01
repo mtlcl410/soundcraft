@@ -151,6 +151,7 @@ impl SoundApp {
                 let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
                 let then = self.reopen_after_reset(&cause, false);
                 self.show_device_problem(output_status(recording, playing, &cause, &then));
+                self.keep_fallback_news();
                 return;
             }
         };
@@ -300,8 +301,24 @@ impl SoundApp {
                 return;
             }
         };
+        let reset = matches!(trouble, Trouble::Reset(_));
         let (Trouble::Reset(what) | Trouble::Device(what) | Trouble::Disk(what)) = trouble;
         self.show_device_problem(input_status(recording, &what, &then));
+        if reset {
+            self.keep_fallback_news();
+        }
+    }
+
+    /// A reset that the reopen of a rate fallback brings, reopened on the next frame, is part of
+    /// that fallback: the status line keeps saying why the rate changed rather than flashing the
+    /// reset for a frame (see `SignalWatch::recent_note`).
+    fn keep_fallback_news(&mut self) {
+        if self.reopen_pending.is_some()
+            && let Some(note) = self.signal.recent_note()
+        {
+            self.device_problem = None;
+            self.ui.status = note;
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress (Setup › Playback Engine › Reconnect
@@ -1154,6 +1171,8 @@ mod signal_tests {
         assert!(app.player.is_some(), "the devices were reopened");
         // ASIO4ALL answers the reopen with a reset: its reopen keeps the fallback's news.
         app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), false);
+        assert!(app.reopen_pending.is_some());
+        assert_eq!(app.ui.status, note, "the frame before the reopen keeps the news too");
         app.watch_output();
         if !app.player.as_ref().is_none_or(|p| p.silent) {
             assert_eq!(app.ui.status, note);
