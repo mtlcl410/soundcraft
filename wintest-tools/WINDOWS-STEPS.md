@@ -4,12 +4,14 @@
 
 | | Full SHA | Fork branch | What |
 |---|---|---|---|
-| Code head | `ed57cef19fe195ad5ac32311da540fcb7343266b` | `wintest/asio-auto2` | `wintest/asio-auto` (`2c73e7cd`) + the silent-input detection, status, take message and rate fallback (`648de8cd`, `d69caf3f`, `ed57cef1`) + one TEST ONLY hook commit (`762f6d46`) |
-| Steps head | the tip of the branch (one commit on the code head) | `wintest/asio-auto2-steps` | the code head + one commit that only adds `wintest-tools/` (this file, the quick gate from `wintest/asio-auto-steps` `65ba5ffb`, and the scenario harness from `wintest/asio-scenarios-steps` `50e05c18` with the new silence checks) |
+| Code head | `196d00bef1a6f13a663fd4ce00a4e5a9cc55c2ad` | `wintest/asio-auto2` | `wintest/asio-auto` (`2c73e7cd`) + the silent-input detection, status, take message and rate fallback (`648de8cd`, `d69caf3f`, `ed57cef1`, `196d00be`) + one TEST ONLY hook commit (`762f6d46`) |
+| Steps head | the tip of the branch (the code head merged in, plus commits that only add `wintest-tools/`) | `wintest/asio-auto2-steps` | the code head + one commit that only adds `wintest-tools/` (this file, the quick gate from `wintest/asio-auto-steps` `65ba5ffb`, and the scenario harness from `wintest/asio-scenarios-steps` `50e05c18` with the new silence checks) |
 
 Build from the **steps** branch: its Rust code is the code head's, byte for byte.
 
 **TEST ONLY.** Fork branches only. Never push to them, never open a PR from them, post nothing to GitHub. Report back here only.
+
+**Since the first Windows run (`ed57cef1`):** `196d00be` clears the "…but the audio is silent…" take message when the devices open again (Apply, Reconnect, automatic reopen), as device problems are cleared. Another status stays. On Windows it was still shown 0.5 s after the Apply to 48 kHz in both S3 runs; on the Mac the Core Audio reopen hid it, and the new unit test `a_silent_take_message_goes_when_the_devices_open_again` fails without the fix. **Rerun S3 ×2 only** (step 4, first command); the quick gate and the rest need no rerun.
 
 **What changed against `asio-auto` (`2c73e7cd`):**
 1. **Detection.** The input notes whether any sample on any channel is not exactly zero since its stream opened.
@@ -58,12 +60,12 @@ $EXE="E:\soundcraft2026\asio-host\soundcraft.exe"; $HOSTDIR="E:\soundcraft2026\a
 git -C C:\soundcraft fetch fork wintest/asio-auto2-steps
 git -C C:\soundcraft worktree add --detach C:\sc\asio-auto2 fork/wintest/asio-auto2-steps
 cd C:\sc\asio-auto2
-git log -1 --format=%H                 # record it; its parent must be the code head
-git diff --stat ed57cef19fe195ad5ac32311da540fcb7343266b HEAD   # expect only wintest-tools/ files
+git log -1 --format=%H                 # record it; the code head must be an ancestor
+git diff --stat 196d00bef1a6f13a663fd4ce00a4e5a9cc55c2ad HEAD   # expect only wintest-tools/ files
 $env:CARGO_TARGET_DIR="C:\sc\asio-auto2-asio-target"; cargo build --release -p soundcraft --features asio
 cargo test -p soundcraft-playback --features asio
 cargo clippy -p soundcraft-playback -p soundcraft-ui-egui --all-targets --features soundcraft-playback/asio -- -D warnings
-cargo test -p soundcraft-ui-egui --lib -- reset_tests signal_tests     # Mac: 12 + 5 passed
+cargo test -p soundcraft-ui-egui --lib -- reset_tests signal_tests     # Mac: 12 + 6 passed
 ```
 - The ASIO code was never compiled on the Mac (the ASIO SDK needs Windows). On the Mac, `cargo clippy -p soundcraft-playback --target x86_64-pc-windows-msvc` (without `asio`) is clean.
 - Use the form of your earlier `--features asio` runs if this one is refused, and say which.
@@ -101,11 +103,11 @@ foreach ($r in 1,2,3) { & $py $H\audio_lock.py $py $T\asio_gate.py $EXE "$R\quic
 ## 4. S3 and the silence checks (about 8 minutes), then the full table
 
 ```
-& "$TS\run_head.ps1" -Exe $EXE -Out "$R\scenarios\auto2" -Label "auto2 ed57cef1" -HostDir $HOSTDIR -Smoke "$env:USERPROFILE\sc-smoke\run_smoke_win.py" -Py $py -Lock "$H\audio_lock.py" -Only S3,S3x
+& "$TS\run_head.ps1" -Exe $EXE -Out "$R\scenarios\auto2" -Label "auto2 196d00be" -HostDir $HOSTDIR -Smoke "$env:USERPROFILE\sc-smoke\run_smoke_win.py" -Py $py -Lock "$H\audio_lock.py" -Only S3,S3x
 ```
 Then the rest, if S3 ran (pass or fail; the table tells whether anything else changed):
 ```
-& "$TS\run_head.ps1" -Exe $EXE -Out "$R\scenarios\auto2-rest" -Label "auto2 ed57cef1" -HostDir $HOSTDIR -Smoke "$env:USERPROFILE\sc-smoke\run_smoke_win.py" -Py $py -Lock "$H\audio_lock.py" -Only S0,S1,S2,S4,S5,S7 -S1Launches 1
+& "$TS\run_head.ps1" -Exe $EXE -Out "$R\scenarios\auto2-rest" -Label "auto2 196d00be" -HostDir $HOSTDIR -Smoke "$env:USERPROFILE\sc-smoke\run_smoke_win.py" -Py $py -Lock "$H\audio_lock.py" -Only S0,S1,S2,S4,S5,S7 -S1Launches 1
 ```
 (S6 is left out: about 32 minutes, and no part of it changed. Run it only if time allows: `-Only S6`.)
 
@@ -158,10 +160,10 @@ If the Model 12 does **not** deliver all-zero on every channel at 44.1 kHz (for 
 
 Copy `E:\soundcraft2026\results\asio-auto2\` back as `asio-auto2-win\`. No GitHub writes.
 
-## Mac reference (Core Audio, RME UFX, code head `ed57cef1`)
+## Mac reference (Core Audio, RME UFX, code head `196d00be`)
 
 - `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, and `cargo clippy -p soundcraft-playback --all-targets --target x86_64-pc-windows-msvc -D warnings` are all clean.
-- `cargo xtask ci` 7/7. `signal_tests` 5/5, `reset_tests` 12/12, and the new `record` test passes.
+- `cargo xtask ci` 7/7. `signal_tests` 6/6, `reset_tests` 12/12, and the new `record` test passes.
 - **Smoke** (`mac/smoke-final/`): checks 1–9 and 11 PASS; 10 and 12 SKIP (fields not in this head).
   - The UFX input was heard at 44.1, 48 and 96 kHz.
   - No `audio input silent` line anywhere: no false positive.
