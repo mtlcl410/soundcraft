@@ -1355,6 +1355,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Without a name, the clips keep their names." => "Sem nome, os clipes mantêm seus nomes.",
         "audio on" => "áudio ativado",
         "is unavailable" => "está indisponível",
+        "is disconnected" => "está desconectado",
+        "Audio device “{name}” is not connected. SoundCraft opens it when it is back; to use another device, choose it in Setup › Playback Engine." => {
+            "O dispositivo de áudio “{name}” não está conectado. O SoundCraft o abre quando ele voltar; para usar outro dispositivo, escolha-o em Configurar › Mecanismo de reprodução."
+        }
         "stopped providing audio at its configured rate" => "parou de fornecer áudio na taxa configurada",
         "asked to be reopened" => "pediu para ser reaberto",
         "Audio input: “{name}” delivered only silence at {rate} (every input exactly zero), so SoundCraft went back to {to}, where it delivered audio. To record at {rate}, set the interface to {rate} first, then choose {rate} again in Setup › Playback Engine." => {

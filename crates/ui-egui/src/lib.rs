@@ -348,9 +348,15 @@ pub struct SoundApp {
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
+    /// Whether the device reset waiting for its reopen stopped a recording or playback (recording,
+    /// playing): said again if the reopen finds the device gone (`SoundApp::wait_for_device`).
+    reset_stopped: Option<(bool, bool)>,
     /// The device problem the status line shows, if it still does: it goes once the devices
     /// open again (see `SoundApp::device_back`).
     device_problem: Option<String>,
+    /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
     /// The chosen device that went away, looked for until it is back (see
