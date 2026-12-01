@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use audio::SignalWatch;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -47,6 +48,7 @@ impl SoundApp {
             reset_since_open: false,
             reopen_pending: None,
             device_problem: None,
+            signal: Default::default(),
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -229,6 +231,7 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        self.watch_signal();
         // A device reset is reopened on the next frame (`watch_output`): ask for it now rather
         // than at the idle repaint up to a second later.
         if self.reopen_pending.is_some() {

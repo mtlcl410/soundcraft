@@ -363,6 +363,8 @@ impl SoundApp {
         self.autosaved_rev = 0;
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
+        // An input that delivered only exact zeros since it opened recorded a silent take.
+        let silent = self.silent_input();
         let (takes, problem) = match (&mut self.recorder, &plan) {
             (Some(r), _) => r.finish(),
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
@@ -409,6 +411,15 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
+            log::warn!("recording: the audio take is silent: “{name}” delivered only exact zeros at {rate} Hz");
+            self.ui.status = crate::localized_format!(
+                "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.",
+                done = self.ui.status,
+                name = name,
+                rate = rate
+            );
+        }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);

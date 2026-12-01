@@ -47,6 +47,37 @@ const GONE: u8 = 1;
 const BROKEN: u8 = 2;
 /// The stream was invalidated on a device that is still present (see `devices::stream_reset`).
 const RESET: u8 = 3;
+/// How long an input may deliver nothing but exact zeros on every channel, from the moment its
+/// stream opened, before it counts as delivering no signal (see [`Recorder::signal`]).
+pub const SILENT_AFTER: Duration = Duration::from_secs(1);
+
+/// Whether an open input delivers a signal: any sample on any channel that is not exactly zero
+/// (+0.0 or −0.0) since its stream opened. A real input's analog channels carry a noise floor, so
+/// exact zeros on every channel for [`SILENT_AFTER`] mean the device sends no audio at this
+/// configuration: for example an interface whose clock runs at another rate than the driver was
+/// opened at (ASIO4ALL on a TASCAM Model 12 opened at 44.1 kHz while the interface runs at
+/// 48 kHz). An interface with only digital inputs and nothing playing into them can deliver exact
+/// zeros too: callers say what was measured and never block on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputSignal {
+    /// Only exact zeros so far, for less than [`SILENT_AFTER`].
+    Waiting,
+    /// A sample that is not exactly zero arrived since the stream opened.
+    Heard,
+    /// Only exact zeros on every channel for at least [`SILENT_AFTER`] since the stream opened.
+    Silent,
+}
+
+impl InputSignal {
+    /// The name `audio.health` reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            InputSignal::Waiting => "waiting",
+            InputSignal::Heard => "heard",
+            InputSignal::Silent => "silent",
+        }
+    }
+}
 
 /// Why the input can't go on.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +154,10 @@ struct Shared {
     first_capture_clock: crate::latency::ClockCell,
     /// Whether the input had reported its latency when the take's first sample was latched.
     first_capture_timed: AtomicBool,
+    /// Whether any sample that is not exactly zero arrived since the stream opened, and the
+    /// frames delivered before one did (see [`Recorder::signal`]).
+    heard: AtomicBool,
+    silent_frames: AtomicU64,
 }
 
 impl Shared {
@@ -139,6 +174,35 @@ impl Shared {
             first_capture: crate::latency::InstantCell::new(),
             first_capture_clock: Default::default(),
             first_capture_timed: AtomicBool::new(false),
+            heard: AtomicBool::new(false),
+            silent_frames: AtomicU64::new(0),
+        }
+    }
+
+    /// Note whether the input callback's `block` (interleaved, `frame` channels) carries a signal.
+    /// Real-time safe: until the first sample that is not exactly zero, one pass over the block
+    /// the callback just converted (still in cache) and two relaxed atomics; after it, one relaxed
+    /// load per callback.
+    fn listen(&self, block: &[f32], frame: usize) {
+        if self.heard.load(Ordering::Relaxed) {
+            return;
+        }
+        // Shifting out the sign bit makes −0.0 zero too.
+        if block.iter().any(|x| x.to_bits() << 1 != 0) {
+            self.heard.store(true, Ordering::Relaxed);
+        } else {
+            self.silent_frames.fetch_add((block.len() / frame.max(1)) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// See [`Recorder::signal`].
+    fn signal(&self, rate: u32) -> InputSignal {
+        if self.heard.load(Ordering::Relaxed) {
+            InputSignal::Heard
+        } else if self.silent_frames.load(Ordering::Relaxed) as f64 >= f64::from(rate) * SILENT_AFTER.as_secs_f64() {
+            InputSignal::Silent
+        } else {
+            InputSignal::Waiting
         }
     }
 
@@ -253,6 +317,7 @@ where
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
                     }
+                    sh.listen(s, frame);
                     mon.push(s);
                     if sh.armed.load(Ordering::Acquire) {
                         // The take's first sample: this part's first frame, captured the reported
@@ -494,6 +559,34 @@ impl Recorder {
             self.seen = (beats, Instant::now());
         }
         (self.seen.1.elapsed() >= STALL).then(|| Trouble::Device(format!("“{name}” stopped sending audio")))
+    }
+
+    /// Whether this input delivered a signal since its stream opened (see [`InputSignal`]).
+    pub fn signal(&self) -> InputSignal {
+        self.shared.signal(self.sample_rate)
+    }
+
+    /// A recorder with no stream, for tests of the code that watches one (other crates' tests
+    /// cannot open a device). [`Recorder::listen_for_test`] feeds it as its callback would.
+    #[doc(hidden)]
+    pub fn detached(device_name: &str, sample_rate: u32, channels: usize) -> Recorder {
+        Recorder {
+            shared: Arc::new(Shared::new(CaptureRing::new(64))),
+            monitor: InputRing::new(channels, sample_rate),
+            #[cfg(not(target_os = "freebsd"))]
+            _stream: None,
+            device_name: device_name.into(),
+            sample_rate,
+            channels,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+
+    /// Feed a [`Recorder::detached`] interleaved input `block` as its input callback would.
+    #[doc(hidden)]
+    pub fn listen_for_test(&self, block: &[f32]) {
+        self.shared.listen(block, self.channels);
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.
@@ -814,6 +907,36 @@ mod tests {
             writer: None,
             seen: (0, Instant::now()),
         }
+    }
+
+    /// An input is silent once it delivered only exact zeros (either sign) on every channel for
+    /// `SILENT_AFTER`; one sample that is not exactly zero, on any channel and however small,
+    /// makes it heard for the rest of the stream.
+    #[test]
+    fn an_input_of_exact_zeros_for_a_second_is_silent_and_any_signal_ends_it() {
+        let shared = Shared::new(CaptureRing::new(64));
+        let block = [0.0f32, -0.0, 0.0, -0.0];
+        assert_eq!(shared.signal(1_000), InputSignal::Waiting);
+        for _ in 0..249 {
+            shared.listen(&block, 2);
+        }
+        assert_eq!(shared.signal(1_000), InputSignal::Waiting, "498 of 1000 frames");
+        for _ in 0..251 {
+            shared.listen(&block, 2);
+        }
+        assert_eq!(shared.signal(1_000), InputSignal::Silent, "1000 frames of exact zeros at 1 kHz");
+        // A noise floor far below anything audible (one LSB of 24 bits) on the second channel.
+        shared.listen(&[0.0, 1.0 / 8_388_608.0, 0.0, 0.0], 2);
+        assert_eq!(shared.signal(1_000), InputSignal::Heard);
+        for _ in 0..10_000 {
+            shared.listen(&block, 2);
+        }
+        assert_eq!(shared.signal(1_000), InputSignal::Heard, "real silence after a signal is not flagged");
+        let noisy = Shared::new(CaptureRing::new(64));
+        noisy.listen(&[0.0, 0.0, 1e-30, 0.0], 2);
+        assert_eq!(noisy.signal(1_000), InputSignal::Heard, "a denormal is a signal");
+        let r = recorder(&Arc::new(noisy));
+        assert_eq!(r.signal(), InputSignal::Heard);
     }
 
     /// A stalled armed input, a panicking callback and a lost device all surface as `Trouble`; a quiet input that is
