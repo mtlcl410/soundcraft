@@ -411,15 +411,6 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
-        if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
-            log::warn!("recording: the audio take is silent: “{name}” delivered only exact zeros at {rate} Hz");
-            self.ui.status = crate::localized_format!(
-                "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.",
-                done = self.ui.status,
-                name = name,
-                rate = rate
-            );
-        }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);
@@ -427,6 +418,9 @@ impl SoundApp {
         if let Some(p) = problem {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        if let Some((name, rate)) = silent.filter(|_| !ids.is_empty()) {
+            self.say_silent_take(&name, rate);
         }
     }
 

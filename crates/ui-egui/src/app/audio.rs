@@ -365,9 +365,7 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         // What was measured about the old input's signal is no longer news.
-        if let Some(shown) = self.signal.opened()
-            && shown == self.ui.status
-        {
+        if self.signal.opened().contains(&Some(self.ui.status.clone())) {
             self.ui.status.clear();
         }
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
@@ -414,13 +412,16 @@ pub(crate) struct SignalWatch {
     insisted: bool,
     /// The status of the last rate fallback and when it was, kept over a reset its reopen brings.
     note: Option<(String, std::time::Instant)>,
+    /// The status that said the last take is silent, to go once the devices open again.
+    take_note: Option<String>,
 }
 
 impl SignalWatch {
-    /// The devices open again: a new stream, measured anew. The silence status shown, if any.
-    fn opened(&mut self) -> Option<String> {
+    /// The devices open again: a new stream, measured anew. The silence statuses shown (the open
+    /// input's, and the last take's), which are old news now.
+    fn opened(&mut self) -> [Option<String>; 2] {
         self.said = None;
-        self.shown.take()
+        [self.shown.take(), self.take_note.take()]
     }
 
     /// The user opens the devices with `cfg` (Apply, Reconnect): choosing again the rate
@@ -544,6 +545,19 @@ impl SoundApp {
         };
         self.signal.shown = Some(status.clone());
         self.ui.status = status;
+    }
+
+    /// Say that the audio take just recorded (the status line says how it went) is silent: the
+    /// input `name` delivered only exact zeros at `rate` since it opened.
+    pub(super) fn say_silent_take(&mut self, name: &str, rate: u32) {
+        log::warn!("recording: the audio take is silent: “{name}” delivered only exact zeros at {rate} Hz");
+        self.ui.status = crate::localized_format!(
+            "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.",
+            done = self.ui.status,
+            name = name,
+            rate = rate
+        );
+        self.signal.take_note = Some(self.ui.status.clone());
     }
 
     /// The open input when it delivered only silence since it opened: its device and rate (see
@@ -1187,6 +1201,37 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.audio.sample_rate, Some(44_100), "the user's second choice stands");
         assert_eq!(app.ui.status, silence_status(44_100, 48_000), "48 kHz, where it delivered, is the rate to try");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// "…but the audio is silent…" tells about the take just recorded from a silent input: once
+    /// the devices open again (Apply, Reconnect, an automatic reopen) it is old news and goes, as
+    /// a device problem does. A status that is not about silence stays.
+    #[test]
+    fn a_silent_take_message_goes_when_the_devices_open_again() {
+        let mut app = app();
+        let silent_take = |app: &mut super::SoundApp| {
+            app.ui.status = "Recorded 1 clip(s)".into();
+            app.say_silent_take(DEV, 44_100);
+            assert!(app.ui.status.starts_with("Recorded 1 clip(s), but the audio is silent:"), "{}", app.ui.status);
+        };
+        silent_take(&mut app);
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert!(!app.ui.status.contains("but the audio is silent"), "after Apply: {}", app.ui.status);
+        silent_take(&mut app);
+        app.reconnect_audio();
+        assert!(!app.ui.status.contains("but the audio is silent"), "after Reconnect: {}", app.ui.status);
+        silent_take(&mut app);
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), false);
+        app.watch_output();
+        assert!(!app.ui.status.contains("but the audio is silent"), "after an automatic reopen: {}", app.ui.status);
+        // Told once: a later device open does not clear news shown since.
+        silent_take(&mut app);
+        app.ui.status = "Saved".into();
+        app.reconnect_audio();
+        assert_eq!(app.ui.status, "Saved");
         if let Some(p) = app.player.take() {
             p.stop();
         }
