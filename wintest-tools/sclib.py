@@ -99,7 +99,12 @@ def find_widgets(node, pred, out=None):
 
 class Log:
     def __init__(self, path):
-        self.f = open(path, "a")
+        # UTF-8, not the console code page: a cp950 log cannot hold "›" (Playback Engine › Apply).
+        self.f = open(path, "a", encoding="utf-8")
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
     def __call__(self, *a):
         s = " ".join(x if isinstance(x, str) else json.dumps(x, default=str) for x in a)
