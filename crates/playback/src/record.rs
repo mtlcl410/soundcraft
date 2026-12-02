@@ -356,6 +356,7 @@ fn build_input<T>(
     config: cpal::StreamConfig,
     shared: &Arc<Shared>,
     monitor: &Arc<InputRing>,
+    zero: bool,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: cpal::SizedSample,
@@ -384,6 +385,9 @@ where
                     let Some(s) = scratch.get_mut(..part.len()) else { return };
                     for (o, x) in s.iter_mut().zip(part) {
                         *o = f32::from_sample(*x);
+                    }
+                    if zero {
+                        s.fill(0.0);
                     }
                     sh.listen(s, frame);
                     mon.push(s);
@@ -545,11 +549,17 @@ impl Recorder {
         let ring = CaptureRing::new((config.sample_rate as usize).saturating_mul(channels * RING_SECONDS).min(1 << 25));
         let shared = Arc::new(Shared::new(ring, channels));
         let monitor = InputRing::new(usize::from(config.channels), config.sample_rate);
+        // TEST ONLY: SC_TEST_SILENT_INPUT_RATE=<Hz> makes an input opened at that rate deliver exact
+        // zeros, as ASIO4ALL does on a Model 12 whose clock runs at another rate.
+        let zero = std::env::var("SC_TEST_SILENT_INPUT_RATE").ok().and_then(|v| v.trim().parse::<u32>().ok()) == Some(config.sample_rate);
+        if zero {
+            log::warn!("TEST ONLY: SC_TEST_SILENT_INPUT_RATE: the input at {} Hz delivers exact zeros", config.sample_rate);
+        }
         let build = |config: cpal::StreamConfig| match format {
-            cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor),
-            cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, &monitor),
-            cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
-            _ => build_input::<f32>(device, config, &shared, &monitor),
+            cpal::SampleFormat::I32 => build_input::<i32>(device, config, &shared, &monitor, zero),
+            cpal::SampleFormat::I24 => build_input::<cpal::I24>(device, config, &shared, &monitor, zero),
+            cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor, zero),
+            _ => build_input::<f32>(device, config, &shared, &monitor, zero),
         };
         let stream = start_capture(config, shared_output.is_some(), build, StreamTrait::play)?;
         let seen = (0, Instant::now());
