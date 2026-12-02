@@ -64,10 +64,11 @@ $EXE="C:\sc\fix-1963-target\release\soundcraft.exe"
 $L="C:\sc\fix-1963-target\release\examples\wasapi_latency.exe"
 $py="$env:USERPROFILE\sc-venv\Scripts\python.exe"; $T="C:\sc\fix-1963\wintest-tools"
 $env:SC_OUT_DEV="喇叭 (RME Fireface UFX)"; $env:SC_IN_DEV="Analog (5+6) (RME Fireface UFX)"; $env:SC_RATE="48000"
-function Probe($name, $buf) { & $L --render "喇叭 (RME Fireface UFX)" --capture "Analog (5+6)" --mode exclusive --buffer $buf --in-channel 1 --clicks 16 --seconds 10 > "$R\$name.txt" 2>&1 }
+function Probe($name, $buf, $cap) { & $L --render "喇叭 (RME Fireface UFX)" --capture "Analog (5+6)" --mode exclusive --render-buffer $buf --capture-buffer $cap --in-channel 1 --clicks 16 --seconds 10 > "$R\$name.txt" 2>&1 }
 function App($name, $buf)   { & $py $T\pace1963.py $EXE "$R\$name" $buf }
 ```
-Use the exact endpoint names the diag run used (render `喇叭 (RME Fireface UFX)`, capture `Analog (5+6)` ch 1 = In 5); if a name
+The probe opens its capture **first** at its own `--capture-buffer` (it has no "input at the output's buffer" rule, the app has):
+so the ask-64 runs give the capture 256 (`$cap`), as the app's input gets after the reopen. Use the exact endpoint names the diag run used (render `喇叭 (RME Fireface UFX)`, capture `Analog (5+6)` ch 1 = In 5); if a name
 differs, take it from `ui.audio_device {"list": true}` or `wasapi_probe`. `pace1963.py` runs each buffer twice: **launch** (saved
 Exclusive settings) and **apply** (launch in Shared, then one `ui.audio_device` Apply to Exclusive), each with the status and the
 replies at 2 s and 5 s.
@@ -82,15 +83,15 @@ replies at 2 s and 5 s.
 
 ## 3. Runs, RME buffer 256 (hands-on: check the Fireface USB Settings say 256)
 ```
-Probe "P-rme256-ask64-1" 64;  Probe "P-rme256-ask64-2" 64
-Probe "P-rme256-ask256-1" 256; Probe "P-rme256-ask256-2" 256
+Probe "P-rme256-ask64-1" 64 256;   Probe "P-rme256-ask64-2" 64 256
+Probe "P-rme256-ask256-1" 256 256; Probe "P-rme256-ask256-2" 256 256
 App "A-rme256-ask64-1" 64;    App "A-rme256-ask64-2" 64
 App "A-rme256-ask256-1" 256;  App "A-rme256-ask256-2" 256
 ```
 
 ## 4. Runs, RME buffer 64 (hands-on: set Buffer Size to 64, wait 5 s)
 ```
-Probe "P-rme64-ask64" 64
+Probe "P-rme64-ask64" 64 64
 App "A-rme64-ask64" 64
 ```
 Then **set the RME buffer back to 256** (hands-on).
