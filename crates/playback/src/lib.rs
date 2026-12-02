@@ -225,9 +225,126 @@ pub struct Player {
     pub silent: bool,
 }
 
+/// The buffer an input opened on the output's own ASIO driver asks for: the size the output runs
+/// at now (`running`, read again from the stream), else the size chosen for it (`chosen`), else the
+/// driver's default. On ASIO both streams share one set of buffers, which the input's open creates
+/// anew at the size it asks for. The size chosen can be one the driver no longer allows: the RME
+/// UFX's native driver took 256 frames at 96 kHz, then ran at 512, the only size it allows there,
+/// and the input's open at 256 failed ("input parameter invalid"), leaving no input.
+#[cfg(any(test, all(windows, feature = "asio")))]
+fn shared_input_buffer(chosen: Option<u32>, running: Option<u32>) -> cpal::BufferSize {
+    running.or(chosen).map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed)
+}
+
+/// After an input that was to open first did not, open it on `player`'s device right after the
+/// output (`open`, at the buffer the output got: see [`shared_input_buffer`]). An open that may
+/// have taken the output's buffers with it (`rebuild_output`: cpal 0.18's ASIO host recreates both
+/// streams' buffers) leaves the output to be opened again alone (`reopen_output`).
+fn input_after_output<P, I>(
+    player: P,
+    open: impl FnOnce(&P) -> Result<I, record::InputOpenError>,
+    reopen_output: impl FnOnce() -> P,
+) -> (P, Option<I>) {
+    match open(&player) {
+        Ok(input) => {
+            log::info!("audio input opened right after the output, at the output's buffer");
+            (player, Some(input))
+        }
+        Err(e) => {
+            log::info!("audio input not opened after the output either: {}", e.message);
+            if e.rebuild_output {
+                drop(player);
+                (reopen_output(), None)
+            } else {
+                (player, None)
+            }
+        }
+    }
+}
+
 #[cfg(any(test, all(windows, feature = "asio")))]
 fn reuses_output_device(selected_input: Option<&str>, opened_output: &str) -> bool {
     selected_input.is_none_or(|name| name == opened_output)
+}
+
+/// A fake ASIO driver whose buffer sizes change with its rate, as the RME UFX's native driver's
+/// do: 64 to 2048 frames at 44.1 and 48 kHz, only 512 at 96 kHz. Like that driver, an output
+/// opened at a size the new rate does not allow is taken and then run at the only size there is
+/// (its buffer-size-change message); an input's open, which creates both streams' buffers anew,
+/// is refused at such a size ("input parameter invalid").
+#[cfg(test)]
+struct RateBoundDriver {
+    rate: std::cell::Cell<u32>,
+}
+
+#[cfg(test)]
+impl RateBoundDriver {
+    fn range(&self) -> (u32, u32) {
+        if self.rate.get() >= 88_200 { (512, 512) } else { (64, 2048) }
+    }
+
+    /// Open the output at `rate` asking for `buffer`: the size it runs at.
+    fn open_output(&self, rate: u32, buffer: cpal::BufferSize) -> u32 {
+        self.rate.set(rate);
+        let (min, max) = self.range();
+        match buffer {
+            cpal::BufferSize::Fixed(n) => n.clamp(min, max),
+            cpal::BufferSize::Default => min,
+        }
+    }
+
+    /// Open the input on the output's buffers, asking for `buffer`.
+    fn open_input(&self, buffer: cpal::BufferSize) -> Result<u32, record::InputOpenError> {
+        let (min, max) = self.range();
+        match buffer {
+            cpal::BufferSize::Fixed(n) if !(min..=max).contains(&n) => {
+                Err(record::InputOpenError { message: "input parameter invalid".into(), rebuild_output: true })
+            }
+            cpal::BufferSize::Fixed(n) => Ok(n),
+            cpal::BufferSize::Default => Ok(min),
+        }
+    }
+}
+
+/// RME native ASIO, Windows 12-02: 48 → 96 kHz with 256 frames chosen. The output ran at 512,
+/// the only size at 96 kHz, and the input was opened at the 256 chosen: refused, no input. The
+/// input now asks for the size the output runs at, at every rate, and back.
+#[test]
+fn an_input_on_the_outputs_driver_asks_for_the_size_the_output_got_at_the_new_rate() {
+    let driver = RateBoundDriver { rate: std::cell::Cell::new(48_000) };
+    let chosen = Some(256);
+    for (rate, runs) in [(48_000, 256), (96_000, 512), (44_100, 256), (48_000, 256)] {
+        let running = driver.open_output(rate, chosen.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed));
+        assert_eq!(running, runs, "{rate} Hz");
+        let input = driver.open_input(shared_input_buffer(chosen, Some(running)));
+        assert_eq!(input.map_err(|e| e.message), Ok(runs), "{rate} Hz: the input runs with the output");
+    }
+    driver.open_output(96_000, cpal::BufferSize::Fixed(256));
+    assert!(driver.open_input(shared_input_buffer(chosen, None)).is_err(), "the size chosen alone is what failed at 96 kHz");
+    assert_eq!(shared_input_buffer(None, None), cpal::BufferSize::Default);
+    assert_eq!(shared_input_buffer(Some(256), None), cpal::BufferSize::Fixed(256), "a stream that reports no size");
+}
+
+/// An input that did not open first opens right after the output; one whose failed open may have
+/// taken the output's buffers leaves the output opened again alone.
+#[test]
+fn an_input_that_did_not_open_first_is_tried_after_the_output() {
+    let driver = RateBoundDriver { rate: std::cell::Cell::new(96_000) };
+    let running = driver.open_output(96_000, cpal::BufferSize::Fixed(256));
+    let (output, input) = input_after_output(running, |r| driver.open_input(shared_input_buffer(Some(256), Some(*r))), || 0);
+    assert_eq!((output, input.ok_or(())), (512, Ok(512)), "the output is kept (0: reopened)");
+    let reopened = std::cell::Cell::new(false);
+    let (_, input) = input_after_output(
+        running,
+        |_| driver.open_input(cpal::BufferSize::Fixed(256)),
+        || {
+            reopened.set(true);
+            driver.open_output(96_000, cpal::BufferSize::Default)
+        },
+    );
+    assert!(input.is_none() && reopened.get(), "the output opens again alone");
+    let (output, input) = input_after_output(running, |_| Err::<u32, _>(record::InputOpenError::from(String::from("no input"))), || 0);
+    assert_eq!((output, input.is_none()), (512, true), "an open that left the output alone keeps it");
 }
 
 #[test]
@@ -261,17 +378,37 @@ impl Player {
     /// the devices are listed again: cpal's ASIO host keeps what a driver offered when it was
     /// listed, and a driver can offer other channels and buffer sizes at another rate (see
     /// `devices::open_in_order` and `stream::set_driver_rate`).
+    ///
+    /// An input that did not open first is tried once more right after the output, at the buffer
+    /// the output got ([`Player::open_input`]): after a rate change the driver's buffer range can
+    /// change too (the RME UFX's native ASIO driver allows only 512 frames at 96 kHz), and the
+    /// range listed before the change no longer holds.
     pub fn with_input(session: Arc<Session>, cfg: &AudioConfig) -> (Player, Option<record::Recorder>) {
         let host = devices::host(cfg);
         let find = |output| devices::device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output);
         // The rates `stream::open_device` tries: the chosen one, then the session's.
         let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
         let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let tried = std::cell::Cell::new(false);
         let open_input = |d: &cpal::Device| {
+            tried.set(true);
             record::Recorder::open_on(cfg, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
+        let again = Arc::clone(&session);
         let (player, input) =
             devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+        let (player, input) = match input {
+            Some(r) => (player, Some(r)),
+            None if tried.get() && !player.silent => input_after_output(
+                player,
+                |p| p.open_input(cfg),
+                || {
+                    log::warn!("the audio input could not open on the output's device: reopening the output alone");
+                    Player::with_device(again, cfg, None)
+                },
+            ),
+            None => (player, None),
+        };
         if let Some(r) = &input {
             player.set_input(Arc::clone(&r.monitor));
         }
@@ -294,7 +431,8 @@ impl Player {
         if let Some(device) = &self.asio_device
             && reuses_output_device(cfg.input.as_deref(), &self.device_name)
         {
-            let buffer = self.device_buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
+            let running = self._stream.as_ref().and_then(stream::running_buffer).or(self.device_buffer_running);
+            let buffer = shared_input_buffer(self.device_buffer, running);
             return record::Recorder::open_on_device(device, cfg, Some((self.device_rate, buffer)));
         }
         record::Recorder::open_with(cfg).map_err(Into::into)
