@@ -529,6 +529,12 @@ impl SoundApp {
         // The reset that stopped the transport is answered: the device opens again.
         self.reset_stopped = None;
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
+        log::info!(
+            "audio devices opened: output {} (silent {}), input {}",
+            player.device_name,
+            player.silent,
+            if input.is_some() { "opened first, with the output" } else { "opens on the next record or monitor" }
+        );
         let other = self.ui.audio.output.clone().filter(|want| !player.silent && *want != player.device_name);
         self.attach_midi(&player);
         player.locate(at);
