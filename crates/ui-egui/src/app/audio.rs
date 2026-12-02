@@ -353,6 +353,12 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
+        log::info!(
+            "audio devices opened: output {} (silent {}), input {}",
+            player.device_name,
+            player.silent,
+            if input.is_some() { "opened first, with the output" } else { "opens on the next record or monitor" }
+        );
         self.attach_midi(&player);
         player.locate(at);
         let input_opened = input.is_some();
