@@ -40,6 +40,10 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        // TEST ONLY (#1686): open the duplex input at once so SC_ASIO_WITNESS records MAIN USB.
+        if std::env::var_os("SC_ASIO_WITNESS").is_some() && self.ui.audio.system.as_deref() == Some("ASIO") {
+            self.ensure_input();
+        }
         self.applied_mtc_output = None;
         self.service_mtc_output();
         self.applied_midi_sync = None;
@@ -269,6 +273,10 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        // TEST ONLY (#1686): open the duplex input at once so SC_ASIO_WITNESS records MAIN USB.
+        if std::env::var_os("SC_ASIO_WITNESS").is_some() && self.ui.audio.system.as_deref() == Some("ASIO") {
+            self.ensure_input();
+        }
         self.applied_mtc_output = None;
         self.service_mtc_output();
         self.applied_midi_sync = None;

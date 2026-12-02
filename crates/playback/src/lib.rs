@@ -380,6 +380,8 @@ impl Player {
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
+        // TEST ONLY (#1686): open wide enough for the main mix moved by SC_TEST_MAIN_AT.
+        let want_ch = stream::test_main_at().and_then(|at| u16::try_from(at + 2).ok()).map_or(want_ch, |w| want_ch.max(w));
         let side_rate = session.sample_rate.as_f64() as f32;
         let new_side = |garbage: Receiver<Vec<Box<dyn Plugin>>>| {
             let mut side = Side::new(side_rate, garbage);

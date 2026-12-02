@@ -197,9 +197,20 @@ where
     let mut scratch = vec![0.0f32; 8192 * usize::from(config.channels).max(1)];
     let chunk = scratch.len();
     let (mut generation, mut owed) = (0, 0);
+    // TEST ONLY (#1686): SC_ASIO_WITNESS=<file> writes input channels 11/12 (MAIN USB on the
+    // Model 12) of every callback, in the layout of `crate::stream::Witness`.
+    let width = usize::from(config.channels);
+    let mut witness = crate::stream::witness_writer("SC_ASIO_WITNESS", width >= 12);
+    let mut serial = 0_u64;
     device.build_input_stream(
         config,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            if let Some(w) = witness.as_mut() {
+                serial += 1;
+                let t = info.timestamp();
+                let adc = t.callback.checked_duration_since(t.capture).map_or(0, |d| d.as_nanos() as u64);
+                w.send(serial, adc, data.len() / width, data.chunks_exact(width).map(|f| (f32::from_sample(f[10]), f32::from_sample(f[11]))));
+            }
             crate::mark_audio_thread();
             sh.guarded(|| {
                 for part in data.chunks(chunk) {

@@ -96,6 +96,13 @@ where
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    // TEST ONLY (#1686): SC_TEST_MAIN_AT=<n> moves the stereo main mix from device channels 1/2 to
+    // n+1/n+2 (8 = ASIO 9/10); SC_OUTPUT_WITNESS=<file> writes those two channels of every
+    // callback of up to 256 frames to <file> from a background thread.
+    let main_at = test_main_at().filter(|at| at + 2 <= frame);
+    let tap = main_at.unwrap_or(0);
+    let mut witness = witness_writer("SC_OUTPUT_WITNESS", frame >= tap + 2);
+    let mut serial = 0_u64;
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -121,6 +128,15 @@ where
                     let _ = (frames, index);
                     let Some(s) = scratch.get_mut(..out.len()) else { return };
                     guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
+                    if let Some(at) = main_at {
+                        for f in s.chunks_exact_mut(frame) {
+                            let (l, r) = (f[0], f[1]);
+                            f[0] = 0.0;
+                            f[1] = 0.0;
+                            f[at] = l;
+                            f[at + 1] = r;
+                        }
+                    }
                     for (o, x) in out.iter_mut().zip(s.iter()) {
                         *o = output_sample(*x);
                     }
@@ -128,6 +144,11 @@ where
             });
             if !rendered {
                 data.fill(T::from_sample(0.0));
+            }
+            if let Some(w) = witness.as_mut() {
+                serial += 1;
+                let block = scratch.get(..data.len()).unwrap_or(&[]);
+                w.send(serial, 0, frames, block.chunks_exact(frame).map(|f| if rendered { (f[tap], f[tap + 1]) } else { (0.0, 0.0) }));
             }
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
@@ -252,4 +273,52 @@ pub(crate) fn pick_output_config(
         }
     }
     None
+}
+
+/// TEST ONLY (#1686): the 0-based device channel the stereo main mix moves to (`SC_TEST_MAIN_AT`).
+pub(crate) fn test_main_at() -> Option<usize> {
+    std::env::var("SC_TEST_MAIN_AT").ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// TEST ONLY (#1686): a background writer of two-channel callback blocks, in the 11-21 layout:
+/// per callback four little-endian u64 (wall-clock ns since the Unix epoch, capture-to-callback ns
+/// or 0, callback serial, frames) and 256 interleaved f32 stereo frames (zero past `frames`).
+/// A callback of more than 256 frames is not written; a full queue drops the record, which the
+/// serial shows.
+pub(crate) struct Witness {
+    tx: std::sync::mpsc::SyncSender<([u64; 4], [f32; 512])>,
+}
+
+pub(crate) fn witness_writer(var: &str, usable: bool) -> Option<Witness> {
+    let path = std::env::var_os(var).filter(|_| usable)?;
+    let file = std::fs::File::create(&path).map_err(|e| log::warn!("{var}: {e}")).ok()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<([u64; 4], [f32; 512])>(1024);
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(file);
+        for (meta, block) in rx {
+            let ok = meta.iter().all(|v| file.write_all(&v.to_le_bytes()).is_ok())
+                && block.iter().all(|v| file.write_all(&v.to_le_bytes()).is_ok())
+                && file.flush().is_ok();
+            if !ok {
+                return;
+            }
+        }
+    });
+    log::info!("TEST ONLY: {var} writes to {}", std::path::Path::new(&path).display());
+    Some(Witness { tx })
+}
+
+impl Witness {
+    pub(crate) fn send(&mut self, serial: u64, adc_ns: u64, frames: usize, pairs: impl Iterator<Item = (f32, f32)>) {
+        if frames > 256 {
+            return;
+        }
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let mut block = [0.0f32; 512];
+        for ((l, r), to) in pairs.zip(block.as_chunks_mut::<2>().0) {
+            *to = [l, r];
+        }
+        let _ = self.tx.try_send(([stamp, adc_ns, serial, frames as u64], block));
+    }
 }
