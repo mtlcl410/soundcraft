@@ -1,10 +1,21 @@
 # Windows steps: fix-1963-silent (WASAPI Exclusive output that does not keep up is reopened at the driver's buffer)
 
+## Round 2 (a2e67451): only the launch status
+Round 1 (`ddbb5d80`) passed everything except: at **launch** with Exclusive saved (RME 256, ask 64) the status line was empty at
+2 s and 5 s. Cause: the desktop app replaced the whole UI state (the status included) with the saved preferences after the
+output had been noted. `a2e67451` adds `SoundApp::set_preferences`, which says the output's status again; the launch uses it
+(test `the_pace_status_shows_at_launch_and_stays`, which failed with the old assignment).
+
+**Run only:** §1 (build, tests, ci), then with the RME buffer at **256**: `App "A2-rme256-ask64-1" 64; App "A2-rme256-ask64-2" 64`
+and `App "A2-rme256-ask256" 256`; on the Model 12 (if at hand) one `App` at 64 with its endpoint names, as the no-false-alarm check.
+Pass: the **launch** `[2s]` and `[5s]` status is the pace text (ask 64) / not about pace (ask 256, Model 12); the apply rows as in
+round 1. Everything below is round 1, unchanged.
+
 ## What this head is
 
 | | Full SHA | Fork branch | What |
 |---|---|---|---|
-| Code head | `ddbb5d80b65505adc9b947f57155ddfdb3b44207` | `fix-1963-silent` | #1963 head `7beb8952` + 1 commit `ddbb5d80` (the fix; meant for #1963 once approved) |
+| Code head | `a2e67451f2acb82244d85591855168fc538fe59e` | `fix-1963-silent` | #1963 head `7beb8952` + `ddbb5d80` (the pace fix) + `a2e67451` (the status at launch); meant for #1963 once approved |
 | Steps head | the tip of this branch | `wintest/fix-1963-silent-steps` | the code head + `wintest-tools/` only |
 
 Build from the **steps** branch: its Rust code is the code head's, byte for byte. **No diag in this build** (`SC_WASAPI_DIAG` does nothing here).
@@ -44,8 +55,8 @@ git -C C:\soundcraft fetch fork wintest/fix-1963-silent-steps
 git -C C:\soundcraft worktree add --detach C:\sc\fix-1963 fork/wintest/fix-1963-silent-steps
 cd C:\sc\fix-1963
 git log -1 --format=%H                 # record it
-git merge-base --is-ancestor ddbb5d80b65505adc9b947f57155ddfdb3b44207 HEAD; $LASTEXITCODE   # expect 0
-git diff --stat ddbb5d80b65505adc9b947f57155ddfdb3b44207 HEAD   # expect only wintest-tools/ files
+git merge-base --is-ancestor a2e67451f2acb82244d85591855168fc538fe59e HEAD; $LASTEXITCODE   # expect 0
+git diff --stat a2e67451f2acb82244d85591855168fc538fe59e HEAD   # expect only wintest-tools/ files
 $env:CARGO_TARGET_DIR="C:\sc\fix-1963-target"
 cargo build --release -p soundcraft
 cargo build --release -p soundcraft-wasapi-host --example wasapi_latency --example wasapi_probe
