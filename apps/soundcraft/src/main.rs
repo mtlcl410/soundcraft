@@ -45,6 +45,25 @@ fn set_title(ctx: &egui::Context, title: String) {
     }
 }
 
+impl App {
+    fn exit(&mut self) {
+        self.0.close_autosave();
+        save_prefs(&self.2, &self.0.ui);
+        if let Some(logger) = self.1 {
+            logger.report_audio_thread();
+        }
+        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
+        // returns: release the player's plugin instances and shut plugin hosting down here, and
+        // start the helper of an update that waits for the app to close.
+        self.0.player = None;
+        soundcraft_engine::shutdown_plugin_hosts();
+        self.0.start_pending_update();
+        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
+        // process from inside AppKit's terminate, so this is that channel's only exit path.
+        self.0.services.run_exit_hook();
+    }
+}
+
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
@@ -107,21 +126,14 @@ impl eframe::App for App {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
     }
+    #[cfg(not(target_os = "windows"))]
     fn on_exit(&mut self) {
-        self.0.close_autosave();
-        save_prefs(&self.2, &self.0.ui);
-        if let Some(logger) = self.1 {
-            logger.report_audio_thread();
-        }
-        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
-        self.0.player = None;
-        soundcraft_engine::shutdown_plugin_hosts();
-        self.0.start_pending_update();
-        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
-        // process from inside AppKit's terminate, so this is that channel's only exit path.
-        self.0.services.run_exit_hook();
+        self.exit();
+    }
+    // TEST ONLY (#405): eframe's `glow` feature, enabled on Windows, passes the GL context here.
+    #[cfg(target_os = "windows")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
     }
 }
 
@@ -342,6 +354,12 @@ fn main() -> eframe::Result {
     // Before eframe creates the wgpu instance: default Windows to DirectX 12 with FXC (see graphics.rs).
     #[cfg(target_os = "windows")]
     graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
+    // TEST ONLY (#405 measurement, never for a PR): SOUNDCRAFT_RENDERER=glow draws with eframe's OpenGL
+    // renderer (glutin/WGL on the window itself) instead of wgpu. Unset, the renderer stays wgpu.
+    #[cfg(target_os = "windows")]
+    if std::env::var("SOUNDCRAFT_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("glow")) {
+        options.renderer = eframe::Renderer::Glow;
+    }
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; SOUNDCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
@@ -384,6 +402,7 @@ fn main() -> eframe::Result {
         os_window::name_for(os_window::identity()),
         options,
         Box::new(move |cc| {
+            log_renderer(cc);
             soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
             let player =
                 if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
@@ -477,5 +496,29 @@ mod refusal_dialog_tests {
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
         assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
         assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
+    }
+}
+
+/// TEST ONLY (#405): name the renderer eframe actually started, so a measurement run proves it.
+/// `RUST_LOG=info,egui_glow=debug` adds egui_glow's own OpenGL version/renderer/vendor lines.
+fn log_renderer(cc: &eframe::CreationContext<'_>) {
+    #[cfg(target_os = "windows")]
+    if let Some(gl) = &cc.gl {
+        use eframe::glow::HasContext;
+        let v = gl.version();
+        let es = if v.is_embedded { " ES" } else { "" };
+        log::info!("Renderer in use: glow (OpenGL{es} {}.{}, vendor info: {})", v.major, v.minor, v.vendor_info);
+        return;
+    }
+    if let Some(rs) = &cc.wgpu_render_state {
+        let i = rs.adapter.get_info();
+        log::info!(
+            "Renderer in use: wgpu backend={:?} adapter={} device_type={:?} driver={} {}",
+            i.backend,
+            i.name,
+            i.device_type,
+            i.driver,
+            i.driver_info
+        );
     }
 }

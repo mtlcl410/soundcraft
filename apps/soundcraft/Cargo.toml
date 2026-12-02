@@ -47,6 +47,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
+# TEST ONLY (#405): eframe's OpenGL renderer, chosen with SOUNDCRAFT_RENDERER=glow (wgpu stays the default).
+eframe = { workspace = true, features = ["glow"] }
 craft-update = { workspace = true }
 # The Nightly flavor's explicit taskbar identity (process_identity.rs); stable sets none.
 winsafe = { version = "0.0.29", features = ["user", "shell"] }
