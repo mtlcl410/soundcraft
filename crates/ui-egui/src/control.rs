@@ -522,6 +522,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "buffer_frames": player.device_buffer,
                     "health": h,
                     "input": input,
+                    // TEST ONLY: output peaks since the last read (drained), path counters, and
+                    // the transport as the audio thread last published it.
+                    "tap": player.take_tap(),
+                    "position": player.position(),
+                    "playing": player.is_playing(),
                 }))
             }
             None => err("no audio output"),

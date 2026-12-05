@@ -415,6 +415,7 @@ impl AudioState {
                     }
                 }
                 Cmd::Session(s, instances) => {
+                    super::tap::Counters::bump(&self.shared.tap.counters.cmd_session);
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
@@ -437,6 +438,7 @@ impl AudioState {
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Play { from, end, looped } => {
+                    super::tap::Counters::bump(&self.shared.tap.counters.cmd_play);
                     self.pos = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
@@ -449,6 +451,7 @@ impl AudioState {
                     self.pass_started = true;
                 }
                 Cmd::Stop => {
+                    super::tap::Counters::bump(&self.shared.tap.counters.cmd_stop);
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.playing = false;
                     self.end = None;
@@ -456,6 +459,7 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    super::tap::Counters::bump(&self.shared.tap.counters.cmd_locate);
                     self.midi_stopped = None;
                     self.pos = at;
                     self.pending_len = 0;
@@ -744,6 +748,7 @@ impl AudioState {
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                 }
+                super::tap::Counters::bump(&self.shared.tap.counters.end_reached);
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
@@ -899,6 +904,7 @@ impl AudioState {
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
+            super::tap::Counters::bump(&self.shared.tap.counters.silent_stopped);
             self.drop_midi();
             // An input opened with the output sends while nothing listens: that is not kept.
             if let Some(ring) = &self.input {

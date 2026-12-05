@@ -59,6 +59,7 @@ pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 mod asio_recovery;
 mod callback;
 mod stream;
+pub mod tap;
 
 use callback::{AudioState, Fault, Side, take_meter_snapshot};
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,6 +162,8 @@ struct Shared {
     output_latency: latency::ReportedLatency,
     /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
     heard: latency::HeardStamps,
+    /// TEST ONLY: output peaks and path counters (see [`tap`]).
+    tap: tap::Tap,
 }
 
 /// What stopped the audio output.
@@ -420,6 +423,11 @@ impl Player {
         self.fault.take_health()
     }
 
+    /// TEST ONLY: the output peaks since the last call (draining) and the path counters.
+    pub fn take_tap(&self) -> tap::TapReading {
+        self.shared.tap.read()
+    }
+
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
         self.side.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -435,6 +443,7 @@ impl Player {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             heard: latency::HeardStamps::default(),
+            tap: tap::Tap::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -574,6 +583,7 @@ impl Player {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             heard: latency::HeardStamps::default(),
+            tap: tap::Tap::default(),
         });
         let (tx, rx) = channel();
         let (gtx, grx) = channel();

@@ -116,16 +116,23 @@ where
             #[cfg(target_arch = "wasm32")]
             let at = None;
             let cycle = Cycle { at, playback_clock: crate::latency::playback_clock(info, device_latency, shared_clock), chunk_offset: 0 };
+            let mut peak = 0.0f32;
             for (index, out) in data.chunks_mut(chunk).enumerate() {
                 let cycle = Cycle { chunk_offset: index * (chunk / frame), ..cycle };
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| render(d, channels, cycle));
+                peak = s.iter().fold(peak, |m, x| m.max(x.abs()));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
                     *o = output_sample(*x);
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
             failed.note_callback(started.elapsed(), data.len() / frame, rate);
+            // TEST ONLY: this callback's peak, for `audio.health`'s `tap`.
+            #[cfg(not(target_arch = "wasm32"))]
+            guard.tap.push(started, peak);
+            #[cfg(target_arch = "wasm32")]
+            let _ = peak;
         },
         // cpal may call this on the audio thread (on ALSA in a loop while the device stays
         // broken): marked, so the logger hands the record off instead of writing it.
