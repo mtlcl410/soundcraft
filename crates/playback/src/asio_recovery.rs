@@ -41,7 +41,7 @@ pub(crate) fn recovery_due(slow: bool, playing: bool, recording: bool, pending_t
 
 #[cfg(all(windows, feature = "asio"))]
 pub(crate) mod native {
-    use super::{Cadence, Duration, Instant, recovery_due};
+    use super::{Cadence, Duration, Instant, buffer_attempts, recovery_due};
     use crate::{Arc, AudioState, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::atomic::AtomicBool;
