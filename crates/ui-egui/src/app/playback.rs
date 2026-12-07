@@ -259,7 +259,10 @@ impl SoundApp {
     /// Session samples the take's first sample precedes `start` by: from when the input captured
     /// it to when the output played the sample at `start`, both as the devices report them, less
     /// `record_offset`. Without both moments (no device), without both reported latencies, or
-    /// with an implausible difference of a second or more, only `record_offset` applies. When
+    /// with an implausible difference of a second or more, only `record_offset` applies. The
+    /// output's latency is the one the stamp of `start` included: one the stream reported only
+    /// after it does not time it, and one lost since (the output went away during the take) does
+    /// not stop it timing the take. When
     /// `start` was heard is the moment latched as the record pass began, which neither a PlayFrom
     /// while recording (a new pass from another position) nor a Locate moves. In `looped`
     /// playback the sample at `start` is heard once a round: the round the take began in counts.
@@ -271,11 +274,12 @@ impl SoundApp {
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
-        let heard = player.and_then(|p| p.take_start_heard(start, rate, looped, captured));
-        let output = self.player.as_ref().and_then(|p| p.output_latency());
-        let round_trip = output.zip(self.recorder.as_ref().and_then(|r| r.input_latency())).map(|(o, i)| o + i);
+        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
+        let output = output.flatten();
+        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
-        // waits for no round trip (see `punch_tail`): the take is placed without the devices.
+        // waits for no round trip (see `punch_tail`): the take is placed without the devices. So
+        // is it with a round trip of a second or more, which the punch-out does not wait for.
         let measured = match heard.zip(captured).filter(|_| round_trip.is_some()) {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
@@ -376,12 +380,16 @@ impl SoundApp {
         // An input that delivered only exact zeros since it opened recorded a silent take.
         let silent = self.silent_input();
         let mut silent_inputs = Vec::new();
+        let mut take_inputs = Vec::new();
+        let mut device_channels = 0;
         let (takes, problem) = match (&mut self.recorder, &plan) {
             (Some(r), _) => {
                 let done = r.finish();
                 // An input that went dead (or never came) for the whole take, on a device that
                 // delivers elsewhere: the device-wide check above does not see it.
                 silent_inputs = r.silent_in_take().to_vec();
+                take_inputs = r.take_inputs().to_vec();
+                device_channels = r.channels;
                 done
             }
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
@@ -405,6 +413,9 @@ impl SoundApp {
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        // A punch keeps only its range: an input that went dead there recorded a silent clip,
+        // whatever it delivered in the pre- and post-roll around it.
+        let silent_inputs = super::audio::silent_where_kept(self.engine.session(), &ids, &take_inputs, device_channels, silent_inputs);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -556,9 +567,14 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
+        self.reopen_before_start(&reqs);
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
+                    // A Record press waiting for a device's reopen belongs to the old document.
+                    self.drop_waiting_record();
+                    // Nothing of the old document's take is placed in the new one.
+                    self.take_plan = None;
                     // The take belongs to the document it was recorded in, which is gone: the
                     // commands that replace it finish the take first (`ask_to_save`).
                     self.take_tail = None;
@@ -612,7 +628,11 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop | TransportRequest::Pause => {
+                    // A Record press waiting for a device's reopen is stopped too.
+                    self.drop_waiting_record();
+                    self.stop_play();
+                }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
@@ -718,6 +738,13 @@ impl SoundApp {
     }
 }
 
+/// The devices' round trip, output plus input latency, when both are reported and it is under a
+/// second: the punch-out waits for it (`punch_tail`) and placement uses it (`placement_offset`).
+/// A longer one is not sized into a tail, so it does not place the take either.
+fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1))
+}
+
 /// How long the input keeps recording after a punch-out: the devices' reported round trip, the
 /// time the last punched sample takes from the output back to the input, and a negative
 /// `record_offset` (session samples at `rate`), which places the take earlier by as much again.
@@ -729,7 +756,7 @@ fn punch_tail(
     record_offset: Samples,
     rate: f64,
 ) -> Option<std::time::Duration> {
-    let round_trip = output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1)).unwrap_or_default();
+    let round_trip = device_round_trip(output, input).unwrap_or_default();
     let earlier = std::time::Duration::try_from_secs_f64(record_offset.min(0).unsigned_abs() as f64 / rate.max(1.0)).unwrap_or_default();
     Some(round_trip + earlier).filter(|wait| !wait.is_zero())
 }
@@ -800,6 +827,42 @@ mod tests {
             "Recorded 2 clip(s), but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface."
         );
         assert!(!app.ui.status.contains("In 1"));
+    }
+
+    /// A punch keeps only its punch range: an input that delivered a signal in the pre-roll and
+    /// only exact zeros through the punch recorded a silent clip, and the take's notice names it.
+    /// One with a signal in the punch is not named, however silent its pre-roll.
+    #[test]
+    fn a_punch_names_an_input_silent_in_what_the_take_keeps() {
+        use soundcraft_model::{ChannelFormat, Route, TrackKind};
+        for (pre_roll, punch, named) in [(0.5, 0.0, true), (0.0, 0.5, false)] {
+            // Each case from stop, so each records the punch it describes.
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+            let rate = app.engine.session().sample_rate.hz();
+            let s = app.engine.session_mut();
+            for input in ["In 5", "In 3"] {
+                let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                let t = s.track_mut(id).unwrap();
+                t.mixer.input = Route::Hardware(input.into());
+                t.mixer.record_arm = true;
+            }
+            // A punch of 1000 samples at 2000 with 1000 samples of pre-roll: recording starts at 1000.
+            s.edit.selection = Range::new(2_000, 3_000);
+            s.edit.pre_post_roll = true;
+            s.edit.pre_roll = 1_000;
+            s.edit.post_roll = 0;
+            app.recorder = Some(soundcraft_playback::record::Recorder::detached("Model 12", rate, 12));
+            app.start_recording();
+            assert!(app.engine.transport.recording, "{}", app.ui.status);
+            assert_eq!(app.punch, Some(Range::new(2_000, 3_000)), "a punch, pre-roll {pre_roll}");
+            model12(app.recorder.as_ref().unwrap(), pre_roll, 10);
+            model12(app.recorder.as_ref().unwrap(), punch, 11);
+            app.finish_recording();
+            assert!(app.ui.status.starts_with("Recorded 2 clip(s)"), "{}", app.ui.status);
+            let said = app.ui.status.ends_with(", but In 5 recorded only silence (every sample exactly zero). Check the cable or the interface.");
+            assert_eq!(said, named, "In 5 {pre_roll} in the pre-roll, {punch} in the punch: {}", app.ui.status);
+            assert!(!app.ui.status.contains("In 3"), "In 3 has its floor: {}", app.ui.status);
+        }
     }
 
     #[test]
@@ -921,6 +984,46 @@ mod tests {
         app.stop_play();
         crate::dialogs::ask_to_save(&mut app, "session.close", &json!({}));
         assert!(app.take_tail.is_none() && app.take_plan.is_none());
+    }
+
+    /// Save and Save As while a punch is in its tail save the punch: the take is placed first.
+    #[test]
+    fn a_save_during_a_punch_tail_places_the_take_first() {
+        let mut app = app_punching(-480);
+        app.stop_play();
+        assert!(app.take_tail.is_some());
+        let dir = std::env::temp_dir().join(format!("soundcraft-save-in-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Tail.scsession");
+        let _ = app.run("session.save_as", json!({"path": path.to_string_lossy()}));
+        assert!(app.take_tail.is_none() && app.take_plan.is_none(), "finished before the save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A document replaced through the command path (the control channel calls `run` with no
+    /// dialog) finishes the punch in its tail first, in the document it was recorded in.
+    #[test]
+    fn a_session_replaced_by_command_during_a_punch_tail_finishes_the_take_first() {
+        for id in ["session.new", "session.close"] {
+            let mut app = app_punching(-480);
+            app.stop_play();
+            assert!(app.take_tail.is_some());
+            let _ = app.run(id, json!({}));
+            assert!(app.take_tail.is_none() && app.take_plan.is_none(), "{id}: finished before the replacement");
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.take_plan.is_none(), "{id}: no plan left for the new document");
+        }
+    }
+
+    /// The punch-out waits for no round trip of a second or more, so placement does not use one
+    /// either: both go by `device_round_trip`.
+    #[test]
+    fn a_round_trip_the_tail_does_not_wait_for_does_not_place_the_take() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(device_round_trip(Some(ms(600)), Some(ms(500))), None);
+        assert_eq!(punch_tail(Some(ms(600)), Some(ms(500)), 0, 48_000.0), None);
+        assert_eq!(device_round_trip(Some(ms(6)), Some(ms(5))), Some(ms(11)));
+        assert_eq!(device_round_trip(None, Some(ms(5))), None);
     }
 
     #[test]

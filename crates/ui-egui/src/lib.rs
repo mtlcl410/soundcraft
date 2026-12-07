@@ -390,6 +390,12 @@ pub struct SoundApp {
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
+    /// Opens the devices of a configuration at launch and at a reopen
+    /// (`SoundApp::open_audio_devices`; tests put in their own).
+    open_devices: fn(
+        std::sync::Arc<soundcraft_model::Session>,
+        &soundcraft_playback::AudioConfig,
+    ) -> (soundcraft_playback::Player, Option<soundcraft_playback::record::Recorder>),
     /// The audio endpoint watch, on ASIO and while a chosen device is away (see
     /// `SoundApp::watch_interface`).
     endpoints: Option<soundcraft_playback::endpoints::EndpointWatch>,
@@ -397,6 +403,10 @@ pub struct SoundApp {
     watch_endpoints: fn() -> Option<soundcraft_playback::endpoints::EndpointWatch>,
     /// What the endpoint watch saw lately (see `SoundApp::watch_interface`).
     iface: app::InterfaceWatch,
+    /// A device SoundCraft got back by itself (reopened after a reset, or back after an idle ASIO
+    /// recovery): the notice shown and when, to leave the status line after
+    /// `RECOVERED_NOTICE_TIME` (see `SoundApp::retire_recovered_notice`).
+    recovered_notice: Option<(String, web_time::Instant)>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
