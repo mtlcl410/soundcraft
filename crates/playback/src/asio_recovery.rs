@@ -1,5 +1,7 @@
 //! A driver may keep issuing callbacks after a USB mode change, at a fraction of its
 //! configured rate. Detect that separately from a device which stops calling altogether.
+use crate::Fault;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -35,13 +37,32 @@ pub(crate) fn buffer_attempts(config: cpal::StreamConfig) -> Vec<cpal::StreamCon
     attempts
 }
 
+/// Start the first of `attempts` that starts, each with a [`Fault`] of its own: a stream built and
+/// then refused at `play()` is dropped, and what its callbacks may still report (a late
+/// `StreamInvalidated`) goes to its own `Fault`, never to the one of the stream that starts. The
+/// value `start` returned, the configuration it started with and its `Fault`; else the last error.
+pub(crate) fn start_first<S>(
+    attempts: Vec<cpal::StreamConfig>,
+    mut start: impl FnMut(cpal::StreamConfig, &Arc<Fault>) -> Result<S, String>,
+) -> Result<(S, cpal::StreamConfig, Arc<Fault>), String> {
+    let mut last = String::new();
+    for config in attempts {
+        let fault = Arc::new(Fault::default());
+        match start(config, &fault) {
+            Ok(started) => return Ok((started, config, fault)),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 pub(crate) fn recovery_due(slow: bool, playing: bool, recording: bool, pending_transport: bool, retry_at: Option<Instant>, now: Instant) -> bool {
     slow && !playing && !recording && !pending_transport && retry_at.is_none_or(|at| now >= at)
 }
 
 #[cfg(all(windows, feature = "asio"))]
 pub(crate) mod native {
-    use super::{Cadence, Duration, Instant, buffer_attempts, recovery_due};
+    use super::{Cadence, Duration, Instant, buffer_attempts, recovery_due, start_first};
     use crate::{Arc, AudioState, Fault, IdleRecovery, Mutex, Ordering, Player, Shared, stream};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use std::sync::atomic::AtomicBool;
@@ -95,21 +116,19 @@ pub(crate) mod native {
 
         /// Open the stream again on the device, with the configuration it opened with or, when the
         /// driver now refuses that buffer size, its default one (see [`buffer_attempts`]); the
-        /// stored configuration stays, so a later reopen tries the chosen size first again.
-        fn reopen(&self, fault: &Arc<Fault>, shared: &Arc<Shared>) -> Result<(cpal::Device, cpal::Stream, cpal::StreamConfig), String> {
+        /// stored configuration stays, so a later reopen tries the chosen size first again. Each
+        /// attempt has a `Fault` of its own (see [`start_first`]): the one of the stream that
+        /// started comes back with it.
+        fn reopen(&self, shared: &Arc<Shared>) -> Result<(cpal::Device, cpal::Stream, cpal::StreamConfig, Arc<Fault>), String> {
             let host = cpal::host_from_id(self.device_id.host()).map_err(|e| e.to_string())?;
             let device = host.device_by_id(&self.device_id).ok_or_else(|| format!("{} is unavailable", self.device_id))?;
-            let mut last = String::new();
-            for config in buffer_attempts(self.config) {
-                match self.build_with(&device, config, fault, shared).and_then(|stream| stream.play().map(|()| stream)) {
-                    Ok(stream) => return Ok((device, stream, config)),
-                    Err(e) => {
-                        log::info!("idle ASIO reopen on {} with buffer {:?} failed: {e}", self.device_id, config.buffer_size);
-                        last = e.to_string();
-                    }
-                }
-            }
-            Err(last)
+            let (stream, config, fault) = start_first(buffer_attempts(self.config), |config, fault| {
+                self.build_with(&device, config, fault, shared).and_then(|stream| stream.play().map(|()| stream)).map_err(|e| {
+                    log::info!("idle ASIO reopen on {} with buffer {:?} failed: {e}", self.device_id, config.buffer_size);
+                    e.to_string()
+                })
+            })?;
+            Ok((device, stream, config, fault))
         }
     }
 
@@ -133,9 +152,8 @@ pub(crate) mod native {
             drop(self._stream.take());
             recovery.slow.store(false, Ordering::Relaxed);
             recovery.retry_at = Some(now + Duration::from_secs(3));
-            let fault = Arc::new(Fault::default());
-            match recovery.reopen(&fault, &self.shared) {
-                Ok((device, stream, config)) => {
+            match recovery.reopen(&self.shared) {
+                Ok((device, stream, config, fault)) => {
                     self._stream = Some(stream);
                     // The buffer size it runs at now; a shared input opens with it.
                     self.device_buffer = match config.buffer_size {

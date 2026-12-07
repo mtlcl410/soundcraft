@@ -283,6 +283,33 @@ fn sustained_slow_asio_callbacks_request_idle_recovery() {
     assert!(requested, "continuing quarter-second callbacks must request a rebuild when stopped");
 }
 
+/// An idle ASIO reopen whose fixed-size stream was built but would not start goes on with the
+/// default size: a late reset from the dropped stream's callbacks is not the started stream's,
+/// and does not make the UI reopen the device again.
+#[test]
+fn a_reopen_attempt_that_would_not_start_keeps_its_faults_to_itself() {
+    use std::sync::atomic::Ordering;
+    let fixed = cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Fixed(256) };
+    let mut rejected = None;
+    let ((), config, fault) = asio_recovery::start_first(asio_recovery::buffer_attempts(fixed), |config, fault| {
+        if config.buffer_size == fixed.buffer_size {
+            rejected = Some(Arc::clone(fault));
+            Err("refused".into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(config.buffer_size, cpal::BufferSize::Default);
+    // The dropped stream's error callback reports a StreamInvalidated after the drop.
+    let rejected = rejected.unwrap();
+    rejected.gone.store(true, Ordering::Release);
+    rejected.reset.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(None), None, "the started stream had no trouble");
+    let failed = asio_recovery::start_first(asio_recovery::buffer_attempts(fixed), |_, _| Err::<(), _>("refused".to_string()));
+    assert_eq!(failed.err().as_deref(), Some("refused"));
+}
+
 /// The idle ASIO reopen, like the first open, falls back to the driver's default buffer when the
 /// driver back from a mode change refuses the stored fixed size; a default stays the one attempt.
 #[test]
