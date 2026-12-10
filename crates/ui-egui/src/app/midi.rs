@@ -201,8 +201,8 @@ impl SoundApp {
     }
 
     /// Work out what the record pass under way has recorded so far on each track that records
-    /// MIDI, as the take will hold it if the pass stops now (Reference Guide p.825: "Newly
-    /// recorded MIDI data appears as a clip in the record track"). Called every frame, it reads
+    /// MIDI, as the take will hold it if the pass stops now, so the new MIDI shows as a clip on the
+    /// recording track while it is played. Called every frame, it reads
     /// only the entries that arrived since the last frame, and works out the keys still down for
     /// where the pass would stop now (in a loop pass they end at the playhead): what a frame
     /// costs does not grow with the take, also in a loop pass where nothing arrives. The take is

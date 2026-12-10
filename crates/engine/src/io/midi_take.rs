@@ -231,8 +231,8 @@ impl MidiTakeBuilder {
             }
             if e.at < range.start {
                 // Before the range (the pre-roll, or before the punch-in): a key pressed there and
-                // still down when the range starts is recorded from the start of the range, "the
-                // start of the note is quantized to the punch-in point" (Reference Guide p.822).
+                // still down when the range starts is recorded from the start of the range: the
+                // note starts at the punch-in point.
                 // An entry there that ends a note pressed in the range is a late callback, as below.
                 if self.round > 0 || held_into_range(s, input, devices, e, &mut self.down, range.start) {
                     continue;
