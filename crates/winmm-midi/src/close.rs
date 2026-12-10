@@ -62,6 +62,22 @@ pub(crate) enum Stuck {
 
 /// Close `handle`, on which `buffers` buffers were prepared, and say whether what its callback
 /// uses may be freed.
+/// What a `MIM_CLOSE` the callback gets means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseNotice {
+    /// The last message after the connection's own close: what it uses may then go.
+    Last,
+    /// The system closed a connection that was not being closed (its device went away). It
+    /// delivers nothing more, and it is not the notice closing waits for: another may or may not
+    /// follow `midiInClose`, so what the callback uses is freed only on one that does.
+    BySystem,
+}
+
+/// The `MIM_CLOSE` notice of a connection that is (`closing`) or is not being closed.
+pub(crate) fn close_notice(closing: bool) -> CloseNotice {
+    if closing { CloseNotice::Last } else { CloseNotice::BySystem }
+}
+
 pub(crate) fn close(handle: &mut impl Handle, buffers: usize, limits: &Limits) -> Closed {
     // A device that went away answers these with an error; closing goes on regardless.
     handle.stop();
@@ -105,6 +121,13 @@ fn wait<H: Handle>(handle: &mut H, pauses: u32, done: impl Fn(&H) -> bool) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_close_notice_before_closing_is_the_system_closing_the_connection() {
+        use super::{CloseNotice, close_notice};
+        assert_eq!(close_notice(true), CloseNotice::Last, "after our close: its last message");
+        assert_eq!(close_notice(false), CloseNotice::BySystem, "unasked: the device went away");
+    }
+
     use super::*;
 
     /// A WinMM input handle as a device that behaves well, or one that went away with buffers

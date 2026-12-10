@@ -8,7 +8,7 @@
 //! The callback makes no WinMM call: a SysEx buffer it gets back is queued again by the
 //! connection's own thread ([`requeue`](crate::requeue)), which closing stops and waits for first.
 
-use crate::close::{self, Closed, Handle, Limits, NO_ERROR, Stuck};
+use crate::close::{self, CloseNotice, Closed, Handle, Limits, NO_ERROR, Stuck};
 use crate::requeue::Requeue;
 use crate::sysex::{self, Back};
 use std::cell::UnsafeCell;
@@ -145,8 +145,10 @@ fn interface_path(number: u32) -> Option<Vec<u16>> {
 struct Context {
     /// Set first when the connection closes: the callback then does nothing more.
     closed: AtomicBool,
-    /// The callback got `MIM_CLOSE`.
+    /// The callback got `MIM_CLOSE` after the connection started closing.
     close_seen: AtomicBool,
+    /// The callback got `MIM_CLOSE` before: the system closed the connection.
+    closed_by_system: AtomicBool,
     state: Mutex<State>,
     /// The SysEx buffer headers and their data, written by the driver.
     headers: Box<[Header]>,
@@ -199,6 +201,7 @@ impl Context {
         Context {
             closed: AtomicBool::new(false),
             close_seen: AtomicBool::new(false),
+            closed_by_system: AtomicBool::new(false),
             state: Mutex::new(State { on_message: Some(on_message) }),
             headers,
             data,
@@ -258,7 +261,10 @@ unsafe extern "system" fn on_input(_handle: HDRVR, message: u32, instance: usize
     // when that cannot be made sure of, it is never freed.
     let ctx = unsafe { &*(instance as *const Context) };
     match message {
-        MM_MIM_CLOSE => ctx.close_seen.store(true, Ordering::Release),
+        MM_MIM_CLOSE => match close::close_notice(ctx.closed.load(Ordering::Acquire)) {
+            CloseNotice::Last => ctx.close_seen.store(true, Ordering::Release),
+            CloseNotice::BySystem => ctx.closed_by_system.store(true, Ordering::Release),
+        },
         _ if ctx.closed.load(Ordering::Acquire) => {
             // Buffers coming back while closing: note it, do not queue them again.
             if matches!(message, MM_MIM_LONGDATA | MM_MIM_LONGERROR) {
@@ -398,6 +404,13 @@ impl Input {
             return Err(format!("input could not be started (WinMM error {r})"));
         }
         Ok(())
+    }
+
+    /// Whether the system closed this connection by itself (`MIM_CLOSE` before it was closed
+    /// here): its device went away, and the connection delivers nothing more even if the port
+    /// is listed again. A scan that missed the device going away can open it again.
+    pub fn closed_by_system(&self) -> bool {
+        self.context().closed_by_system.load(Ordering::Acquire)
     }
 
     fn context(&self) -> &Context {
