@@ -384,6 +384,34 @@ fn a_flag_dropped_on_an_off_grid_selection_edge_sets_zero_in_grid_mode() {
     assert_eq!(roll(&h).0, start - 3 * SEC);
 }
 
+/// Tab alone, from the start of the window, reaches both flags, and the arrows then move the one
+/// Tab stopped at.
+#[test]
+fn tab_from_the_window_start_reaches_the_flags_that_the_arrows_then_move() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 0.5}})).unwrap();
+    h.run_steps(2);
+    let tab_to = |h: &mut Harness<'_, SoundApp>, label: &str| {
+        let mut tabs = 0;
+        while !h.query_by(|n: &egui_kittest::kittest::AccessKitNode<'_>| n.is_focused() && n.label().is_some_and(|l| l == label)).is_some() {
+            assert!(tabs < 200, "Tab did not reach the {label} in {tabs} presses");
+            h.key_press(Key::Tab);
+            h.run_steps(3);
+            tabs += 1;
+        }
+    };
+    tab_to(&mut h, "Pre-roll flag");
+    let pre = roll(&h).0;
+    h.key_press(Key::ArrowLeft);
+    h.run_steps(2);
+    assert_eq!(roll(&h).0, pre + SEC / 2, "Left moves the pre-roll flag Tab reached away from the selection");
+    tab_to(&mut h, "Post-roll flag");
+    let post = roll(&h).1;
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(roll(&h).1, post + SEC / 2, "Right moves the post-roll flag");
+}
+
 /// A focused flag moves by the Nudge value with the Left and Right arrow keys: away from the
 /// selection lengthens its roll, towards it shortens it, down to zero.
 #[test]
