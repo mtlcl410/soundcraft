@@ -66,14 +66,24 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
-Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
-across the keys. It counts as a MIDI device called *MIDI Keyboard* while it is open, so the
-instrument is heard and a record pass takes what it plays even when no device is connected.
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key (left
+button), or slide across the keys. From the computer keyboard, Tab to the keys, move between them
+with the Left and Right arrows (Home and End for the ends), and hold Space or Enter to play the
+focused key; each key is named after its note (middle C, note 60, is C3). Without the GUI,
+`midi.keyboard_send` plays the open window: `{"note": 60}` sends a note on (at the window's
+velocity, 100 until C/V below change it, or `"velocity"` 1 to 127) and `{"note": 60, "on": false}` its note off. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
+`soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
+takes what it plays even when no device is connected.
 Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
 stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
 
 The window also plays from the computer keyboard while its **Computer Keyboard** switch is on (it
-is on when the window opens; **Shift+K** opens and closes the window). The switch is lit while it
+is on when the window opens; **Shift+K** opens and closes the window) and one of its keys has the
+keyboard focus, as Pro Tools' window takes the keys while it has the focus. Click a key (or Tab to
+the keys) to give it the focus; switching the switch on gives it too. A click elsewhere, Tab or
+Escape takes it away, and the letters run their shortcuts again. Opening the window does not take
+the focus, so a window open beside the others leaves the shortcuts alone; until a key has the
+focus the window says "Click a key to play from the computer keyboard". The switch is lit while it
 is on; while it is off the window says "Computer Keyboard off: keys go to shortcuts" and the
 letters are not drawn on the keys.
 
@@ -88,11 +98,12 @@ letters are not drawn on the keys.
 - A note sounds while its key is held and ends when it comes up. A pitch also held by a click on
   the window's keys sounds until both let go. Keys are read by their position, so the layout is the
   same on any keyboard.
-- While the switch is on, these keys play instead of running their single-key shortcuts (T's Zoom
-  In, and the Commands Keyboard Focus keys among them, such as Z for Undo); keys with Cmd, Ctrl, Alt or Shift, and every other key (Space,
-  Return), still run theirs. Switch it off to give the letters back to the shortcuts.
-- Held notes end when the switch goes off, the window closes, a text field or dialog takes the
-  keyboard, or SoundCraft loses focus.
+- While a key has the focus, no shortcut runs, as for any focused control: these keys play
+  instead of their single-key shortcuts (T's Zoom In, and the Commands Keyboard Focus keys among
+  them, such as Z for Undo). The octave and velocity line is a live region, so a screen reader
+  announces Z/X and C/V changes.
+- Held notes end when the switch goes off, the window closes, the keys lose the focus (a click
+  elsewhere, Tab, Escape, a dialog), or SoundCraft loses focus.
 - Outside a record pass a key also step-enters its note into the selected MIDI clip at the
   insertion point, as a click does. Keys held together go in as a chord, and the insertion point
   moves on when the last one comes up.
@@ -110,6 +121,19 @@ that received nothing gets no clip. The clip covers the pass, the punch range, o
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.
 One **Undo** removes the take.
+
+Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
+what comes out of the speakers by the output latency the audio driver reports with each buffer (the
+buffer plus the device's own output delay), and that is taken off, so a take played in time with
+the click lands on the beat at any buffer size. A key played before the first sound of a pass from
+stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+belongs to that round. Without a reported output latency, the position the engine was rendering is
+used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
+twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
+WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
+this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
+place it up to its lateness early, but never before what was played ahead of it: the take keeps the
+order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.

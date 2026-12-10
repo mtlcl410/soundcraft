@@ -3,11 +3,14 @@
 //! at a time, moved "from –C2 to C8 using the Z and X keys", with the velocity changed "from 1–127
 //! using the C and V keys".
 //!
-//! While the window is open with its Computer Keyboard switch on, these keys (unmodified) play
-//! instead of running a shortcut, whenever the shortcuts would get them; [`takes`] tells `shortcuts::handle` which ones. A note starts when
-//! its key goes down and ends when it comes up, or when the switch goes off, the window closes, a
-//! text field or dialog takes the keyboard, or the app loses focus. A pitch the pointer also holds
-//! on the window's keys sounds until both let go.
+//! While the window is open with its Computer Keyboard switch on and one of its keys has the
+//! keyboard focus (a click on a key gives it; see `windows::keyboard_has_focus`), these keys
+//! (unmodified) play. Shortcuts do not run while a widget has the focus, so the letters are never
+//! both. With the focus anywhere else the letters run their shortcuts, as in Pro Tools, where the
+//! window takes the keys only while it has the keyboard focus. A note starts when its key goes
+//! down and ends when it comes up, or when the switch goes off, the window closes, the keys lose
+//! the focus (a click elsewhere, Tab, a dialog), or the app loses focus. A pitch the pointer also
+//! holds on the window's keys sounds until both let go.
 
 use crate::SoundApp;
 use egui::{Key, Modifiers};
@@ -55,19 +58,9 @@ fn position(key: Key, physical: Option<Key>) -> Key {
     physical.unwrap_or(key)
 }
 
-fn is_mapped(key: Key) -> bool {
-    NOTE_KEYS.iter().any(|(k, _)| *k == key) || matches!(key, OCTAVE_DOWN | OCTAVE_UP | VELOCITY_DOWN | VELOCITY_UP)
-}
-
 /// Whether the window's computer keys are on: it is open and its switch is on.
 pub(crate) fn active(app: &SoundApp) -> bool {
     app.ui.show_midi_keyboard && app.ui.midi_keyboard_computer_keys
-}
-
-/// Whether the MIDI Keyboard window takes this key press instead of a shortcut. Keys with a
-/// modifier (Shift+K, Cmd+Z) and keys it does not use (Space, Return) still run their shortcuts.
-pub(crate) fn takes(app: &SoundApp, key: Key, physical: Option<Key>, mods: Modifiers) -> bool {
-    active(app) && mods.is_none() && is_mapped(position(key, physical))
 }
 
 /// The lowest note of the octave the computer keys play.
@@ -104,9 +97,9 @@ pub(crate) fn release(app: &mut SoundApp, ctx: &egui::Context) {
 /// Play this pass's key presses and releases. Runs every pass, open or not, so a held note always
 /// ends.
 pub(crate) fn update(app: &mut SoundApp, ctx: &egui::Context) {
-    let listening = active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::dialog_open(app);
+    let listening = active(app) && super::windows::keyboard_has_focus(ctx) && !crate::shortcuts::dialog_open(app);
     // Losing focus ends the held notes: their keys may come up in another app. Keys still play
-    // while unfocused, as shortcuts do, so a script's `ui.key` plays too.
+    // while the app is unfocused, so a script's `ui.key` plays too.
     if !listening || !ctx.input(|i| i.focused) {
         release(app, ctx);
     }

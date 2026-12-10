@@ -38,7 +38,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Drag and drop: Clip List → tracks, files → tracks | ✅ macOS/Windows; 🟡 Wayland (PR #150) | |
 | Context menus (clip, track name, ruler, Clip List) | 🟡 | Clip and track menus exist; depth lower than Pro Tools'; Clip List delete (#4); track name ▸ Scroll Into View (Edit top, Mix left) |
 | Drag across checkboxes to check or uncheck several | ✅ | #399; every checkbox, as in the other Craft apps |
-| MIDI Keyboard window plays from the computer keyboard | ✅ | #1209; A–K one octave, Z/X octave, C/V velocity (Reference Guide p.827); a Computer Keyboard switch in the window; while on, those keys do not run single-key shortcuts |
+| MIDI Keyboard window plays from the computer keyboard | ✅ | #1209; A–K one octave, Z/X octave, C/V velocity (Reference Guide p.827); a Computer Keyboard switch in the window; the keys play while a key of the window has the keyboard focus (a click on a key), and run their shortcuts otherwise |
 
 ## Windows and panels
 

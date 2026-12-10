@@ -1,7 +1,9 @@
 //! Window › MIDI Keyboard plays notes from the computer keyboard (#1209, Pro Tools Reference Guide
 //! p.827–828): A plays C and T plays F#/Gb, Z/X move the octave and C/V the velocity. While its
-//! Computer Keyboard switch is on, those keys play instead of running shortcuts; a note ends when
-//! its key comes up, when the switch goes off, when the window closes and when the app loses focus.
+//! Computer Keyboard switch is on and one of its keys has the keyboard focus, those keys play
+//! instead of running shortcuts; a note ends when its key comes up, when the switch goes off, when
+//! the window closes, when the keys lose the focus and when the app loses focus.
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
     Harness,
@@ -13,8 +15,22 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 type AppHarness = Harness<'static, SoundApp>;
 
-/// The app with no MIDI device and the MIDI Keyboard window open.
+/// Give the MIDI Keyboard window's keys the keyboard focus (C3, as Tab would), so its computer
+/// keys play.
+fn focus_keys(h: &mut AppHarness) {
+    h.get_by_role_and_label(Role::Button, "C3").focus();
+    h.run_steps(2);
+}
+
+/// The app with no MIDI device and the MIDI Keyboard window open, its keys focused.
 fn harness() -> AppHarness {
+    let mut h = open_harness();
+    focus_keys(&mut h);
+    h
+}
+
+/// The app with no MIDI device and the MIDI Keyboard window open, the focus elsewhere.
+fn open_harness() -> AppHarness {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
     app.ui.show_midi_keyboard = true;
@@ -111,20 +127,18 @@ fn z_and_x_move_the_octave_and_c_and_v_the_velocity() {
     assert_eq!(last(&h).2, 0, "the lowest octave starts at C-2");
 }
 
+/// The window takes the keys only while one of its keys has the keyboard focus, as Pro Tools'
+/// does while it has the focus: open beside the other windows, the letters run their shortcuts.
+/// Escape (or a click elsewhere) gives them back; so does the switch.
 #[test]
-fn computer_keys_take_the_place_of_single_key_shortcuts_until_switched_off() {
-    let mut h = harness();
+fn computer_keys_play_only_while_the_window_has_the_keyboard_focus() {
+    let mut h = open_harness();
     let zoom = |h: &AppHarness| h.state().engine.session().edit.zoom.samples_per_px;
     let before = zoom(&h);
     tap(&mut h, Key::T);
-    assert_eq!(zoom(&h), before, "T plays, it does not zoom in");
-    // Commands Keyboard Focus's Z is Undo: with the window's keys on it moves the octave instead.
-    h.state_mut().run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
-    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
-    let tracks = |h: &AppHarness| h.state().engine.session().tracks.len();
-    let made = tracks(&h);
-    tap(&mut h, Key::Z);
-    assert_eq!(tracks(&h), made, "Z did not undo");
+    assert_eq!(last(&h).0, 0, "open but not focused: T plays nothing");
+    assert!(zoom(&h) < before, "and zooms in, as its shortcut does");
+    let before = zoom(&h);
     // Shift+K still closes and opens the window.
     key(&mut h, Key::K, true, Modifiers::SHIFT);
     key(&mut h, Key::K, false, Modifiers::SHIFT);
@@ -132,16 +146,48 @@ fn computer_keys_take_the_place_of_single_key_shortcuts_until_switched_off() {
     key(&mut h, Key::K, true, Modifiers::SHIFT);
     key(&mut h, Key::K, false, Modifiers::SHIFT);
     assert!(h.state().ui.show_midi_keyboard, "Shift+K opened it again");
-    // The switch is shown and hands the keys back to the shortcuts.
-    h.get_by_label("Computer Keyboard").click();
-    h.run_steps(2);
-    assert!(!h.state().ui.midi_keyboard_computer_keys, "switched off");
+    focus_keys(&mut h);
+    tap(&mut h, Key::T);
+    assert_eq!(last(&h).0, 2, "focused: T plays");
+    assert_eq!(zoom(&h), before, "and does not zoom in");
+    // Commands Keyboard Focus's Z is Undo: with the window's keys focused it moves the octave instead.
+    h.state_mut().run("options.keyboard_focus", json!({"focus": "commands"})).unwrap();
+    h.state_mut().run("track.new", json!({"kind": "audio"})).unwrap();
+    let tracks = |h: &AppHarness| h.state().engine.session().tracks.len();
+    let made = tracks(&h);
+    tap(&mut h, Key::Z);
+    assert_eq!(tracks(&h), made, "Z did not undo");
+    // Escape gives the keys back to the shortcuts.
+    tap(&mut h, Key::Escape);
     let sent = last(&h).0;
     tap(&mut h, Key::T);
     assert!(zoom(&h) < before, "T zooms in again");
     assert_eq!(last(&h).0, sent, "and plays nothing");
     tap(&mut h, Key::Z);
     assert!(tracks(&h) < made, "Z undoes again");
+    // Switched off, the keys hand the letters back even after a click on a key.
+    h.get_by_label("Computer Keyboard").click();
+    h.run_steps(2);
+    assert!(!h.state().ui.midi_keyboard_computer_keys, "switched off");
+    let sent = last(&h).0;
+    tap(&mut h, Key::T);
+    assert_eq!(last(&h).0, sent, "switched off: T plays nothing");
+    focus_keys(&mut h);
+    tap(&mut h, Key::T);
+    assert_eq!(last(&h).0, sent, "not even with a key focused");
+}
+
+/// The octave and velocity Z/X and C/V change are shown in a live region, so a screen reader
+/// announces them while the focus stays on a key (AGENTS.md rule 21).
+#[test]
+fn octave_and_velocity_changes_are_announced() {
+    let mut h = harness();
+    let shown = h.get_by_label("Octave: C3 · Velocity: 100");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
+    tap(&mut h, Key::X);
+    tap(&mut h, Key::V);
+    let shown = h.get_by_label("Octave: C4 · Velocity: 110");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
 }
 
 #[test]
@@ -157,14 +203,16 @@ fn held_keys_end_when_switched_off_when_the_window_closes_and_when_focus_is_lost
     h.get_by_label("Computer Keyboard").click();
     h.run_steps(2);
     down(&mut h, Key::A);
-    key(&mut h, Key::K, true, Modifiers::SHIFT);
+    assert_eq!(last(&h).0, 3, "switched on, the keys have the focus and play at once");
+    h.state_mut().run("window.midi_keyboard", json!({"value": false})).unwrap();
+    h.run_steps(2);
     assert!(!h.state().ui.show_midi_keyboard);
     assert_eq!(last(&h), (4, 0x80, a, 0), "closing the window lets go");
-    key(&mut h, Key::K, false, Modifiers::SHIFT);
     up(&mut h, Key::A);
     assert_eq!(last(&h).0, 4, "the key coming up later sends nothing more");
-    key(&mut h, Key::K, true, Modifiers::SHIFT);
-    key(&mut h, Key::K, false, Modifiers::SHIFT);
+    h.state_mut().run("window.midi_keyboard", json!({"value": true})).unwrap();
+    h.run_steps(2);
+    focus_keys(&mut h);
     down(&mut h, Key::A);
     assert_eq!(last(&h).0, 5);
     h.input_mut().focused = false;
@@ -173,6 +221,14 @@ fn held_keys_end_when_switched_off_when_the_window_closes_and_when_focus_is_lost
     h.input_mut().focused = true;
     up(&mut h, Key::A);
     assert_eq!(last(&h).0, 6, "once");
+    // The keys losing the keyboard focus (Escape, a click elsewhere) lets go too.
+    focus_keys(&mut h);
+    down(&mut h, Key::A);
+    assert_eq!(last(&h).0, 7);
+    key(&mut h, Key::Escape, true, Modifiers::NONE);
+    assert_eq!(last(&h), (8, 0x80, a, 0), "the keys losing the focus lets go");
+    up(&mut h, Key::A);
+    assert_eq!(last(&h).0, 8, "once");
 }
 
 /// Outside a record pass the keys step-enter, as a click does; keys held together are a chord at
@@ -205,13 +261,18 @@ fn computer_keys_step_enter_chords_outside_a_record_pass() {
 fn the_computer_keyboard_switch_shows_its_state() {
     use egui::accesskit::{Role, Toggled};
     const OFF_HINT: &str = "Computer Keyboard off: keys go to shortcuts";
-    let mut h = harness();
+    const FOCUS_HINT: &str = "Click a key to play from the computer keyboard";
+    let mut h = open_harness();
+    assert!(h.query_by_label(FOCUS_HINT).is_some(), "with the focus elsewhere, the window says how to play");
+    focus_keys(&mut h);
+    assert!(h.query_by_label(FOCUS_HINT).is_none(), "not once a key has the focus");
     let state = |h: &AppHarness| h.get_by_role_and_label(Role::Button, "Computer Keyboard").accesskit_node().toggled();
     assert_eq!(state(&h), Some(Toggled::True), "on when the window opens");
     assert!(h.query_by_label(OFF_HINT).is_none(), "no hint while on");
     h.get_by_role_and_label(Role::Button, "Computer Keyboard").hover();
     h.run_steps(30);
     assert!(h.query_by_label_contains("A to K play the octave").is_some(), "the tooltip says what the keys do");
+    assert!(h.query_by_label_contains("Elsewhere those keys run their shortcuts").is_some(), "and when they play");
     h.get_by_role_and_label(Role::Button, "Computer Keyboard").click();
     h.run_steps(2);
     assert_eq!(state(&h), Some(Toggled::False), "off after a click");
@@ -355,6 +416,7 @@ fn hiding_the_app_ends_a_pitch_held_by_a_computer_key_and_a_click_once() {
             app,
         );
     h.run_steps(3);
+    focus_keys(&mut h);
     let at = white_key(&h, 7.0);
     h.event(Event::PointerMoved(at));
     h.run_steps(1);
