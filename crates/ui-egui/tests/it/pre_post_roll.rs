@@ -1,5 +1,5 @@
 //! Pre- and post-roll lengths are set in the Transport window's fields and by dragging their flags
-//! in the Main Timebase ruler (Pro Tools Reference Guide, "Setting Pre- and Post-Roll").
+//! in the Main Timebase ruler.
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
@@ -91,8 +91,8 @@ fn a_slash_enters_the_pre_roll_and_moves_on_to_the_post_roll() {
     assert_eq!(roll(&h), (SEC, SEC / 4));
 }
 
-/// Pressing `/` with nothing typed only moves on, as `/` moves between counter fields in Pro Tools
-/// (Reference Guide p.912): clicking selects the whole value, so the `/` replaces it.
+/// Pressing `/` with nothing typed only moves on, as `/` moves between the counter fields:
+/// clicking selects the whole value, so the `/` replaces it.
 #[test]
 fn a_slash_alone_keeps_the_pre_roll_and_moves_on_to_the_post_roll() {
     let mut h = harness("min_secs");
@@ -360,8 +360,7 @@ fn x_at(h: &Harness<'_, SoundApp>, at: i64) -> f32 {
 }
 
 /// In Grid mode a flag dropped on an off-grid selection edge lands on the edge, not on the grid
-/// line next to it: dragging a flag to the selection edge sets its length to zero (Pro Tools
-/// Reference Guide, "Setting Pre- and Post-Roll in a Playlist").
+/// line next to it: dragging a flag to the selection edge sets its length to zero.
 #[test]
 fn a_flag_dropped_on_an_off_grid_selection_edge_sets_zero_in_grid_mode() {
     let mut h = harness("min_secs");
