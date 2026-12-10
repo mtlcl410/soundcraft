@@ -203,9 +203,13 @@ pub(super) fn draw_live_midi_take(app: &SoundApp, painter: &egui::Painter, s: &S
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
     painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
     if track.view != "blocks" {
-        let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl };
-        // The notes that ended, and the keys still down up to where the pass would stop now.
-        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &[&take.take.sequence().notes, &take.held], wave, false);
+        let p = painter.with_clip_rect(r.intersect(lane));
+        // The notes that ended and reach into view (looked up by their start, not gone through),
+        // and the keys still down up to where the pass would stop now.
+        let (from, to) = ticks_in_view(s, tl, p.clip_rect(), s.tempo.samples_to_ticks(live.start, s.sample_rate));
+        let pitch = take.held.iter().fold(take.notes.pitch, |r, n| Some(r.map_or((n.pitch, n.pitch), |(lo, hi)| (lo.min(n.pitch), hi.max(n.pitch)))));
+        let canvas = crate::waveform::Canvas { painter: &p, s, tl };
+        draw_midi_notes(canvas, r, Range::new(live.start, live.shown.end), &[take.notes.around(from, to), &take.held], pitch, wave, false);
     }
 }
 
@@ -342,13 +346,14 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         ClipContent::Video { .. } => {} // thumbnails: video_track::draw_lane
         ClipContent::Midi { sequence } => {
             let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(vis), s, tl };
-            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], wave, selected);
+            draw_midi_notes(canvas, body_r, clip.range(), &[&sequence.notes], None, wave, selected);
         }
     }
 }
 
 /// The notes in `notes` (in any order), placed from `span.start` and cut off at its end, across
-/// `body_r` from the lowest pitch to the highest. Only those in the painter's clip rectangle are
+/// `body_r` from the lowest pitch to the highest (`pitch` when the caller has it at hand, otherwise
+/// worked out from `notes`). Only those in the painter's clip rectangle are
 /// drawn: a note is placed on the timeline only when its ticks reach into the ticks in view, so a
 /// long take scrolled mostly out of view costs no tempo-map lookups for the notes out of view.
 fn draw_midi_notes(
@@ -356,13 +361,14 @@ fn draw_midi_notes(
     body_r: Rect,
     span: Range,
     notes: &[&[soundcraft_midi::Note]],
+    pitch: Option<(u8, u8)>,
     wave: Color32,
     selected: bool,
 ) {
     let crate::waveform::Canvas { painter: p, s, tl } = canvas;
     let vis = p.clip_rect();
     let all = || notes.iter().flat_map(|n| n.iter());
-    let (lo, hi) = all().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch)));
+    let (lo, hi) = pitch.unwrap_or_else(|| all().fold((127u8, 0u8), |(lo, hi), n| (lo.min(n.pitch), hi.max(n.pitch))));
     let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
     let range = f32::from(hi.saturating_sub(lo).max(1));
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);

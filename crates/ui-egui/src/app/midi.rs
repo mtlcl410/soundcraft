@@ -49,6 +49,51 @@ pub(crate) struct MidiPreviewTrack {
     /// The keys still down, as notes that end where the pass would stop now: worked out every
     /// frame (they follow the playhead in a loop pass), from the keys down alone.
     pub(crate) held: Vec<Note>,
+    /// The take's ended notes sorted by start, kept up to date as they arrive, so a frame draws
+    /// the notes in view without going through the whole take.
+    pub(crate) notes: LiveNotes,
+}
+
+/// The ended notes of a take being recorded, sorted by start, with what drawing them needs kept up
+/// to date as they arrive: the frame looks up the notes in view by their start (a binary search)
+/// and has the pitch range at hand, so what it costs does not grow with the take.
+#[derive(Debug, Default)]
+pub(crate) struct LiveNotes {
+    /// Copies of the take's ended notes, sorted by start tick.
+    by_start: Vec<Note>,
+    /// How many of the take's notes are in `by_start`.
+    seen: usize,
+    /// The longest note so far, in ticks: a note that reaches into view starts at most this long
+    /// before it.
+    longest: i64,
+    /// The lowest and highest pitch so far.
+    pub(crate) pitch: Option<(u8, u8)>,
+}
+
+impl LiveNotes {
+    /// Take in the notes of `notes` (the take's ended notes, which only grow while it records)
+    /// added since the last call. Notes end in the order their keys are let go, so most go in at
+    /// the end.
+    pub(crate) fn update(&mut self, notes: &[Note]) {
+        if notes.len() < self.seen {
+            *self = Self::default();
+        }
+        for n in &notes[self.seen..] {
+            let at = self.by_start.partition_point(|m| m.start <= n.start);
+            self.by_start.insert(at, *n);
+            self.longest = self.longest.max(n.length);
+            self.pitch = Some(self.pitch.map_or((n.pitch, n.pitch), |(lo, hi)| (lo.min(n.pitch), hi.max(n.pitch))));
+        }
+        self.seen = notes.len();
+    }
+
+    /// The notes that may reach into the ticks `from..to`: those that start before `to`, and no
+    /// more than the longest note before `from`.
+    pub(crate) fn around(&self, from: i64, to: i64) -> &[Note] {
+        let a = self.by_start.partition_point(|m| m.start.saturating_add(self.longest) <= from);
+        let b = self.by_start.partition_point(|m| m.start < to).max(a);
+        &self.by_start[a..b]
+    }
 }
 
 impl SoundApp {
@@ -198,6 +243,7 @@ impl SoundApp {
                         route: route.clone(),
                         take: MidiTakeBuilder::new(s, range, pass),
                         held: Vec::new(),
+                        notes: LiveNotes::default(),
                     })
                     .collect(),
                 devices: feed.map(|f| feed_devices(f)).unwrap_or_default(),
@@ -238,6 +284,7 @@ impl SoundApp {
             if !arrived.is_empty() {
                 t.take.read(s, &MidiInput::of(&t.route), &arrived, &live.devices);
             }
+            t.notes.update(&t.take.sequence().notes);
             t.held = t.take.held(s, held_pass);
         }
         live.wrapped = live.tracks.iter().any(|t| t.take.went_round());
@@ -478,6 +525,13 @@ mod tests {
         app.update_midi_preview();
         let shown = (notes(&preview(&app, all)), notes(&preview(&app, pad)));
         assert_eq!(shown, (vec![(60, 480, 240), (36, 960, 240)], vec![(36, 960, 240)]));
+        // The notes drawn are looked up in the index the preview keeps of the ended notes.
+        let drawn = |t: TrackId| {
+            let live = app.midi_preview.tracks.iter().find(|p| p.track == t).unwrap();
+            (live.notes.around(0, i64::MAX).iter().map(|n| (n.pitch, n.start, n.length)).collect::<Vec<_>>(), live.notes.pitch)
+        };
+        assert_eq!(drawn(all), (vec![(60, 480, 240), (36, 960, 240)], Some((36, 60))));
+        assert_eq!(drawn(pad), (vec![(36, 960, 240)], Some((36, 36))));
         // Stop: the take has what was shown, and the preview is gone.
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(0.0);
@@ -543,6 +597,45 @@ mod tests {
         let playhead_tick = app.engine.session().tempo.samples_to_ticks(now, app.engine.session().sample_rate);
         assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
         assert_eq!(notes(&preview(&app, all)), [(60, 0, playhead_tick), (60, 1600, 3840 - 1600)]);
+    }
+
+    /// A dense take (2 000 notes, 16 a second, released out of start order: every tenth key is
+    /// held for a beat) looks up the notes in view by their start: the notes it goes through for a
+    /// view of a beat are a handful, however long the take, and they are all the notes that reach
+    /// into view.
+    #[test]
+    fn a_dense_take_goes_through_only_the_notes_near_the_view() {
+        use super::LiveNotes;
+        use soundcraft_midi::Note;
+        // 16 notes a second at 120 BPM and 960 ticks a beat: one every 120 ticks.
+        let note = |i: i64| Note {
+            pitch: 36 + (i % 48) as u8,
+            velocity: 100,
+            release_velocity: 64,
+            channel: 0,
+            start: i * 120,
+            length: if i % 10 == 0 { 960 } else { 60 },
+        };
+        let mut ended: Vec<Note> = (0..2_000).map(note).collect();
+        // As released: by end tick.
+        ended.sort_by_key(|n| n.start + n.length);
+        let mut live = LiveNotes::default();
+        for chunk in ended.chunks(7).scan(0, |seen, c| {
+            *seen += c.len();
+            Some(*seen)
+        }) {
+            live.update(&ended[..chunk]);
+        }
+        assert_eq!(live.pitch, Some((36, 83)));
+        for (from, to) in [(0, 960), (120_000, 120_960), (238_080, 239_040), (1_000_000, 1_000_960)] {
+            let near = live.around(from, to);
+            let mut want: Vec<(i64, u8)> = ended.iter().filter(|n| n.start < to && n.start + n.length > from).map(|n| (n.start, n.pitch)).collect();
+            let mut got: Vec<(i64, u8)> = near.iter().filter(|n| n.start < to && n.start + n.length > from).map(|n| (n.start, n.pitch)).collect();
+            want.sort_unstable();
+            got.sort_unstable();
+            assert_eq!(got, want, "every note reaching into {from}..{to}");
+            assert!(near.len() <= 16, "{from}..{to}: went through {} notes of {}", near.len(), ended.len());
+        }
     }
 
     #[test]
