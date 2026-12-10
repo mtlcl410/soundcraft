@@ -4,14 +4,19 @@
 //! Every `unsafe` block of the crate is here. The memory WinMM is given (the callback's
 //! [`Context`], the SysEx buffer headers and their data) lives on the heap at a fixed address
 //! from `midiInOpen` until [`close::close`] says it may go, and is never freed otherwise.
+//!
+//! The callback makes no WinMM call: a SysEx buffer it gets back is queued again by the
+//! connection's own thread ([`requeue`](crate::requeue)), which closing stops and waits for first.
 
 use crate::close::{self, Closed, Handle, Limits, NO_ERROR, Stuck};
+use crate::requeue::Requeue;
 use crate::sysex::{self, Back};
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull, addr_of, addr_of_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Media::Audio::{
     CALLBACK_FUNCTION, HMIDIIN, MHDR_INQUEUE, MIDIHDR, MIDIINCAPSW, midiInAddBuffer, midiInClose, midiInGetDevCapsW, midiInGetNumDevs, midiInMessage,
@@ -148,6 +153,10 @@ struct Context {
     data: Box<[UnsafeCell<[u8; SYSEX_BUFFER_SIZE]>]>,
     /// Whether the driver gave each buffer back (or never had it).
     returned: Box<[AtomicBool]>,
+    /// The open handle (an address), for queueing a SysEx buffer again.
+    handle: AtomicUsize,
+    /// The buffers the callback got back, for the connection's thread to queue again.
+    requeue: Requeue,
 }
 
 /// A SysEx buffer header. `MIDIHDR` is packed; this keeps its 32-bit fields aligned, so that its
@@ -165,8 +174,6 @@ impl Header {
 struct State {
     /// What the messages go to; taken away when the connection closes.
     on_message: Option<Box<dyn FnMut(&[u8]) + Send>>,
-    /// The open handle (an address), for queueing a SysEx buffer again.
-    handle: usize,
 }
 
 impl Context {
@@ -192,10 +199,12 @@ impl Context {
         Context {
             closed: AtomicBool::new(false),
             close_seen: AtomicBool::new(false),
-            state: Mutex::new(State { on_message: Some(on_message), handle: 0 }),
+            state: Mutex::new(State { on_message: Some(on_message) }),
             headers,
             data,
             returned: (0..buffers).map(|_| AtomicBool::new(true)).collect(),
+            handle: AtomicUsize::new(0),
+            requeue: Requeue::new(buffers),
         }
     }
 
@@ -203,9 +212,11 @@ impl Context {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queue buffer `index` on `handle`, unless the connection is closing. Under the lock, so
-    /// that closing cannot start between the check and the call.
-    fn queue(&self, state: &State, index: usize) -> u32 {
+    /// Queue buffer `index` on the handle, unless the connection is closing. Never from the
+    /// callback: from the thread that opens the connection, before input starts, and then from
+    /// the connection's thread, which closing stops and waits for before it resets the handle, so
+    /// closing cannot start between the check and the call.
+    fn queue(&self, index: usize) -> u32 {
         let Some(header) = self.headers.get(index) else { return NO_ERROR };
         let Some(returned) = self.returned.get(index) else { return NO_ERROR };
         if self.closed.load(Ordering::Acquire) {
@@ -214,7 +225,7 @@ impl Context {
         returned.store(false, Ordering::Release);
         // SAFETY: `header` was prepared on this handle, lives as long as the handle may use it
         // (see the module docs), and the size is a MIDIHDR's.
-        let r = unsafe { midiInAddBuffer(state.handle as HMIDIIN, header.get(), HEADER_SIZE) };
+        let r = unsafe { midiInAddBuffer(self.handle.load(Ordering::Acquire) as HMIDIIN, header.get(), HEADER_SIZE) };
         if r != NO_ERROR {
             returned.store(true, Ordering::Release);
         }
@@ -288,13 +299,31 @@ fn long_message(ctx: &Context, message: u32, header: usize) {
     if let Some(piece) = returned.piece {
         deliver(&mut state, piece);
     }
-    if !returned.queue {
-        return;
+    drop(state);
+    if returned.queue {
+        // Not from here: no multimedia call inside the callback (see `requeue`).
+        ctx.requeue.ask(index);
     }
-    let r = ctx.queue(&state, index);
-    if r != NO_ERROR {
-        log::warn!("MIDI input: a SysEx buffer could not be queued again (WinMM error {r})");
-    }
+}
+
+/// The context, for the connection's thread that queues SysEx buffers again.
+struct Shared(NonNull<Context>);
+
+// SAFETY: that thread uses the context only through atomics, its locks and WinMM calls on the
+// handle (see `Input`'s Send), and it ends before the context is freed or kept: `Input`'s Drop
+// stops and joins it first.
+unsafe impl Send for Shared {}
+
+/// Queue SysEx buffers again as the callback gets them back, until the connection closes.
+fn requeue_buffers(shared: Shared) {
+    // SAFETY: see `Shared`; the context outlives this thread.
+    let ctx = unsafe { shared.0.as_ref() };
+    ctx.requeue.run(|index| {
+        let r = ctx.queue(index);
+        if r != NO_ERROR {
+            log::warn!("MIDI input: a SysEx buffer could not be queued again (WinMM error {r})");
+        }
+    });
 }
 
 /// An open MIDI input port. Dropping it closes the port.
@@ -304,6 +333,8 @@ pub struct Input {
     /// Buffers prepared on the handle, from the first.
     prepared: usize,
     port: Port,
+    /// The thread that queues SysEx buffers again; only with SysEx.
+    requeue: Option<JoinHandle<()>>,
 }
 
 // SAFETY: the handle and the context pointer may be used from any thread; WinMM calls on one
@@ -334,14 +365,19 @@ impl Input {
             return Err(format!("it could not be opened (WinMM error {r})"));
         }
         // From here on, a failure closes the handle through `Drop`.
-        let mut input = Input { ctx, handle, prepared: 0, port: port.clone() };
+        let mut input = Input { ctx, handle, prepared: 0, port: port.clone(), requeue: None };
         input.start()?;
         Ok(input)
     }
 
     /// Queue the SysEx buffers and start input.
     fn start(&mut self) -> Result<(), String> {
-        self.context().lock().handle = self.handle as usize;
+        self.context().handle.store(self.handle as usize, Ordering::Release);
+        if !self.context().headers.is_empty() {
+            let shared = Shared(self.ctx);
+            let thread = std::thread::Builder::new().name("MIDI input SysEx".to_string()).spawn(move || requeue_buffers(shared));
+            self.requeue = Some(thread.map_err(|e| format!("its SysEx thread could not be started ({e})"))?);
+        }
         for i in 0..self.context().headers.len() {
             let Some(header) = self.context().headers.get(i).map(Header::get) else { break };
             // SAFETY: the handle is open; the header and its data live at a fixed address until
@@ -351,8 +387,7 @@ impl Input {
                 return Err(format!("a SysEx buffer could not be prepared (WinMM error {r})"));
             }
             self.prepared = i + 1;
-            let ctx = self.context();
-            let r = ctx.queue(&ctx.lock(), i);
+            let r = self.context().queue(i);
             if r != NO_ERROR {
                 return Err(format!("a SysEx buffer could not be queued (WinMM error {r})"));
             }
@@ -373,6 +408,7 @@ impl Input {
 
 impl Drop for Input {
     fn drop(&mut self) {
+        let requeue = self.requeue.take();
         let ctx = self.context();
         {
             // Under the lock: a message being passed on finishes first, none is passed on after,
@@ -380,6 +416,11 @@ impl Drop for Input {
             let mut state = ctx.lock();
             ctx.closed.store(true, Ordering::Release);
             state.on_message = None;
+        }
+        // No buffer is queued from here on: a queueing under way ends before the handle is reset.
+        ctx.requeue.stop();
+        if let Some(thread) = requeue {
+            let _ = thread.join();
         }
         let outcome = close::close(&mut Open { handle: self.handle, ctx, prepared: self.prepared }, self.prepared, &LIMITS);
         match outcome {

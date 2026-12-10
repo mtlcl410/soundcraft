@@ -20,14 +20,17 @@
 //! a message is passed on in pieces, one per buffer the driver gives back (the first begins with
 //! `F0`, the last ends with `F7`), the way midir's WinMM input does: the crate keeps no message of
 //! its own and sets no size limit, so the receiver joins the pieces, bounds them, and knows when
-//! the first one arrived. An invalid message (`MIM_LONGERROR`) passes nothing on. SoundCraft
+//! the first one arrived. An invalid message (`MIM_LONGERROR`) passes nothing on. The callback
+//! makes no WinMM call, as Microsoft's documentation of `MidiInProc` asks: a buffer that comes
+//! back is queued again by a thread of the connection's (`requeue`). SoundCraft
 //! opens its ports without SysEx for now (`soundcraft-playback`'s Windows `sys::connect`): it does
 //! not record SysEx yet, and turning it on there comes with the recording of SysEx (#1972).
 //!
 //! This is one of SoundCraft's isolated `unsafe` crates: `unsafe` is denied crate-wide and
 //! allowed only in the private `ffi` module (the WinMM calls and the callback). The close
-//! decisions (`close`) and what becomes of a SysEx buffer the driver gives back (`sysex`) are
-//! plain code, tested on every system (`close` against a stand-in for WinMM).
+//! decisions (`close`), what becomes of a SysEx buffer the driver gives back (`sysex`) and the
+//! handing of buffers to the thread that queues them again (`requeue`) are plain code, tested on
+//! every system (`close` against a stand-in for WinMM).
 //! On other systems the crate has no ports and nothing to open.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -37,6 +40,9 @@ mod close;
 
 #[cfg(any(windows, test))]
 mod list;
+
+#[cfg(any(windows, test))]
+mod requeue;
 
 #[cfg(any(windows, test))]
 mod sysex;
