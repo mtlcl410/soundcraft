@@ -131,8 +131,7 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
-/// Pre- and post-roll flags are green while Pre/Post-Roll is on and grey while it is off (Pro Tools
-/// Reference Guide, "Setting Pre- and Post-Roll").
+/// Pre- and post-roll flags are green while Pre/Post-Roll is on and grey while it is off.
 fn roll_flag_colour(t: &Tokens, on: bool) -> Color32 {
     if on { t.meter_green } else { t.text_dim }
 }
@@ -149,8 +148,7 @@ fn roll_flag(x: f32, row: Rect, outward: f32, fill: Color32) -> [Shape; 2] {
 
 /// The pre-roll flag where playback starts before the selection (or insertion point) and, with a
 /// selection, the post-roll flag where it stops after the end. Dragging a flag sets its length,
-/// snapping in Grid mode; Alt-dragging sets both lengths to the dragged one (Pro Tools Reference
-/// Guide, "Dragging Pre- and Post-Roll Flags in the Timebase Ruler"). A flag dragged onto the
+/// snapping in Grid mode; Alt-dragging sets both lengths to the dragged one. A flag dragged onto the
 /// selection edge sets its length to zero, also with Grid on and the edge off the grid. A focused
 /// flag moves by the Nudge value with Left and Right. The flags only set lengths; Options ›
 /// Pre/Post-Roll turns them on.
@@ -212,8 +210,7 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
             && let Some(p) = resp.interact_pointer_pos()
         {
             // On (or within its grab width of) the selection edge, a flag lands on the edge, also
-            // off the grid in Grid mode: dragging it to the In or Out point sets zero (Pro Tools
-            // Reference Guide, "Setting Pre- and Post-Roll in a Playlist"). Elsewhere it snaps to
+            // off the grid in Grid mode: dragging it to the In or Out point sets zero. Elsewhere it snaps to
             // the grid in Grid mode. Playback never starts before zero, so a pre-roll flag dragged
             // past it stops there.
             let edge = if outward < 0.0 { sel.start } else { sel.end };
