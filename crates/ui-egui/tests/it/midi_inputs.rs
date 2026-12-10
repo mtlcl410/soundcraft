@@ -619,3 +619,32 @@ fn enter_on_a_focused_key_step_enters_as_a_click_does() {
     let pitches: Vec<u64> = notes["notes"].as_array().unwrap().iter().filter_map(|n| n["pitch"].as_u64()).collect();
     assert_eq!(pitches, [62, 64], "{notes}");
 }
+
+/// Tab alone, from the start of the window, reaches the keyboard: the keys are one Tab stop (the
+/// key that stops is C3), and from there the arrows move between keys and Space plays one.
+#[test]
+fn tab_from_the_window_start_reaches_a_key_that_then_plays() {
+    let mut h = keyboard_harness();
+    let key_focused = |h: &Harness<'_, SoundApp>| {
+        h.query_by(|n: &egui_kittest::kittest::AccessKitNode<'_>| n.is_focused() && n.role() == Role::Button && n.label().is_some_and(|l| l == "C3"))
+            .is_some()
+    };
+    let mut tabs = 0;
+    while !key_focused(&h) {
+        assert!(tabs < 100, "Tab did not reach the keyboard in {tabs} presses");
+        h.key_press(Key::Tab);
+        h.run_steps(3);
+        tabs += 1;
+    }
+    press(&mut h, Key::ArrowRight);
+    assert!(h.get_by_role_and_label(Role::Button, "C#3").is_focused(), "the right arrow moves to the next key");
+    press(&mut h, Key::ArrowLeft);
+    assert!(h.get_by_role_and_label(Role::Button, "C3").is_focused(), "the left arrow back");
+    h.event(Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(sent(&h), (1, Some((0x90, 60, 100))), "Space plays the key Tab reached");
+    h.event(Event::Key { key: Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(sent(&h), (2, Some((0x80, 60, 0))));
+    assert!(!h.state().engine.transport.playing, "Space on a key does not start the transport");
+}
