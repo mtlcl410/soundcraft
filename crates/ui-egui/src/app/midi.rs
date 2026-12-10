@@ -23,6 +23,14 @@ pub(crate) struct MidiPreview {
     devices: Vec<String>,
     /// The loop went round at least once (a loop pass then covers the whole loop).
     wrapped: bool,
+    /// The audio engine's playhead at the last frame, and how often it went back round the loop
+    /// in this pass: the clip drawn follows it, as the playhead drawn does.
+    render_at: Samples,
+    render_rounds: u32,
+    /// The rounds the take says the player heard go round ([`MidiTakeEvent::WRAP`]). They come an
+    /// output latency after the render went round: in between, the round the take is in is
+    /// still playing to the end of the loop.
+    heard_rounds: u32,
     /// Times the take was read from its start, and entries of the take read in all: for tests.
     #[cfg(test)]
     built: u32,
@@ -193,6 +201,8 @@ impl SoundApp {
                     })
                     .collect(),
                 devices: feed.map(|f| feed_devices(f)).unwrap_or_default(),
+                render_at: live.render_at,
+                render_rounds: live.render_rounds,
                 #[cfg(test)]
                 built: live.built + 1,
                 #[cfg(test)]
@@ -203,13 +213,27 @@ impl SoundApp {
         live.start = range.start;
         let arrived = self.midi_take.get(live.taken..).map(take_events).unwrap_or_default();
         live.taken = self.midi_take.len();
+        let heard = arrived.iter().filter(|e| e.status == MidiTakeEvent::WRAP).count();
+        live.heard_rounds = live.heard_rounds.saturating_add(u32::try_from(heard).unwrap_or(u32::MAX));
+        // In a loop pass the playhead only goes back when it goes round.
+        if matches!(pass, MidiPass::Loop { .. }) && now < live.render_at {
+            live.render_rounds = live.render_rounds.saturating_add(1);
+        }
+        live.render_at = now;
+        // The render went round and the player has not heard it yet (a large output buffer):
+        // the clip already covers the loop, as the playhead drawn went round, and the keys down
+        // are held to the end of the round the take is in, not ended at a playhead in the next.
+        let ahead = live.render_rounds > live.heard_rounds;
         #[cfg(test)]
         {
             live.read += arrived.len();
         }
         // Entries this thread already lost (the take was cut at the cap, or the audio thread
         // could not hand them over) leave the round of the stop unknown, as at Stop.
-        let held_pass = pass_with_known_stop(pass, self.midi_take_lost);
+        let held_pass = match pass {
+            MidiPass::Loop { marked, .. } if ahead => MidiPass::Loop { stopped: None, marked },
+            pass => pass_with_known_stop(pass, self.midi_take_lost),
+        };
         for t in &mut live.tracks {
             if !arrived.is_empty() {
                 t.take.read(s, &MidiInput::of(&t.route), &arrived, &live.devices);
@@ -217,11 +241,12 @@ impl SoundApp {
             t.held = t.take.held(s, held_pass);
         }
         live.wrapped = live.tracks.iter().any(|t| t.take.went_round());
-        // A loop pass covers the whole loop once it went round; until then the clip runs from
+        // A loop pass covers the whole loop once it went round (the render playhead the Edit
+        // window draws, or the take); until then the clip runs from
         // where the pass started recording (a punch-in while a loop plays starts inside the
         // loop) to the playhead. A punch-in while playing starts an output latency before the
         // press: what was played just after it is stamped there, and the take keeps it.
-        live.shown = if live.wrapped {
+        live.shown = if live.wrapped || ahead {
             range
         } else {
             let end = now.clamp(range.start, range.end);
@@ -488,6 +513,36 @@ mod tests {
         let seq = preview(&app, all);
         let playhead_tick = app.engine.session().tempo.samples_to_ticks(now, app.engine.session().sample_rate);
         assert_eq!(notes(&seq), [(60, 0, playhead_tick), (60, 960, 3840 - 960)]);
+    }
+
+    #[test]
+    fn a_loop_pass_keeps_its_clip_while_the_player_has_not_heard_the_loop_go_round() {
+        let (mut app, all, _) = midi_recording_app();
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 0, "end": 96_000})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        app.handle_transport(1.0);
+        // A key held from 40 000 (1600 ticks).
+        app.midi_take.push(key(40_000, 0, 0x90, 60));
+        app.update_midi_preview();
+        assert_eq!(app.midi_preview.shown, Range::new(0, 48_000));
+        // The audio engine's playhead went round; the player, an output latency behind, has
+        // not heard it yet, so the take has no mark of it.
+        app.handle_transport(1.0);
+        assert_eq!(app.position(), 0);
+        app.update_midi_preview();
+        assert_eq!(app.midi_preview.shown, Range::new(0, 96_000), "the clip stays, over the loop");
+        assert_eq!(notes(&preview(&app, all)), [(60, 1600, 3840 - 1600)], "the key is held to the end of the round heard");
+        // The mark arrives: as in a_loop_record_pass_shows_every_round_on_the_loop_and_ends_held_keys_at_the_playhead.
+        app.midi_take.push(RecordedMidi { at: 96_000, port: u8::MAX, status: RecordedMidi::WRAP, data1: 0, data2: 0 });
+        app.handle_transport(0.25);
+        app.update_midi_preview();
+        let now = app.position();
+        let playhead_tick = app.engine.session().tempo.samples_to_ticks(now, app.engine.session().sample_rate);
+        assert_eq!(app.midi_preview.shown, Range::new(0, 96_000));
+        assert_eq!(notes(&preview(&app, all)), [(60, 0, playhead_tick), (60, 1600, 3840 - 1600)]);
     }
 
     #[test]

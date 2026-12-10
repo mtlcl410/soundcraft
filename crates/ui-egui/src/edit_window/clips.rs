@@ -311,7 +311,8 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 
 /// The notes in `notes` (in any order), placed from `span.start` and cut off at its end, across
 /// `body_r` from the lowest pitch to the highest. Only those in the painter's clip rectangle are
-/// drawn.
+/// drawn: a note is placed on the timeline only when its ticks reach into the ticks in view, so a
+/// long take scrolled mostly out of view costs no tempo-map lookups for the notes out of view.
 fn draw_midi_notes(
     canvas: crate::waveform::Canvas<'_>,
     body_r: Rect,
@@ -327,7 +328,8 @@ fn draw_midi_notes(
     let (lo, hi) = if lo > hi { (48, 72) } else { (lo.saturating_sub(2), hi.saturating_add(2)) };
     let range = f32::from(hi.saturating_sub(lo).max(1));
     let base = s.tempo.samples_to_ticks(span.start, s.sample_rate);
-    for n in all() {
+    let (from, to) = ticks_in_view(s, tl, vis, base);
+    for n in all().filter(|n| n.start < to && n.start.saturating_add(n.length) > from) {
         let a = s.tempo.tick_to_samples(base + n.start, s.sample_rate);
         let b = s.tempo.tick_to_samples(base + n.start + n.length, s.sample_rate).min(span.end);
         let nx0 = x_of(s, tl, a);
@@ -348,6 +350,13 @@ fn draw_midi_notes(
             if selected { Color32::from_rgb(16, 16, 16) } else { vcol },
         );
     }
+}
+
+/// The ticks from `base` that `vis` shows, a few pixels wider on each side: a note drawn at least
+/// 2 px wide, and the rounding between ticks and pixels, may reach into view from outside it.
+fn ticks_in_view(s: &Session, tl: Rect, vis: Rect, base: i64) -> (i64, i64) {
+    let tick = |x: f32| s.tempo.samples_to_ticks(sample_at(s, tl, x), s.sample_rate) - base;
+    (tick(vis.min.x - 3.0).saturating_sub(1), tick(vis.max.x + 1.0).saturating_add(1))
 }
 
 /// The waveform of the clip this one crossfades with, drawn over the overlap.
@@ -663,4 +672,36 @@ fn crossfade_partner<'a>(track: &'a Track, clip: &Clip) -> Option<&'a Clip> {
         p.clips.get(i).is_some_and(|c| c.id == clip.id).then_some((p, i))
     })?;
     p.clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rect, Session, pos2, ticks_in_view, x_of};
+
+    /// Every note the pixel check draws passes the tick check first, and notes well out of view
+    /// on either side are not placed on the timeline at all.
+    #[test]
+    fn the_tick_check_keeps_every_note_in_view_and_skips_those_out_of_it() {
+        let mut s = Session::default();
+        s.edit.zoom.scroll = 96_000;
+        s.edit.zoom.samples_per_px = 100.0;
+        let tl = Rect::from_min_max(pos2(100.0, 0.0), pos2(900.0, 50.0));
+        let vis = Rect::from_min_max(pos2(300.0, 0.0), pos2(700.0, 50.0));
+        let span_start = 24_000;
+        let base = s.tempo.samples_to_ticks(span_start, s.sample_rate);
+        let (from, to) = ticks_in_view(&s, tl, vis, base);
+        let mut kept = 0;
+        for start in (0..20_000).step_by(7) {
+            for length in [1, 5, 40, 480] {
+                let a = s.tempo.tick_to_samples(base + start, s.sample_rate);
+                let b = s.tempo.tick_to_samples(base + start + length, s.sample_rate);
+                let (nx0, nx1) = (x_of(&s, tl, a), x_of(&s, tl, b).max(x_of(&s, tl, a) + 2.0));
+                let drawn = !(nx1 < vis.min.x || nx0 > vis.max.x);
+                let placed = start < to && start + length > from;
+                assert!(!drawn || placed, "note at tick {start}, {length} long, is in view but skipped ({from}..{to})");
+                kept += usize::from(placed);
+            }
+        }
+        assert!(kept > 0 && kept < 20_000 / 7 * 4 / 2, "the tick check skips most notes out of view: kept {kept}");
+    }
 }
