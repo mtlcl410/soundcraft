@@ -14,10 +14,8 @@
 //!   the process and logs why, once per connection; the callback finds it marked closed.
 //!
 //! A port whose handle could not be closed is marked ([`Port::is_stuck`]): opening it again in
-//! this process would look connected and deliver nothing. A connection the system closes by itself
-//! (`MIM_CLOSE` before it is closed here, when its device goes away) says so
-//! ([`Input::closed_by_system`]), so that a scan that missed the device going away can open it
-//! again. That notice is not the one closing waits for.
+//! this process would look connected and deliver nothing. Only a `MIM_CLOSE` that comes while
+//! the connection is being closed counts as the driver's last callback.
 //!
 //! SysEx is optional (`Input::open`'s `sysex`). When it is on, four 1 KiB buffers are queued and
 //! a message is passed on in pieces, one per buffer the driver gives back (the first begins with

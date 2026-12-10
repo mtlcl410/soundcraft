@@ -750,26 +750,6 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
     }
 }
 
-/// Retire the connections in `open` that the system closed by itself (`lost`: on Windows, the
-/// callback got `MIM_CLOSE` before SoundCraft closed it), as [`retire`] does for a port that went
-/// away: what they held is released. Their ports leave `seen`, so that a port that went away and
-/// came back between two scans, still listed as it was, is opened again as an added one (on
-/// Windows with every other input, [`close_all_for_new`]) instead of keeping a connection that
-/// delivers nothing. Returns their names.
-#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn retire_lost<C>(open: &mut Vec<(String, String, Gate, C)>, seen: &mut Vec<String>, lost: impl Fn(&C) -> bool, feed: &MidiFeed) -> Vec<String> {
-    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(open).into_iter().partition(|(.., c)| lost(c));
-    *open = keep;
-    let mut names = Vec::new();
-    for (id, name, gate, connection) in gone {
-        feed.close_port(&gate, feed.ports().assign(&name));
-        drop(connection);
-        seen.retain(|s| *s != id);
-        names.push(name);
-    }
-    names
-}
-
 /// Before a scan opens a port that the scan before did not list (plugged in, or back after it
 /// went away), on a system where such a port is heard only once the process has no input
 /// connection left open (`sys::REOPEN_ALL_FOR_NEW`): close every connection, so that the ones
@@ -923,9 +903,6 @@ mod backend {
             // come. What the new connection sends is stamped after this and is kept. Dropping
             // the old connection closes it before the port is opened again (on Windows that
             // matters: a new handle to a port hears nothing while an old one is open).
-            for name in super::retire_lost(&mut self.open, &mut self.seen, sys::is_lost, feed) {
-                log::info!("MIDI input {name}: the system closed its connection; it is opened again when it is listed");
-            }
             super::retire(&mut self.open, &listed, disabled, feed);
             if sys::REOPEN_ALL_FOR_NEW {
                 let wanted = |i: usize| names.get(i).is_some_and(|n| !disabled.contains(n)) && found.get(i).is_some_and(|p| !sys::is_stuck(p));
@@ -1012,11 +989,6 @@ mod backend {
             false
         }
 
-        /// midir does not say when the system closed a connection.
-        pub(super) fn is_lost(_connection: &Connection) -> bool {
-            false
-        }
-
         pub(super) fn connect(port: &Port, mut on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
             let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
             // Clock, SysEx and active sensing are not used; do not wake up for them.
@@ -1060,11 +1032,6 @@ mod backend {
 
         pub(super) fn is_stuck(port: &Port) -> bool {
             port.port.is_stuck()
-        }
-
-        /// The system closed the connection: its device went away, maybe between two scans.
-        pub(super) fn is_lost(connection: &Connection) -> bool {
-            connection.closed_by_system()
         }
 
         pub(super) fn connect(port: &Port, on_message: impl FnMut(&[u8]) + Send + 'static) -> Result<Connection, String> {
@@ -1301,34 +1268,6 @@ mod tests {
         // Nothing open: nothing to close (the first scan).
         let mut none: Vec<(String, String, Gate, ())> = Vec::new();
         assert!(!close_all_for_new(&mut none, &[], &listed, |_| true));
-    }
-
-    #[test]
-    fn a_connection_the_system_closed_is_retired_and_its_port_counts_as_new() {
-        let feed = MidiFeed::default();
-        let (kb, syn) = (feed.ports().assign("KB"), feed.ports().assign("SYN"));
-        let id = |a: &str, b: &str| (a.to_string(), b.to_string());
-        // KB went away and came back between two scans: the list looks the same, but the system
-        // closed KB's connection (the connection is `true` here).
-        let mut open = vec![
-            ("kb-path".to_string(), "KB".to_string(), Arc::new(AtomicBool::new(true)), true),
-            ("syn-path".to_string(), "SYN".to_string(), Arc::new(AtomicBool::new(true)), false),
-        ];
-        let kb_gate = Arc::clone(&open[0].2);
-        let mut seen = vec!["kb-path".to_string(), "syn-path".to_string()];
-        assert_eq!(retire_lost(&mut open, &mut seen, |lost| *lost, &feed), ["KB"]);
-        assert_eq!(open.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["syn-path"]);
-        assert!(!kb_gate.load(Ordering::Acquire), "the dead connection delivers nothing more");
-        assert_eq!(feed.take_lost(), midi_port_bit(kb), "what KB held is released; SYN ({syn}) keeps its notes");
-        assert_eq!(seen, ["syn-path"]);
-        // The scan then treats KB as added: every input is closed and opened again with it.
-        let listed = [id("kb-path", "KB"), id("syn-path", "SYN")];
-        assert!(close_all_for_new(&mut open, &seen, &listed, |_| true));
-        // Nothing closed by the system: nothing changes.
-        let mut open = vec![("syn-path".to_string(), "SYN".to_string(), Arc::new(AtomicBool::new(true)), false)];
-        let mut seen = vec!["syn-path".to_string()];
-        assert!(retire_lost(&mut open, &mut seen, |lost| *lost, &feed).is_empty());
-        assert_eq!((open.len(), seen.len()), (1, 1));
     }
 
     #[test]
