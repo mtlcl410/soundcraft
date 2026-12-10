@@ -151,8 +151,9 @@ fn roll_flag(x: f32, row: Rect, outward: f32, fill: Color32) -> [Shape; 2] {
 /// selection, the post-roll flag where it stops after the end. Dragging a flag sets its length,
 /// snapping in Grid mode; Alt-dragging sets both lengths to the dragged one (Pro Tools Reference
 /// Guide, "Dragging Pre- and Post-Roll Flags in the Timebase Ruler"). A flag dragged onto the
-/// selection edge sets its length to zero. The flags only set lengths; Options › Pre/Post-Roll turns
-/// them on.
+/// selection edge sets its length to zero, also with Grid on and the edge off the grid. A focused
+/// flag moves by the Nudge value with Left and Right. The flags only set lengths; Options ›
+/// Pre/Post-Roll turns them on.
 fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect) {
     let t = Tokens::current();
     let sel = s.edit.selection;
@@ -170,8 +171,9 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
     for (command, label, at, outward) in flags {
         let x = x_of(s, tl, at);
         let id = ui.scope_id().with(("roll_flag", command));
-        // A flag out of view takes no clicks, unless it is being dragged there.
-        if !tl.x_range().contains(x) && !ui.ctx().is_being_dragged(id) {
+        // A flag out of view takes no clicks, unless it is being dragged there or keeps the
+        // keyboard focus after the arrow keys moved it out.
+        if !tl.x_range().contains(x) && !ui.ctx().is_being_dragged(id) && !ui.memory(|m| m.has_focus(id)) {
             continue;
         }
         painter.extend(roll_flag(x, row, outward, colour));
@@ -190,12 +192,32 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         let resp = resp
             .on_hover_text(crate::localization::text("Drag to set the length. Alt-drag sets pre- and post-roll to the same length."))
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        // A focused flag moves by the Nudge value with Left and Right, which egui would otherwise
+        // spend on moving the focus.
+        if resp.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let dir = ui.input_mut(|i| {
+                i64::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                    - i64::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+            });
+            if dir != 0 {
+                let step = s.edit.nudge.step_samples(at, s.sample_rate, &s.tempo, s.frame_rate);
+                let to = at.saturating_add(step.saturating_mul(dir));
+                let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
+                let _ = app.run(command, json!({"length": length}));
+            }
+        }
         // The release counts too: a quick drag whose last move comes with the release still lands there.
         if (resp.dragged() || resp.drag_stopped())
             && let Some(p) = resp.interact_pointer_pos()
         {
-            // Playback never starts before zero, so a pre-roll flag dragged past it stops there.
-            let to = snap(s, sample_at(s, tl, p.x));
+            // On (or within its grab width of) the selection edge, a flag lands on the edge, also
+            // off the grid in Grid mode: dragging it to the In or Out point sets zero (Pro Tools
+            // Reference Guide, "Setting Pre- and Post-Roll in a Playlist"). Elsewhere it snaps to
+            // the grid in Grid mode. Playback never starts before zero, so a pre-roll flag dragged
+            // past it stops there.
+            let edge = if outward < 0.0 { sel.start } else { sel.end };
+            let to = if (p.x - x_of(s, tl, edge)).abs() <= 5.0 { edge } else { snap(s, sample_at(s, tl, p.x)) };
             let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
             // An Alt-drag: Alt held now, or at the press that started the drag (kept for the rest
             // of it). A gesture injected through the control port carries its modifiers on its

@@ -514,6 +514,22 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
     }
 }
 
+/// Pre- and post-roll are transport settings, set with no undo entry of their own, so Undo and
+/// Redo of an earlier edit keep the current lengths and on/off state instead of the snapshot's.
+#[test]
+fn undo_leaves_the_pre_and_post_roll_alone() {
+    let (mut e, t, _) = engine("slip");
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    run(&mut e, "options.pre_roll", json!({"length": 7000}));
+    run(&mut e, "options.post_roll", json!({"length": 9000}));
+    run(&mut e, "options.pre_post_roll", json!({"value": true}));
+    for step in [Engine::undo, Engine::redo] {
+        assert!(step(&mut e));
+        let ed = &e.session().edit;
+        assert_eq!((ed.pre_roll, ed.post_roll, ed.pre_post_roll), (7000, 9000, true));
+    }
+}
+
 #[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
