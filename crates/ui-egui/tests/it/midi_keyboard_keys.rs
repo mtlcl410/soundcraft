@@ -1,5 +1,5 @@
-//! Window › MIDI Keyboard plays notes from the computer keyboard (#1209, Pro Tools Reference Guide
-//! p.827–828): A plays C and T plays F#/Gb, Z/X move the octave and C/V the velocity. While its
+//! Window › MIDI Keyboard plays notes from the computer keyboard (#1209):
+//! A plays C and T plays F#/Gb, Z/X move the octave and C/V the velocity. While its
 //! Computer Keyboard switch is on and one of its keys has the keyboard focus, those keys play
 //! instead of running shortcuts; a note ends when its key comes up, when the switch goes off, when
 //! the window closes, when the keys lose the focus and when the app loses focus.
@@ -127,8 +127,8 @@ fn z_and_x_move_the_octave_and_c_and_v_the_velocity() {
     assert_eq!(last(&h).2, 0, "the lowest octave starts at C-2");
 }
 
-/// The window takes the keys only while one of its keys has the keyboard focus, as Pro Tools'
-/// does while it has the focus: open beside the other windows, the letters run their shortcuts.
+/// The window takes the keys only while one of its keys has the keyboard focus: open
+/// beside the other windows, the letters run their shortcuts.
 /// Escape (or a click elsewhere) gives them back; so does the switch.
 #[test]
 fn computer_keys_play_only_while_the_window_has_the_keyboard_focus() {
@@ -232,7 +232,7 @@ fn held_keys_end_when_switched_off_when_the_window_closes_and_when_focus_is_lost
 }
 
 /// Outside a record pass the keys step-enter, as a click does; keys held together are a chord at
-/// one position, and the insertion point moves on when the last one comes up (p.1435).
+/// one position, and the insertion point moves on when the last one comes up.
 #[test]
 fn computer_keys_step_enter_chords_outside_a_record_pass() {
     let mut h = harness();
