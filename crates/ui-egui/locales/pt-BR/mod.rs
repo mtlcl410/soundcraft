@@ -1556,9 +1556,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Nothing was recorded: the record-enabled tracks received no input" => {
             "Nada foi gravado: as faixas habilitadas para gravação não receberam entrada"
         }
-        "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
-            "Parte da entrada MIDI foi perdida durante o take: ele está incompleto, e as notas que estavam pressionadas terminam nesse ponto"
+        "MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there" => {
+            "A entrada MIDI “{device}” foi perdida durante o take: ele está incompleto, e só as notas pressionadas nessa entrada terminam nesse ponto"
         }
+        "Some MIDI input was lost during the take: it is incomplete" => "Parte da entrada MIDI foi perdida durante o take: ele está incompleto",
         "The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take" => {
             "O mecanismo de áudio não respondeu quando a passagem terminou: as últimas notas MIDI tocadas podem estar faltando no take"
         }

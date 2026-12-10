@@ -1251,7 +1251,9 @@ automation	trim	微调
 	Loop Length	循环长度
 	Loop Until End of Session or Next Clip	循环至会话结束或下一个片段
 	MIDI input	MIDI 输入
-	MIDI input was dropped during the take: it is incomplete, and notes held at that point end there	录音过程中 MIDI 输入中断：该次录音不完整，当时按住的音符会在中断处结束
+	MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there	录音过程中 MIDI 输入“{device}”中断：该次录音不完整，只有在该输入上按住的音符会在中断处结束
+	Some MIDI input was lost during the take: it is incomplete	录音过程中部分 MIDI 输入丢失：该次录音不完整
+	The audio engine did not answer when the pass ended: the last MIDI notes played may be missing from the take	录音结束时音频引擎没有回应：最后弹奏的 MIDI 音符可能未录进该次录音
 	Meter denominator	拍号分母
 	Meter numerator	拍号分子
 	No MIDI input device found	未找到 MIDI 输入设备

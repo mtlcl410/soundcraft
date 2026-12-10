@@ -354,9 +354,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI Beat Clock" => "MIDI Beat Clock",
         "MIDI input" => "Entrada MIDI",
         "MIDI Input Monitoring Follows Selected Track" => "La monitorización de entrada MIDI sigue a la pista seleccionada",
-        "MIDI input was dropped during the take: it is incomplete, and notes held at that point end there" => {
-            "Se ha perdido entrada MIDI durante la toma: está incompleta y las notas sostenidas en ese momento terminan ahí"
+        "MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there" => {
+            "Se ha perdido la entrada MIDI “{device}” durante la toma: está incompleta y solo las notas sostenidas en esa entrada terminan ahí"
         }
+        "Some MIDI input was lost during the take: it is incomplete" => "Se ha perdido parte de la entrada MIDI durante la toma: está incompleta",
         "MIDI Merge Release Mode" => "Modo de liberación de la fusión MIDI",
         "MIDI Note 60" => "Nota MIDI 60",
         "MIDI Note Color Shows Velocity" => "El color de las notas MIDI muestra la velocidad",
