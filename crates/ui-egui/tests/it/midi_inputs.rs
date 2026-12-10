@@ -247,7 +247,7 @@ fn the_midi_keyboard_window_plays_the_key_held_down() {
         );
     h.run_steps(3);
     let keys = h.get_by_label("MIDI Keyboard keys").rect();
-    // The first white key (C3, note 48): half a key in from the left, low enough to miss the black keys.
+    // The first white key (C2, note 48): half a key in from the left, low enough to miss the black keys.
     let at = egui::pos2(keys.min.x + keys.width() / 28.0 / 2.0, keys.max.y - 5.0);
     let pointer = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     h.event(Event::PointerMoved(at));
@@ -255,7 +255,7 @@ fn the_midi_keyboard_window_plays_the_key_held_down() {
     h.run_steps(2);
     let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
     let last = last.expect("a note on arrived");
-    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x90, 48), "note on for C3");
+    assert_eq!((count, last.status & 0xF0, last.data1), (1, 0x90, 48), "note on for C2");
     assert!(last.data2 > 0, "with a velocity");
     h.event(pointer(false));
     h.run_steps(2);
@@ -308,8 +308,8 @@ fn the_midi_keyboard_window_counts_as_a_midi_source_for_recording() {
     assert!(h.state().ui.status.contains("no MIDI input device is connected"), "{}", h.state().ui.status);
 }
 
-/// Where C3, the first white key of the MIDI Keyboard window, is drawn.
-fn keyboard_c3(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
+/// Where C2 (note 48), the first white key of the MIDI Keyboard window, is drawn.
+fn keyboard_c2(h: &Harness<'_, SoundApp>) -> egui::Pos2 {
     let keys = h.get_by_label("MIDI Keyboard keys").rect();
     egui::pos2(keys.min.x + keys.width() / 28.0 / 2.0, keys.max.y - 5.0)
 }
@@ -334,7 +334,7 @@ fn a_click_within_one_pass_still_plays_the_key() {
             app,
         );
     h.run_steps(3);
-    let at = keyboard_c3(&h);
+    let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));
     h.run_steps(1);
     // `event` runs a pass per event: put both into the same pass.
@@ -345,7 +345,7 @@ fn a_click_within_one_pass_still_plays_the_key() {
     h.run_steps(2);
     let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
     let last = last.unwrap();
-    assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note on, then note off for C3");
+    assert_eq!((count, last.status & 0xF0, last.data1), (2, 0x80, 48), "note on, then note off for C2");
 }
 
 /// Quick clicks on a key, one on each pass, each sound: a click replaces (plays again) the note a
@@ -364,7 +364,7 @@ fn quick_clicks_on_consecutive_passes_each_play() {
             app,
         );
     h.run_steps(3);
-    let at = keyboard_c3(&h);
+    let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));
     h.run_steps(1);
     for _ in 0..4 {
@@ -374,7 +374,7 @@ fn quick_clicks_on_consecutive_passes_each_play() {
     h.run_steps(3);
     let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
     let last = last.unwrap();
-    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "four notes on and off for C3");
+    assert_eq!((count, last.status & 0xF0, last.data1), (8, 0x80, 48), "four notes on and off for C2");
 }
 
 /// A press held down on the pass after a quick click on the same key sounds a new note: it does
@@ -393,7 +393,7 @@ fn a_held_press_after_a_quick_click_plays_again() {
             app,
         );
     h.run_steps(3);
-    let at = keyboard_c3(&h);
+    let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));
     h.run_steps(1);
     // Three clicks: the first plays one note (on, off); the next two, each within one pass, are
@@ -408,7 +408,7 @@ fn a_held_press_after_a_quick_click_plays_again() {
     h.run_steps(3);
     let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
     let last = last.unwrap();
-    assert_eq!((count, last.status & 0xF0, last.data1), (7, 0x90, 48), "the held press is a new note on for C3");
+    assert_eq!((count, last.status & 0xF0, last.data1), (7, 0x90, 48), "the held press is a new note on for C2");
     h.event(pointer(at, false));
     h.run_steps(3);
     let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
@@ -429,7 +429,7 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     h.get_by_label("transport.record").click();
     h.run_steps(3);
     assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
-    let at = keyboard_c3(&h);
+    let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));
     h.event(pointer(at, true));
     h.run_steps(2);
@@ -460,7 +460,7 @@ fn a_device_called_midi_keyboard_is_not_the_midi_keyboard_window() {
             app,
         );
     h.run_steps(3);
-    let at = keyboard_c3(&h);
+    let at = keyboard_c2(&h);
     h.event(Event::PointerMoved(at));
     h.event(pointer(at, true));
     h.run_steps(2);
@@ -477,4 +477,145 @@ fn a_device_called_midi_keyboard_is_not_the_midi_keyboard_window() {
     assert!(!listens.accepts(window, 0), "a track on the device does not hear the window");
     h.event(pointer(at, false));
     h.run_steps(2);
+}
+
+/// The app with the MIDI Keyboard window open and no MIDI device.
+fn keyboard_harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    app.ui.show_midi_keyboard = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h
+}
+
+/// How many messages the window has sent, and the last one as (status, note, velocity).
+fn sent(h: &Harness<'_, SoundApp>) -> (u32, Option<(u8, u8, u8)>) {
+    let (count, last) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    (count, last.map(|m| (m.status & 0xF0, m.data1, m.data2)))
+}
+
+/// Only the primary button plays a key: holding the right (or middle) button on a key sends
+/// nothing, so a context click does not sound or record a note.
+#[test]
+fn only_the_primary_button_plays_a_key() {
+    let mut h = keyboard_harness();
+    let at = keyboard_c2(&h);
+    h.event(Event::PointerMoved(at));
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        h.event(Event::PointerButton { pos: at, button, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        assert_eq!(sent(&h).0, 0, "{button:?} held down plays nothing");
+        h.event(Event::PointerButton { pos: at, button, pressed: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        assert_eq!(sent(&h).0, 0, "{button:?} let go plays nothing");
+    }
+    h.event(pointer(at, true));
+    h.run_steps(2);
+    assert_eq!(sent(&h), (1, Some((0x90, 48, 100))), "the primary button still plays");
+    h.event(pointer(at, false));
+    h.run_steps(2);
+}
+
+/// `midi.keyboard_send` plays the MIDI Keyboard window without the GUI, through the same port as
+/// its keys, so the automation interface can do what the window does (AGENTS.md rule 14).
+#[test]
+fn the_keyboard_send_command_plays_the_window_without_the_gui() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), Vec::new()));
+    let send = |app: &mut SoundApp, p: serde_json::Value| app.run("midi.keyboard_send", p);
+    assert!(send(&mut app, serde_json::json!({"note": 60})).unwrap_err().contains("window.midi_keyboard"), "the window must be open");
+    app.run("window.midi_keyboard", serde_json::json!({"value": true})).unwrap();
+    let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+    let last = |feed: &soundcraft_playback::midi::MidiFeed| {
+        let (count, m) = feed.activity();
+        (count, m.map(|m| (m.status & 0xF0, m.data1, m.data2, feed.ports().name(m.port).map(str::to_owned))))
+    };
+    let port = Some(soundcraft_playback::midi::KEYBOARD_PORT.to_owned());
+    assert_eq!(send(&mut app, serde_json::json!({"note": 60})).unwrap(), serde_json::json!({"note": 60, "on": true, "velocity": 100}));
+    assert_eq!(last(&feed), (1, Some((0x90, 60, 100, port.clone()))), "note on, at the window's velocity, on its port");
+    send(&mut app, serde_json::json!({"note": 62, "velocity": 30})).unwrap();
+    assert_eq!(last(&feed), (2, Some((0x90, 62, 30, port.clone()))));
+    send(&mut app, serde_json::json!({"note": 60, "on": false})).unwrap();
+    assert_eq!(last(&feed), (3, Some((0x80, 60, 0, port.clone()))), "note off");
+    for bad in [serde_json::json!({}), serde_json::json!({"note": 128}), serde_json::json!({"note": 60, "velocity": 0})] {
+        assert!(send(&mut app, bad.clone()).is_err(), "{bad} is refused");
+    }
+    assert_eq!(feed.activity().0, 3, "nothing sent for a refused call");
+    // It is listed with the other commands (`engine.commands`), so a client can find it.
+    assert!(soundcraft_ui_egui::menus::UI_COMMANDS.iter().any(|c| c.0 == "midi.keyboard_send"));
+}
+
+/// Each key of the MIDI Keyboard window is a node named after its note, with its pressed state.
+/// One key is a tab stop; the arrows move the focus between keys, and Space or Enter plays the
+/// focused key while held (AGENTS.md rule 21).
+#[test]
+fn each_key_is_a_node_that_plays_from_the_keyboard() {
+    let mut h = keyboard_harness();
+    for name in ["C2", "C#2", "B5"] {
+        h.get_by_role_and_label(Role::Button, name);
+    }
+    h.get_by_role_and_label(Role::Button, "C3").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "C3").is_focused());
+    h.event(Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(sent(&h), (1, Some((0x90, 60, 100))), "Space held plays the focused key");
+    assert_eq!(h.get_by_role_and_label(Role::Button, "C3").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "shown as pressed");
+    assert!(!h.state().engine.transport.playing, "Space on a key does not start the transport");
+    h.event(Event::Key { key: Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(sent(&h), (2, Some((0x80, 60, 0))), "and lets go when Space comes up");
+    assert_eq!(h.get_by_role_and_label(Role::Button, "C3").accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    press(&mut h, Key::ArrowRight);
+    assert!(h.get_by_role_and_label(Role::Button, "C#3").is_focused(), "the right arrow moves to the next key");
+    press(&mut h, Key::ArrowLeft);
+    press(&mut h, Key::ArrowLeft);
+    assert!(h.get_by_role_and_label(Role::Button, "B2").is_focused(), "the left arrow to the one before");
+    // Enter pressed and let go within one pass still plays a short note.
+    h.input_mut().events.extend([
+        Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+    ]);
+    h.run_steps(1);
+    assert_eq!(sent(&h), (3, Some((0x90, 59, 100))));
+    h.run_steps(2);
+    assert_eq!(sent(&h), (4, Some((0x80, 59, 0))));
+    press(&mut h, Key::End);
+    assert!(h.get_by_role_and_label(Role::Button, "B5").is_focused(), "End moves to the last key");
+    press(&mut h, Key::Home);
+    assert!(h.get_by_role_and_label(Role::Button, "C2").is_focused(), "Home to the first");
+    assert!(!h.state().engine.transport.playing);
+}
+
+/// Outside a record pass, Enter on a focused key, or a screen reader's click on a key,
+/// step-enters its note into the selected clip and plays it, as a mouse click does. A screen
+/// reader can focus any key, not only the one Tab stops at.
+#[test]
+fn enter_on_a_focused_key_step_enters_as_a_click_does() {
+    let (mut h, synth, _) = recording_harness();
+    let clip = h.state_mut().run("midi.new_clip", serde_json::json!({"track": synth, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    h.state_mut().run("edit.select", serde_json::json!({"clips": [clip]})).unwrap();
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "D3").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
+    let pitches: Vec<u64> = notes["notes"].as_array().unwrap().iter().filter_map(|n| n["pitch"].as_u64()).collect();
+    assert_eq!(pitches, [62], "{notes}");
+    assert_eq!(sent(&h), (2, Some((0x80, 62, 0))), "Enter played D3 too");
+    h.get_by_role_and_label(Role::Button, "E3").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(sent(&h), (4, Some((0x80, 64, 0))), "a screen reader's click plays E3");
+    let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
+    let pitches: Vec<u64> = notes["notes"].as_array().unwrap().iter().filter_map(|n| n["pitch"].as_u64()).collect();
+    assert_eq!(pitches, [62, 64], "{notes}");
 }

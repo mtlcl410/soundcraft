@@ -280,12 +280,27 @@ fn event_list(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_event_list = open;
 }
 
-/// The lowest note of the MIDI Keyboard window (C3) and how many white keys it shows.
+/// The lowest note of the MIDI Keyboard window (48, C2; middle C, 60, is C3) and how many white
+/// keys it shows.
 const KEYBOARD_BASE: u8 = 48;
 const KEYBOARD_WHITES: usize = 28;
+/// The highest note of the window (four octaves up from [`KEYBOARD_BASE`]).
+const KEYBOARD_TOP: u8 = KEYBOARD_BASE + 47;
 
 fn is_black(note: u8) -> bool {
     matches!(note % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// Where `note` of the MIDI Keyboard window is drawn in `r`: a white key the full height, a black
+/// key over the white keys, between the white key below it and the one above.
+fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
+    let w = r.width() / KEYBOARD_WHITES as f32;
+    let whites_below = (KEYBOARD_BASE..note).filter(|n| !is_black(*n)).count() as f32;
+    if is_black(note) {
+        egui::Rect::from_min_size(egui::pos2(r.min.x + whites_below * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6))
+    } else {
+        egui::Rect::from_min_size(egui::pos2(r.min.x + whites_below * w, r.min.y), vec2(w - 1.0, r.height()))
+    }
 }
 
 /// The key of the MIDI Keyboard window under `pos`, drawn in `r`: a black key where one is (they
@@ -294,34 +309,42 @@ fn keyboard_key_at(r: egui::Rect, pos: egui::Pos2) -> Option<u8> {
     if !r.contains(pos) {
         return None;
     }
-    let w = r.width() / KEYBOARD_WHITES as f32;
-    let mut white = 0usize;
-    let mut found = None;
-    for note in KEYBOARD_BASE..KEYBOARD_BASE + 48 {
-        if is_black(note) {
-            let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + white as f32 * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6));
-            if kr.contains(pos) {
-                return Some(note);
-            }
-        } else {
-            let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + white as f32 * w, r.min.y), vec2(w - 1.0, r.height()));
-            if kr.contains(pos) {
-                found = Some(note);
-            }
-            white += 1;
-        }
-    }
-    found
+    let keys = KEYBOARD_BASE..=KEYBOARD_TOP;
+    keys.clone()
+        .find(|n| is_black(*n) && keyboard_key_rect(r, *n).contains(pos))
+        .or_else(|| keys.into_iter().find(|n| !is_black(*n) && keyboard_key_rect(r, *n).contains(pos)))
 }
 
 /// Play `bytes` from the MIDI Keyboard window through the live MIDI path, as a device of its own
 /// (#1752): record-enabled and monitored instruments play it, a record pass captures it, MIDI
 /// Thru and the input filter apply. Its port is [`KEYBOARD_PORT`], which no device port goes by.
+/// The window's keys and `midi.keyboard_send` both play through here.
 fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
     if let Some(m) = &app.midi_inputs {
         let feed = m.feed();
         feed.receive(feed.ports().assign(KEYBOARD_PORT), &bytes);
     }
+}
+
+/// `midi.keyboard_send`: play the MIDI Keyboard window without the GUI, as its keys do.
+/// `{"note": 0..=127}` sends a note on at the window's velocity (100, or `"velocity"` 1..=127),
+/// and `"on": false` its note off. The window must be open, as it is the MIDI input that plays
+/// (`window.midi_keyboard`); closing it ends the notes still held.
+pub fn midi_keyboard_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    let note = p.get("note").and_then(Value::as_u64).filter(|n| *n <= 127).ok_or("`note` must be a MIDI note number, 0 to 127")? as u8;
+    let on = p.get("on").and_then(Value::as_bool).unwrap_or(true);
+    let velocity = match p.get("velocity") {
+        None => 100,
+        Some(v) => v.as_u64().filter(|v| (1..=127).contains(v)).ok_or("`velocity` must be 1 to 127")? as u8,
+    };
+    if !app.ui.show_midi_keyboard {
+        return Err("the MIDI Keyboard window is closed; open it first with `window.midi_keyboard`".into());
+    }
+    if app.midi_inputs.is_none() {
+        return Err("MIDI input is not available".into());
+    }
+    keyboard_send(app, if on { [0x90, note, velocity] } else { [0x80, note, 0] });
+    Ok(json!({"note": note, "on": on, "velocity": if on { velocity } else { 0 }}))
 }
 
 /// The port the MIDI Keyboard window plays through: an id no device port goes by, shown as the
@@ -332,6 +355,14 @@ pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 fn keyboard_held_id() -> egui::Id {
     egui::Id::unique("midi-keyboard-held")
 }
+
+/// The widget of `note` in the MIDI Keyboard window, for its accessibility node and focus.
+fn keyboard_key_id(note: u8) -> egui::Id {
+    keyboard_held_id().with(("key", note))
+}
+
+/// The keys keep the arrows (and Home and End) while focused: they move between keys.
+const KEYBOARD_ARROWS: egui::EventFilter = egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: false, escape: false };
 
 /// Let go of the key held down in the MIDI Keyboard window, if any. A tick while the window is
 /// hidden runs no UI pass that would see the button come up, so the note ends here instead.
@@ -350,40 +381,70 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     let quick_id = held_id.with("quick");
     let kept = ctx.data(|d| d.get_temp::<bool>(quick_id)).unwrap_or(false);
     let mut quick = false;
+    // The key that takes the keyboard focus: the window is one tab stop, the arrows move between keys.
+    let current_id = held_id.with("current");
+    let mut current: u8 = ctx.data(|d| d.get_temp(current_id)).unwrap_or(60);
     win(ctx, &mut open, "MIDI Keyboard", vec2(640.0, 110.0), |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::click_and_drag());
+        // Clicks and drags only: the keys below take the keyboard focus, one at a time.
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(400.0), 80.0), Sense::CLICK | Sense::DRAG);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localization::text("MIDI Keyboard keys")));
-        let w = r.width() / KEYBOARD_WHITES as f32;
-        let mut wi = 0;
-        for p in KEYBOARD_BASE..KEYBOARD_BASE + 48 {
-            if !is_black(p) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w, r.min.y), vec2(w - 1.0, r.height()));
-                let fill = if held == Some(p) { Color32::from_rgb(170, 200, 235) } else { Color32::from_rgb(235, 235, 235) };
-                ui.painter().rect_filled(kr, 2.0, fill);
-                wi += 1;
-            }
-        }
-        wi = 0;
-        for p in KEYBOARD_BASE..KEYBOARD_BASE + 48 {
-            if is_black(p) {
-                let kr = egui::Rect::from_min_size(egui::pos2(r.min.x + wi as f32 * w - w * 0.3, r.min.y), vec2(w * 0.6, r.height() * 0.6));
-                let fill = if held == Some(p) { Color32::from_rgb(60, 90, 130) } else { Color32::from_rgb(20, 20, 20) };
-                ui.painter().rect_filled(kr, 2.0, fill);
+        // The focused key: the arrows move to the next or previous key, Home and End to the ends.
+        let focused = (KEYBOARD_BASE..=KEYBOARD_TOP).find(|n| ui.memory(|m| m.has_focus(keyboard_key_id(*n))));
+        if let Some(f) = focused {
+            let next = ui.input(|i| {
+                if i.key_pressed(egui::Key::Home) {
+                    KEYBOARD_BASE
+                } else if i.key_pressed(egui::Key::End) {
+                    KEYBOARD_TOP
+                } else if i.key_pressed(egui::Key::ArrowRight) {
+                    f.saturating_add(1).min(KEYBOARD_TOP)
+                } else if i.key_pressed(egui::Key::ArrowLeft) {
+                    f.saturating_sub(1).max(KEYBOARD_BASE)
+                } else {
+                    f
+                }
+            });
+            current = next;
+            if next == f {
+                ui.memory_mut(|m| m.set_focus_lock_filter(keyboard_key_id(f), KEYBOARD_ARROWS));
             } else {
-                wi += 1;
+                ui.memory_mut(|m| m.request_focus_with_filter(keyboard_key_id(next), KEYBOARD_ARROWS));
             }
         }
+        // Space or Enter on the focused key plays it while held; a press and release within one
+        // pass is a quick click. Auto-repeats are not new presses.
+        let play_keys = |k: &egui::Key| matches!(k, egui::Key::Space | egui::Key::Enter);
+        let typed = focused.is_some()
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key, pressed: true, repeat: false, .. } if play_keys(key))));
+        let typed_down = focused.is_some() && ui.input(|i| i.key_down(egui::Key::Space) || i.key_down(egui::Key::Enter));
         // Play: note on while a key is held (sliding to another key moves the note), note off when
-        // it is let go.
+        // it is let go. Only the primary button plays, so a context click sounds nothing.
         let under = resp.interact_pointer_pos().and_then(|q| keyboard_key_at(r, q));
-        let down = resp.is_pointer_button_down_on();
-        let mut now = if down { under } else { None };
+        let down = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        let clicked = resp.clicked();
+        // A screen reader's click on a key plays it as a quick click.
+        let reader_click = (KEYBOARD_BASE..=KEYBOARD_TOP)
+            .find(|n| ui.input(|i| i.has_accesskit_action_request(keyboard_key_id(*n), egui::accesskit::Action::Click)));
+        let mut now = if down {
+            under
+        } else if typed_down {
+            focused
+        } else {
+            None
+        };
         // A press and release within one pass (a quick click on a slow frame) is a click with the
         // button already up: play the key until the next pass lets it go. A quick click or a
         // press on the next pass replaces the kept note (or plays the same key again).
-        if now.is_none() && (held.is_none() || kept) && resp.clicked() {
-            now = under;
-            quick = now.is_some();
+        let activated = if clicked {
+            under
+        } else if typed {
+            focused
+        } else {
+            reader_click
+        };
+        if now.is_none() && (held.is_none() || kept) && activated.is_some() {
+            now = activated;
+            quick = true;
             ui.ctx().request_repaint();
         }
         if now != held || (kept && now.is_some()) {
@@ -395,11 +456,42 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
             }
             held = now;
         }
+        // A key played with the mouse is where the keyboard focus lands next.
+        if let Some(n) = held.filter(|_| down || clicked) {
+            current = n;
+        }
+        for black in [false, true] {
+            for p in (KEYBOARD_BASE..=KEYBOARD_TOP).filter(|p| is_black(*p) == black) {
+                let fill = match (black, held == Some(p)) {
+                    (false, false) => Color32::from_rgb(235, 235, 235),
+                    (false, true) => Color32::from_rgb(170, 200, 235),
+                    (true, false) => Color32::from_rgb(20, 20, 20),
+                    (true, true) => Color32::from_rgb(60, 90, 130),
+                };
+                ui.painter().rect_filled(keyboard_key_rect(r, p), 2.0, fill);
+            }
+        }
+        // Each key is a node named after its note, pressed while it sounds. Only the current key
+        // is focusable, so Tab stops once at the keys; the pointer still goes to the area above.
+        for p in KEYBOARD_BASE..=KEYBOARD_TOP {
+            let id = keyboard_key_id(p);
+            let sense = if p == current || focused == Some(p) { Sense::FOCUSABLE } else { Sense::hover() };
+            let key = ui.interact(keyboard_key_rect(r, p), id, sense);
+            key.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, held == Some(p), soundcraft_midi::note_name(p)));
+            ui.ctx().accesskit_node_builder(id, |node| node.add_action(egui::accesskit::Action::Click));
+            // A screen reader may focus any key: it takes the focus as the arrows would.
+            if sense == Sense::hover() && ui.input(|i| i.has_accesskit_action_request(id, egui::accesskit::Action::Focus)) {
+                ui.memory_mut(|m| m.request_focus_with_filter(id, KEYBOARD_ARROWS));
+                current = p;
+            }
+            if key.has_focus() {
+                ui.painter().rect_stroke(keyboard_key_rect(r, p).shrink(1.0), 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            }
+        }
         // Step input: add the note at the insertion point (relative to the clip) and advance. Not
         // during a record pass: that records what is played, and must not jump to the next step.
-        if resp.clicked()
-            && !app.engine.transport.recording
-            && let Some(p) = under
+        if !app.engine.transport.recording
+            && let Some(p) = activated
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
             let s = app.engine.session();
@@ -424,6 +516,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(held_id, held);
         d.insert_temp(quick_id, quick);
+        d.insert_temp(current_id, current);
     });
     app.ui.show_midi_keyboard = open;
 }

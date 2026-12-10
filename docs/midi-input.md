@@ -66,8 +66,12 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
-Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
-across the keys. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key (left
+button), or slide across the keys. From the computer keyboard, Tab to the keys, move between them
+with the Left and Right arrows (Home and End for the ends), and hold Space or Enter to play the
+focused key; each key is named after its note (middle C, note 60, is C3). Without the GUI,
+`midi.keyboard_send` plays the open window: `{"note": 60}` sends a note on (velocity 100, or
+`"velocity"` 1 to 127) and `{"note": 60, "on": false}` its note off. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
 `soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
 takes what it plays even when no device is connected.
 Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*

@@ -91,7 +91,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
   as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
   record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
-  device connected (#1752).
+  device connected (#1752). Its keys play from the computer keyboard too (focus a key, hold Space
+  or Enter), and `midi.keyboard_send` plays it without the GUI.
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
