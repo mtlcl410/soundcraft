@@ -42,8 +42,10 @@ pub struct Port {
     pub name: String,
     /// The device interface path: the same for the same device while it is there, and what
     /// tells two ports with one name apart. A port whose driver gives no interface path (an
-    /// older, non-Plug and Play driver) has `#1`, `#2`, … instead: its place among the ports of
-    /// its name that have none, in the system's order.
+    /// older, non-Plug and Play driver) has `#1/2`, `#2/2`, … instead: its place among the ports
+    /// of its name that have none, in the system's order, and how many those are. When one of them
+    /// goes away, the others change identity: which one went cannot be told, so none takes over
+    /// the identity of another.
     pub id: String,
     /// The interface path as WinMM gives it, without its terminating zero; empty when there is
     /// none.
@@ -53,8 +55,10 @@ pub struct Port {
 }
 
 impl Port {
+    /// What marks the port as stuck: its path, or for one without, its place among the ports of
+    /// its name without one (not the count, which changes when another of them goes).
     fn key(&self) -> String {
-        format!("{}\u{1f}{}", self.id, self.name)
+        format!("{}\u{1f}{}\u{1f}{}", String::from_utf16_lossy(&self.wide_id), self.place, self.name)
     }
 
     /// Whether a handle to this port could not be closed earlier in this process. Opening the
@@ -73,11 +77,13 @@ impl Port {
 pub fn ports() -> Vec<Port> {
     let listed: Vec<(String, Vec<u16>)> = (0..device_count()).filter_map(port_at).collect();
     let places = crate::list::places(&listed);
+    let stand_ins = crate::list::stand_in_ids(&listed);
     listed
         .into_iter()
         .zip(places)
-        .map(|((name, wide_id), place)| {
-            let id = if wide_id.is_empty() { format!("#{}", place + 1) } else { String::from_utf16_lossy(&wide_id) };
+        .zip(stand_ins)
+        .map(|(((name, wide_id), place), stand_in)| {
+            let id = if wide_id.is_empty() { stand_in } else { String::from_utf16_lossy(&wide_id) };
             Port { name, id, wide_id, place }
         })
         .collect()
