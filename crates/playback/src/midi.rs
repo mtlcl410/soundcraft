@@ -1010,7 +1010,7 @@ mod backend {
 
         /// A port the system lists, with what tells it apart from another with the same name:
         /// its device interface path (or, for a driver that gives none, its place among the ports
-        /// of its name without one), with its name.
+        /// of its name without one and how many those are), with its name.
         pub(super) struct Port {
             pub(super) identity: String,
             pub(super) raw: String,
