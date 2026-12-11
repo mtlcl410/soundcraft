@@ -287,6 +287,21 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
 }
 
+/// Opening a shared ASIO capture rebuilds the driver's buffers under the running output, and
+/// ASIO4ALL then asks for a reset the stream has already been through: that is not a lost output.
+/// Once the window has passed, a lost output is reported again.
+#[test]
+fn the_reset_a_shared_capture_brings_is_not_a_lost_output() {
+    let fault = Fault::default();
+    fault.expect_reset(std::time::Duration::from_secs(60));
+    fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(false), None, "the reset our own reopen brings");
+    assert_eq!(fault.trouble(false), None, "and it is not kept as a loss");
+    fault.expect_reset(std::time::Duration::ZERO);
+    fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(fault.trouble(false), Some(OutputTrouble::Gone), "a loss after the window");
+}
+
 #[test]
 fn audio_state_plays_and_stops_at_end() {
     let s = Arc::new(soundcraft_model::Session::default());

@@ -17,11 +17,20 @@ pub(crate) struct Fault {
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    /// Until when a lost stream is a reset the driver asks for after our own reopen of its
+    /// buffers (see [`Fault::expect_reset`]).
+    #[cfg(any(test, all(windows, feature = "asio")))]
+    reset_expected: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Fault {
     /// What stopped the output, once.
     pub(crate) fn trouble(&self, stalled: bool) -> Option<OutputTrouble> {
+        #[cfg(any(test, all(windows, feature = "asio")))]
+        if !self.failed.load(Ordering::Relaxed) && self.gone.load(Ordering::Relaxed) && self.reset_was_expected() {
+            // The stream already runs on the rebuilt buffers: keep watching it.
+            self.gone.store(false, Ordering::Relaxed);
+        }
         let trouble = if self.failed.load(Ordering::Relaxed) {
             OutputTrouble::Bug
         } else if self.gone.load(Ordering::Relaxed) {
@@ -32,6 +41,22 @@ impl Fault {
             return None;
         };
         (!self.reported.swap(true, Ordering::Relaxed)).then_some(trouble)
+    }
+
+    /// A shared ASIO capture was just opened: cpal rebuilt the driver's buffers under the
+    /// running output, and a driver such as ASIO4ALL then asks for a reset (cpal reports it about
+    /// 0.5 s later, as a lost stream). The output plays on, so such a report `within` this time
+    /// is not a lost device.
+    #[cfg(any(test, all(windows, feature = "asio")))]
+    pub(crate) fn expect_reset(&self, within: std::time::Duration) {
+        let until = std::time::Instant::now().checked_add(within);
+        *self.reset_expected.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = until;
+    }
+
+    /// Whether a lost stream now is the reset [`Fault::expect_reset`] waits for.
+    #[cfg(any(test, all(windows, feature = "asio")))]
+    fn reset_was_expected(&self) -> bool {
+        self.reset_expected.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|until| std::time::Instant::now() < until)
     }
 }
 

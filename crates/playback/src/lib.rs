@@ -184,6 +184,11 @@ pub struct Player {
     pub silent: bool,
 }
 
+/// How long after a shared ASIO capture opens a lost output is the driver's reset for it: cpal
+/// holds a driver event 0.5 s, and ASIO4ALL asks about 0.1 s after the buffers are rebuilt.
+#[cfg(all(windows, feature = "asio"))]
+const SHARED_CAPTURE_RESET: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(any(test, all(windows, feature = "asio")))]
 fn reuses_output_device(selected_input: Option<&str>, opened_output: &str) -> bool {
     selected_input.is_none_or(|name| name == opened_output)
@@ -220,7 +225,13 @@ impl Player {
             && reuses_output_device(cfg.input.as_deref(), &self.device_name)
         {
             let buffer = self.device_buffer.map_or(cpal::BufferSize::Default, cpal::BufferSize::Fixed);
-            return record::Recorder::open_on_device(device, cfg, Some((self.device_rate, buffer)));
+            let opened = record::Recorder::open_on_device(device, cfg, Some((self.device_rate, buffer)));
+            if opened.is_ok() {
+                // The output now runs on the rebuilt buffers; the reset the driver asks for after
+                // that is ours, not a lost output.
+                self.fault.expect_reset(SHARED_CAPTURE_RESET);
+            }
+            return opened;
         }
         record::Recorder::open_with(cfg).map_err(Into::into)
     }
