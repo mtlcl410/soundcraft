@@ -80,8 +80,12 @@ pub fn list_dx12_adapters(options: &NativeOptions) -> Option<Vec<ListedAdapter>>
             .iter()
             .map(|adapter| {
                 let info = adapter.get_info();
+                log::info!("DIAG_405 listed adapter: {info:?}");
                 ListedAdapter { backend: info.backend, device_type: info.device_type, name: info.name }
             })
+            // DIAGNOSTIC ONLY (#405 test, never for a PR): SOUNDCRAFT_DIAG_ADAPTER=cpu hides every
+            // hardware adapter from the check, as on a GPU without a DirectX 12 driver.
+            .filter(|a| std::env::var("SOUNDCRAFT_DIAG_ADAPTER").as_deref() != Ok("cpu") || a.device_type == DeviceType::Cpu)
             .collect(),
     )
 }
@@ -97,6 +101,33 @@ pub fn configure(options: &mut NativeOptions, renderer: &Renderer, compiler_over
         // workaround without mutating process environment variables. GL is used only when
         // no hardware DirectX 12 adapter exists (`choose`), so a GPU with one never loads it.
         create.instance_descriptor.backends = renderer.backends();
+        // DIAGNOSTIC ONLY (#405 test, never for a PR): with SOUNDCRAFT_DIAG_ADAPTER=cpu the
+        // DirectX 12 window takes the software (WARP) adapter; SOUNDCRAFT_DIAG_GL_FAIL=1 makes
+        // the OpenGL window fail to find an adapter, as with only Windows' OpenGL 1.1.
+        let diag_cpu = std::env::var("SOUNDCRAFT_DIAG_ADAPTER").as_deref() == Ok("cpu");
+        let diag_gl_fail = std::env::var("SOUNDCRAFT_DIAG_GL_FAIL").as_deref() == Ok("1");
+        create.native_adapter_selector = None;
+        if *renderer == Renderer::Dx12 && diag_cpu {
+            create.native_adapter_selector = Some(std::sync::Arc::new(|adapters, _surface| {
+                for a in adapters {
+                    log::info!("DIAG_405 window adapter: {:?}", a.get_info());
+                }
+                adapters
+                    .iter()
+                    .find(|a| a.get_info().device_type == DeviceType::Cpu)
+                    .cloned()
+                    .ok_or_else(|| "DIAG_405: no CPU (WARP) adapter".to_owned())
+            }));
+            log::info!("DIAG_405: DirectX 12 window forced onto the software adapter");
+        } else if *renderer == Renderer::Gl && diag_gl_fail {
+            create.native_adapter_selector = Some(std::sync::Arc::new(|adapters, _surface| {
+                for a in adapters {
+                    log::info!("DIAG_405 refused GL adapter: {:?}", a.get_info());
+                }
+                Err("DIAG_405: OpenGL start refused (SOUNDCRAFT_DIAG_GL_FAIL=1)".to_owned())
+            }));
+            log::info!("DIAG_405: OpenGL window set to fail");
+        }
         // Auto loads whichever dxcompiler.dll the DLL search path finds; SoundCraft ships
         // none, and without a matching dxil.dll the unsigned-DXIL warning fails wgpu's
         // indirect-validation pipeline and loses the device before the first frame
