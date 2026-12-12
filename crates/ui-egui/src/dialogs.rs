@@ -227,8 +227,12 @@ impl Dialogs {
         true
     }
 
-    /// Open the dialog for a command; false when the command has no dialog.
+    /// Open the dialog for a command; false when the command has no dialog, or must wait for the
+    /// take being recorded (running it then says why).
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        if e.blocked_while_recording(id) {
+            return false;
+        }
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
@@ -1767,5 +1771,38 @@ mod tests {
         assert!(app.engine.session().track(kick).is_some());
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(app.engine.session().track(kick).is_none(), "a fresh Enter deletes");
+    }
+
+    /// The track being recorded stays through the pass: Track › New, Duplicate and Delete open no
+    /// dialog and do nothing, and an undo that would remove the track (here: undoing its creation)
+    /// is refused. The take is placed at Stop, and the creation can be undone after it.
+    #[test]
+    fn the_track_being_recorded_stays_until_the_pass_stops() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 4_800, port: 0, status: 0x80, data1: 60, data2: 0 });
+        app.handle_transport(0.5);
+        for id in ["track.new", "track.duplicate", "track.delete"] {
+            assert!(!app.dialogs.open_for_command(&app.engine, id), "{id}: no dialog");
+            assert!(app.run(id, json!({"tracks": [keys.0]})).is_err(), "{id}");
+        }
+        assert!(app.run("edit.undo", json!({})).is_err(), "undoing the track's creation waits for Stop");
+        assert!(app.ui.status.contains("stop recording first"), "{}", app.ui.status);
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert_eq!(app.engine.session().track(keys).map(|t| t.clips().len()), Some(1), "the take is placed");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is undone first");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
 }
