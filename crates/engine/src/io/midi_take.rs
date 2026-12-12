@@ -278,14 +278,12 @@ pub fn midi_record_inputs(e: &Engine) -> Vec<(TrackId, Route)> {
     e.session().tracks.iter().filter(|t| records_midi_on(t)).map(|t| (t.id, t.mixer.input.clone())).collect()
 }
 
-/// [`add_midi_recording`] for the tracks that were in record when the pass started, with the MIDI
-/// inputs they had then (`inputs`, from [`midi_record_inputs`]), and for a pass that went over
-/// `range` as `pass` says. What a pass records is settled when it starts: a track listed takes
-/// the events of that input for the whole pass, so changing its device or channel while recording
-/// does not throw away what it already recorded, and neither does taking it out of record. A
-/// track that is not listed gets nothing, also when it was record-enabled during the pass: it
-/// would get what was played before that, and the caller that waits for the end of the take
-/// decides whether to wait by this same list.
+/// [`add_midi_recording`] for the tracks listed in `inputs`, each with the MIDI input it recorded
+/// from (as [`midi_record_inputs`] gives them), over `range` of a pass that went as `pass` says.
+/// A track listed takes the events of its input in `range`, whatever its input or record enable
+/// is now; a track not listed gets nothing. The caller lists the tracks that recorded over
+/// `range`: those in record from the start of a pass to its end over the pass, and a track whose
+/// take started or ended during the pass over its own part of it, in a call of its own.
 pub fn add_midi_recording_from(
     e: &mut Engine,
     range: Range,
