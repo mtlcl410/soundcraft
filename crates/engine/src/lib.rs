@@ -101,7 +101,12 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Move the transport here. A move during a record pass that plays on in a line ends the pass
+    /// at the moment of the move, and the transport plays on from here.
     Locate(Samples),
+    /// Move the transport to the edit selection just moved here. During a record pass the
+    /// transport stays put and recording goes on; the selection applies once the transport stops.
+    Cue(Samples),
     PlaySelection,
     Pause,
     HalfSpeed,
