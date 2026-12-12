@@ -171,11 +171,12 @@ impl SoundApp {
             self.plan_recording(takes, Some(sel.len()));
         } else {
             // Record into the selection when there is one (punch), with pre/post-roll if enabled;
-            // the take is trimmed back to the punch range afterwards.
+            // the take is trimmed back to the punch range afterwards. From an insertion point the
+            // pre-roll only plays too: recording starts at the insertion point and runs to Stop.
             let (pre, post) = if e.pre_post_roll { (e.pre_roll, e.post_roll) } else { (0, 0) };
             let from = (sel.start - pre).max(0);
             self.record_start = from;
-            self.punch = (!sel.is_empty()).then_some(sel);
+            self.punch = if !sel.is_empty() { Some(sel) } else { (from < sel.start).then(|| Range::new(sel.start, Samples::MAX)) };
             let end = (!sel.is_empty()).then_some(sel.end + post);
             self.start_play(from, end, None);
             self.plan_recording(takes, None);
@@ -651,5 +652,86 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// A mono WAV take of `frames` samples at 48 kHz, as the recorder leaves it.
+    fn take_file(name: &str, frames: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("soundcraft-{name}-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] };
+        std::fs::write(&path, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        path
+    }
+
+    /// Record from where the transport is now to `stop`, with `take` as the audio track's take
+    /// file and `notes` (note-ons, each released 2 400 samples later) played on the MIDI input.
+    fn record_pass(app: &mut SoundApp, audio: TrackId, take: &std::path::Path, notes: &[Samples], stop: Samples) {
+        use soundcraft_playback::midi::RecordedMidi;
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording);
+        if let Some(plan) = &mut app.take_plan {
+            plan.takes.push(soundcraft_engine::io::Take { track: audio, path: take.to_path_buf(), channels: 1 });
+        }
+        for &at in notes {
+            app.midi_take.push(RecordedMidi { at, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: at + 2_400, port: 0, status: 0x80, data1: 60, data2: 0 });
+        }
+        let now = app.engine.transport.position;
+        app.handle_transport((stop - now) as f32 / 48_000.0);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+    }
+
+    /// A track's clips as (start, end), with the note starts in samples for a MIDI clip (120 bpm
+    /// at 48 kHz: 25 samples a tick).
+    fn clips_of(app: &SoundApp, t: TrackId) -> Vec<(Samples, Samples, Vec<Samples>)> {
+        let s = app.engine.session();
+        let notes = |c: &soundcraft_model::Clip| match &c.content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| c.range().start + n.start * 25).collect(),
+            _ => Vec::new(),
+        };
+        s.track(t).unwrap().clips().iter().map(|c| (c.range().start, c.range().end, notes(c))).collect()
+    }
+
+    /// With Pre/Post-Roll on and only an insertion point, the transport starts one pre-roll
+    /// early but recording starts at the insertion point: the audio and MIDI takes begin there,
+    /// what was before it stays, and MIDI played during the pre-roll is not recorded.
+    #[test]
+    fn recording_from_an_insertion_point_leaves_the_pre_roll_alone() {
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Mic", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let (mic, keys) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        // Only the instrument track is armed: without an audio device the pass records MIDI, and
+        // the audio track's take is handed to the plan as the recorder would.
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        // The existing material: 0..10 s, a note every second.
+        let base = take_file("preroll-base", 480_000);
+        record_pass(&mut app, mic, &base, &(0..10).map(|k| 24_000 + 48_000 * k).collect::<Vec<_>>(), 480_000);
+        let before = (clips_of(&app, mic), clips_of(&app, keys));
+        assert_eq!((before.0.len(), before.1.len()), (1, 1));
+        // Pre-roll 1 s; insertion at 3 s; a note in the pre-roll and one after the insertion.
+        let (insertion, stop) = (144_000, 220_000);
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.pre_roll = 48_000;
+        app.run("edit.select", json!({"start": insertion, "end": insertion})).unwrap();
+        // The take file holds the whole pass, the pre-roll included.
+        let take = take_file("preroll-take", usize::try_from(stop - (insertion - 48_000)).unwrap());
+        record_pass(&mut app, mic, &take, &[110_000, 170_000], stop);
+        for (what, track, old) in [("audio", mic, &before.0), ("MIDI", keys, &before.1)] {
+            let after = clips_of(&app, track);
+            let new = after.iter().find(|c| c.0 >= insertion && c.1 <= stop).unwrap_or_else(|| panic!("{what}: a new clip: {after:?}"));
+            assert_eq!(new.0, insertion, "{what}: the take starts at the insertion point: {after:?}");
+            let kept = after.iter().find(|c| c.0 == 0).unwrap();
+            assert_eq!(kept.1, insertion, "{what}: the material before the insertion point stays: {after:?}");
+            assert!(old[0].2.iter().filter(|n| **n < insertion).all(|n| kept.2.contains(n)), "{what}: its notes too: {after:?}");
+        }
+        let notes = &clips_of(&app, keys).into_iter().find(|c| c.0 == insertion).unwrap().2;
+        assert_eq!(notes, &[170_000], "only the note played after the insertion point is recorded");
+        let _ = std::fs::remove_file(&base);
+        let _ = std::fs::remove_file(&take);
     }
 }
