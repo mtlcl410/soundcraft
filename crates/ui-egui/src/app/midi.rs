@@ -199,7 +199,13 @@ pub(crate) fn midi_take_span(
 ) -> (Range, MidiPass) {
     match looped {
         Some(l) => (l, MidiPass::Loop { stopped, marked: true }),
-        None => (punch.unwrap_or(Range::new(started, stopped_at)), MidiPass::Linear),
+        // A punch stopped before its end (Stop, or Record pressed again) replaces only what it
+        // ran over: the take ends at the stop, so the notes after it stay and a key held at the
+        // stop ends there. One stopped before the punch began keeps nothing.
+        None => match punch {
+            Some(p) => (Range::new(p.start, stopped_at.min(p.end).max(p.start)), MidiPass::Linear),
+            None => (Range::new(started, stopped_at), MidiPass::Linear),
+        },
     }
 }
 
@@ -255,6 +261,82 @@ mod tests {
         let punch = Range::new(10, 20);
         assert_eq!(midi_take_span(None, Some(punch), 0, 50, None), (punch, MidiPass::Linear));
         assert_eq!(midi_take_span(None, None, 5, 50, Some(7)), (Range::new(5, 50), MidiPass::Linear));
+    }
+
+    #[test]
+    fn a_punch_stopped_early_spans_the_punch_in_to_the_stop() {
+        let punch = Range::new(10, 20);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, None), (Range::new(10, 15), MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 5, None).0.is_empty(), "stopped in the pre-roll: nothing");
+    }
+
+    /// Notes on an instrument track as (start, end) in samples, at 120 bpm and 48 kHz (25 samples
+    /// a tick), per clip.
+    fn midi_notes(app: &super::SoundApp) -> Vec<(i64, i64)> {
+        let s = app.engine.session();
+        s.tracks[0]
+            .clips()
+            .iter()
+            .flat_map(|c| match &c.content {
+                soundcraft_model::ClipContent::Midi { sequence } => {
+                    sequence.notes.iter().map(|n| (c.range().start + n.start * 25, c.range().start + (n.start + n.length) * 25)).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// A MIDI punch over existing notes, stopped (or punched out) before the punch-out point:
+    /// only the part from the punch-in to the stop is replaced. The notes after the stop stay, and
+    /// a key still held at the stop ends there.
+    #[test]
+    fn a_midi_punch_stopped_early_keeps_the_notes_after_the_stop() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let play = |app: &mut super::SoundApp, seconds: f32| app.handle_transport(seconds);
+        let key = |app: &mut super::SoundApp, at: i64, on: bool| {
+            let status = if on { 0x90 } else { 0x80 };
+            app.midi_take.push(RecordedMidi { at, port: 0, status, data1: 60, data2: if on { 100 } else { 0 } });
+        };
+        for punch_out in [false, true] {
+            let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            // The existing part: a short note every second over 0..10 s.
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            for k in 0..10 {
+                key(&mut app, 24_000 + 48_000 * k, true);
+                key(&mut app, 26_400 + 48_000 * k, false);
+            }
+            play(&mut app, 10.0);
+            app.run("transport.stop", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            let before = midi_notes(&app);
+            // Punch 2..8 s; a note at 2.7 s, a key held from 3.5 s, and the pass ends at about 4 s.
+            let punch = Range::new(96_000, 384_000);
+            app.run("edit.select", serde_json::json!({"start": punch.start, "end": punch.end})).unwrap();
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            key(&mut app, 130_000, true);
+            key(&mut app, 132_400, false);
+            key(&mut app, 168_000, true);
+            play(&mut app, 2.0);
+            let stopped = app.engine.transport.position;
+            assert!(stopped > 168_000 && stopped < punch.end, "the pass ends inside the punch");
+            let end = if punch_out { "transport.record" } else { "transport.stop" };
+            app.run(end, serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            assert!(!app.engine.transport.recording, "{end}: the pass ended");
+            let after = midi_notes(&app);
+            let kept: Vec<_> = before.iter().filter(|n| n.0 < punch.start || n.0 >= stopped).collect();
+            assert!(kept.iter().all(|n| after.contains(n)), "{end}: the notes outside punch-in..stop stay: {after:?}");
+            assert!(after.iter().any(|n| n.0 >= punch.start && n.0 < stopped), "{end}: the new notes are in");
+            let held = after.iter().find(|n| n.0 >= 168_000 && n.0 < stopped).expect("the held key");
+            assert!(held.1 <= stopped, "{end}: the held key ends at the stop, not at the punch-out: {held:?}");
+            let clip_end = app.engine.session().tracks[0].clips().iter().map(|c| c.range().end).filter(|e| *e > punch.start && *e <= punch.end).min();
+            assert_eq!(clip_end, Some(stopped), "{end}: the new clip ends at the stop");
+        }
     }
 
     #[test]
