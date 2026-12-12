@@ -1,0 +1,144 @@
+//! Where a recorded take goes when it covers a time- or edit-locked clip. Edits leave a locked clip
+//! whole and lay a new clip over it ([`crate::edit::place_clip`]); a take laid over one would play
+//! together with it, so a take never overlaps a locked clip. A time lock keeps the clip's position:
+//! the take replaces what it covers and the clip is cut around it, each piece keeping its lock and
+//! position. An edit lock keeps the clip's content: the take is only placed that way when the pass
+//! allows it ([`OverEditLocked`]); otherwise it is held off the timeline ([`HeldTake`]).
+use super::{Clip, Engine, Range, Session, TrackId};
+use crate::edit;
+use soundcraft_model::{ClipContent, ClipId};
+
+/// What a record pass does with a take that would change an edit-locked clip: the
+/// `over_edit_locked` of `transport.record`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverEditLocked {
+    /// Hold the take off the timeline ([`HeldTake`]): what a pass nobody can be asked about does.
+    #[default]
+    Keep,
+    /// Place it, cutting the edit-locked clip around it; the pieces stay edit-locked.
+    Place,
+    /// Hold it, and the window asks at the end of the pass whether to place it.
+    Ask,
+}
+
+impl OverEditLocked {
+    /// The choice named `name` (`keep`, `place` or `ask`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "keep" => Some(Self::Keep),
+            "place" => Some(Self::Place),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Place => "place",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+/// A take that was not placed because it would change an edit-locked clip. An audio take's file is
+/// in the session (the Clip List) all the same; the clip is kept here, with the names of the
+/// edit-locked clips it covers, until the next record pass ends or the session is replaced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldTake {
+    pub track: TrackId,
+    pub clip: Clip,
+    pub locked: Vec<String>,
+}
+
+/// What placing the takes of a record pass did about locked clips: how many takes cut a locked clip
+/// to make room, and the takes it held.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LockedTakes {
+    pub cut: usize,
+    pub held: Vec<HeldTake>,
+}
+
+impl LockedTakes {
+    /// Whether a MIDI take is among the held ones: it has no file, so only this list keeps it.
+    pub fn holds_midi(&self) -> bool {
+        self.held.iter().any(|h| matches!(h.clip.content, ClipContent::Midi { .. }))
+    }
+
+    /// Whether an audio take is among the held ones (its file is in the Clip List).
+    pub fn holds_audio(&self) -> bool {
+        self.held.iter().any(|h| h.clip.source().is_some())
+    }
+}
+
+/// How the takes of a record pass go over locked clips (`over`), and where what that did is noted.
+pub(crate) struct TakesOverLocked<'a> {
+    pub over: OverEditLocked,
+    pub report: &'a mut LockedTakes,
+}
+
+#[cfg(test)]
+impl<'a> TakesOverLocked<'a> {
+    /// The default: hold a take that would change an edit-locked clip.
+    pub fn keep(report: &'a mut LockedTakes) -> Self {
+        TakesOverLocked { over: OverEditLocked::Keep, report }
+    }
+}
+
+/// The names of the edit-locked clips on `track` that any of `ranges` covers, each once.
+fn edit_locked_under(s: &Session, track: TrackId, ranges: &[Range]) -> Vec<String> {
+    let Some(t) = s.track(track) else { return Vec::new() };
+    let mut names: Vec<String> = Vec::new();
+    for c in t.clips().iter().filter(|c| c.edit_locked && ranges.iter().any(|r| c.start < r.end && c.end() > r.start)) {
+        if !names.contains(&c.name) {
+            names.push(c.name.clone());
+        }
+    }
+    names
+}
+
+/// Place the clips of one take on `track` (one pass of it: its files, one after another), as
+/// `locks.over` says for an edit-locked clip they cover. They are placed or held together.
+/// Returns the ids of the clips placed.
+pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>, locks: &mut TakesOverLocked<'_>) -> Vec<ClipId> {
+    let ranges: Vec<Range> = clips.iter().map(Clip::range).collect();
+    let locked = edit_locked_under(s, track, &ranges);
+    if !locked.is_empty() && locks.over != OverEditLocked::Place {
+        locks.report.held.extend(clips.into_iter().map(|clip| HeldTake { track, clip, locked: locked.clone() }));
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(clips.len());
+    for clip in clips {
+        ids.push(clip.id);
+        if edit::place_take(s, track, clip) {
+            locks.report.cut += 1;
+        }
+    }
+    ids
+}
+
+/// Place the takes held by the last record pass, cutting the edit-locked clips they cover (the
+/// pieces stay edit-locked). A take whose track, or whose file, is no longer in the session is left
+/// out. Returns the clips placed and how many takes were left out; the takes are no longer held.
+pub fn place_held_takes(e: &mut Engine) -> (Vec<ClipId>, usize) {
+    let held = std::mem::take(&mut e.locked_takes.held);
+    let mut placed = Vec::new();
+    let (mut left_out, mut cut) = (0, 0);
+    let s = e.session_mut();
+    for h in held {
+        let there = s.track(h.track).is_some() && h.clip.source().is_none_or(|src| s.source(src).is_some());
+        if !there {
+            left_out += 1;
+            continue;
+        }
+        let mut clip = h.clip;
+        clip.id = s.new_clip_id();
+        let id = clip.id;
+        if edit::place_take(s, h.track, clip) {
+            cut += 1;
+        }
+        placed.push(id);
+    }
+    e.locked_takes.cut += cut;
+    (placed, left_out)
+}

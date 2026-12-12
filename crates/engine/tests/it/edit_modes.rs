@@ -675,9 +675,10 @@ fn wav_24k() -> Vec<u8> {
     craft_audio::encode(&craft_audio::AudioBuffer::new(48_000, 1, 24_000), &craft_audio::EncodeOptions::default()).unwrap()
 }
 
-/// Every path that places one clip (an import, a recorded take, Place Audio File, a paste) overlaps a locked
-/// clip it covers completely and leaves it whole, while an unlocked clip there is still overwritten. Undo takes
-/// the new clip away again.
+/// Every path that places one clip (an import, Place Audio File, a paste) overlaps a locked clip it covers
+/// completely and leaves it whole, while an unlocked clip there is still overwritten, as a recorded take does.
+/// Undo takes the new clip away again. A take recorded over a locked clip never overlaps it: see
+/// `recording_over_a_locked_clip_never_overlaps_it`.
 #[test]
 fn placing_over_a_locked_clip_overlaps_it() {
     let dir = std::env::temp_dir().join(format!("soundcraft-locked-place-{}", std::process::id()));
@@ -686,6 +687,9 @@ fn placing_over_a_locked_clip_overlaps_it() {
     std::fs::write(&take, wav_24k()).unwrap();
     for lock in [None, Some("clip.edit_lock"), Some("clip.time_lock")] {
         for path in ["import", "record", "place_source", "paste"] {
+            if path == "record" && lock.is_some() {
+                continue;
+            }
             let (mut e, t, ids) = long("slip", &[(16_000, 16_000, 0), (200_000, 24_000, 0)]);
             e.session_mut().sources.push(source(9, 24_000));
             if let Some(lock) = lock {
@@ -714,6 +718,74 @@ fn placing_over_a_locked_clip_overlaps_it() {
                 assert_eq!(clips(&e, t), before, "{lock:?} {path}");
             }
         }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether no two clips on the track overlap.
+fn no_overlap(e: &Engine, t: TrackId) -> bool {
+    let c = e.session().track(t).unwrap().clips().to_vec();
+    c.windows(2).all(|w| w[0].end() <= w[1].start)
+}
+
+/// The (start, length, time-locked, edit-locked) of each clip on the track.
+fn locks(e: &Engine, t: TrackId) -> Vec<(i64, i64, bool, bool)> {
+    e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.time_locked, c.edit_locked)).collect()
+}
+
+/// A take recorded over part of a locked clip never lies on top of it, where both would play. Time lock keeps
+/// the clip's position, not its content: the take replaces what it covers and the clip is cut around it, each
+/// piece keeping its lock and position. Edit lock keeps the content: by default the take is not placed (its file
+/// stays in the Clip List) and no undo step is made, until `transport.place_held_takes`, or a pass recorded with
+/// `over_edit_locked: "place"`, cuts the clip the same way, the pieces staying edit-locked.
+#[test]
+fn recording_over_a_locked_clip_never_overlaps_it() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-locked-record-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    // (lock, the pass's `over_edit_locked`, whether Place Held Takes is chosen afterwards)
+    let cases =
+        [("clip.time_lock", None, false), ("clip.edit_lock", None, false), ("clip.edit_lock", None, true), ("clip.edit_lock", Some("place"), false)];
+    for (lock, over, place_later) in cases {
+        let (mut e, t, ids) = long("slip", &[(0, 48_000, 0), (200_000, 24_000, 0)]);
+        run(&mut e, lock, json!({"clips": [ids[0].0]}));
+        if let Some(over) = over {
+            run(&mut e, "transport.record", json!({"over_edit_locked": over}));
+        }
+        let before = locks(&e, t);
+        let steps = e.undo_history().len();
+        let placed = soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None);
+        let case = format!("{lock} {over:?} {place_later}");
+        assert!(no_overlap(&e, t), "{case}: {:?}", locks(&e, t));
+        if lock == "clip.edit_lock" && over.is_none() {
+            // Held: the locked clip and the history are as they were, and the take's file is in the Clip List.
+            assert!(placed.is_empty(), "{case}");
+            assert_eq!(locks(&e, t), before, "{case}");
+            assert_eq!(e.undo_history().len(), steps, "{case}: no undo step");
+            assert!(e.session().sources.iter().any(|s| s.name == "Take_01"), "{case}: the take is in the Clip List");
+            let held = e.execute("transport.held_takes", &json!({})).unwrap();
+            assert_eq!(held["takes"].as_array().map(Vec::len), Some(1), "{case}: {held}");
+            if !place_later {
+                continue;
+            }
+            e.execute("transport.place_held_takes", &json!({})).unwrap();
+            assert!(no_overlap(&e, t), "{case}: {:?}", locks(&e, t));
+        } else {
+            assert_eq!(placed.len(), 1, "{case}");
+        }
+        let after = locks(&e, t);
+        let lock_flags = (lock == "clip.time_lock", lock == "clip.edit_lock");
+        // The take sits where it was recorded, between two pieces of the locked clip that keep their place and lock.
+        let at = after.iter().position(|c| c.0 == 12_000).expect("the take is placed at its start");
+        assert!(at > 0 && after[at].1 == 24_000 && !after[at].2 && !after[at].3, "{case}: {after:?}");
+        let (left, right) = (after[at - 1], after[at + 1]);
+        assert_eq!((left.0, left.0 + left.1, right.0, right.0 + right.1), (0, 12_000, 36_000, 48_000), "{case}: {after:?}");
+        assert!([left, right].iter().all(|c| (c.2, c.3) == lock_flags), "{case}: the pieces keep the lock: {after:?}");
+        assert_eq!(e.undo_history().len(), steps + 1, "{case}: one undo step");
+        assert!(e.undo());
+        assert_eq!(locks(&e, t), before, "{case}");
+        assert_eq!(start(&e, ids[0]), 0, "{case}: undo brings the locked clip back whole");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
