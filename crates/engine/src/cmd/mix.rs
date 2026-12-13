@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             |tr| tr.mixer.record_arm
         )),
-        cmd!(noundo "mix.trackpunch", "TrackPunch Enable", [], None, "{tracks?, value?: bool} — enable audio tracks for per-track punching in TrackPunch mode (toggles when omitted); live state, not saved", has_selection, trackpunch),
+        cmd!(noundo "mix.trackpunch", "TrackPunch Enable", [], None, "{tracks?, value?: bool} — enable audio tracks for per-track punching in TrackPunch mode (toggles when omitted); enabling also record-enables them; live state, not saved", has_selection, trackpunch),
         cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
             e,
             p,
@@ -220,8 +220,10 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
     Ok(json!({"value": v}))
 }
 
-/// `mix.trackpunch`: enable or disable audio tracks for per-track punching. Other track kinds
-/// are left out and named in the reply; a call that names none of the audio tracks is refused.
+/// `mix.trackpunch`: enable or disable audio tracks for per-track punching. Enabling also
+/// record-enables them, so they record as soon as the transport records; disabling leaves record
+/// enable as it is. Other track kinds are left out and named in the reply; a call that names none
+/// of the audio tracks is refused.
 fn trackpunch(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "mix.trackpunch", p)?;
     let s = e.session();
@@ -234,6 +236,12 @@ fn trackpunch(e: &mut Engine, p: &Value) -> Result<Value> {
     e.trackpunch.retain(|t| !ok.contains(t));
     if v {
         e.trackpunch.extend(&ok);
+        let s = e.runtime_session_mut();
+        for t in &ok {
+            if let Some(tr) = s.track_mut(*t) {
+                tr.mixer.record_arm = true;
+            }
+        }
     }
     Ok(json!({"value": v, "tracks": ok.iter().map(|t| t.0).collect::<Vec<_>>(), "skipped": skipped.iter().map(|t| t.0).collect::<Vec<_>>()}))
 }
