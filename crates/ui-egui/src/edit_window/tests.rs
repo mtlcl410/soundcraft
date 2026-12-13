@@ -3256,7 +3256,8 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
 
 /// The clip's Matching Alternates menu lists the takes over its range on the track's other
 /// playlists; choosing one swaps it into the clip's place as one undo step. Match Criteria opens
-/// its dialog, and Expand Alternates to New Playlists copies them to new playlists.
+/// its dialog, Expand Alternates to New Playlists copies them to new playlists, and Expand
+/// Alternates to New Tracks › By Track Name to muted tracks below the original.
 #[test]
 fn matching_alternates_menu_swaps_a_take_in_place() {
     let mut engine = soundcraft_engine::Engine::default();
@@ -3290,4 +3291,12 @@ fn matching_alternates_menu_swaps_a_take_in_place() {
     h.get_by_role_and_label(Role::Button, "Match Criteria...").click();
     h.run();
     assert_eq!(h.state().dialogs.open_name(), Some("match_criteria"));
+    h.get_by_role_and_label(Role::Button, "Expand Alternates to New Tracks").click();
+    h.run();
+    h.get_by_role_and_label(Role::Button, "By Track Name").click();
+    h.run();
+    let s = h.state().engine.session();
+    let at = s.track_index(vox).unwrap();
+    let below: Vec<_> = s.tracks[at + 1..].iter().map(|t| (t.name.as_str(), t.mixer.mute)).collect();
+    assert_eq!(below, vec![("Vox.01", true)], "a muted copy straight below");
 }

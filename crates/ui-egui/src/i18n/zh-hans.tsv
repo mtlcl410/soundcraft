@@ -681,13 +681,17 @@
 	Expand Alternates to New Playlists	将替代片段展开到新播放列表
 	Expand Alternates to New Tracks	将替代片段展开到新轨道
 	Match Criteria	匹配条件
-	Clips match when they were recorded:	片段在以下情况下录制时视为匹配：
-	On the same track	在同一轨道上
-	On any track of the same kind	在任何同类轨道上
-	With the same track name	轨道名称相同
-	Starting at the clip's start	从片段起点开始
-	Starting and ending with the clip	与片段同时开始和结束
-	Tolerance	容差
+	Takes match when they have the same:	以下内容相同时视为匹配：
+	Track ID	轨道 ID
+	Track name	轨道名称
+	Clip rating	片段评级
+	Where the take lies:	录音所在位置：
+	Clip start	片段起点
+	Clip start and end	片段起点和终点
+	Within selection	在选区内
+	By Track Name	按轨道名称
+	By Clip Name	按片段名称
+	By Track and Clip Name	按轨道和片段名称
 	Pre-roll	预卷
 	Preset name	预置名称
 	Presets ▾	预设 ▾

@@ -610,8 +610,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
     }
 }
 
-/// The clip's Matching Alternates: choosing one swaps it into the clip's place (one undo step);
-/// below them, Match Criteria and the two Expand Alternates commands.
+/// The clip's Matching Alternates: choosing one swaps it into the clip's place, or for a whole
+/// take file places the entire file where it was recorded (one undo step); below them, Match
+/// Criteria and the two Expand Alternates commands (to new tracks by a choice of names).
 pub(super) fn alternates_menu(app: &mut SoundApp, ui: &mut Ui, c: ClipId) {
     let list = app.engine.execute("clip.matches", &json!({"clip": c.0})).ok().and_then(|v| v["alternates"].as_array().cloned()).unwrap_or_default();
     if list.is_empty() {
@@ -635,12 +636,21 @@ pub(super) fn alternates_menu(app: &mut SoundApp, ui: &mut Ui, c: ClipId) {
         app.dialogs.open_match_criteria(&app.engine);
         ui.close();
     }
-    for (label, to) in [("Expand Alternates to New Playlists", "playlists"), ("Expand Alternates to New Tracks", "tracks")] {
-        if ui.add_enabled(!list.is_empty(), egui::Button::new(crate::localization::text(label))).clicked() {
-            let _ = app.run("clip.expand_alternates", json!({"clip": c.0, "to": to}));
-            ui.close();
-        }
+    if ui.add_enabled(!list.is_empty(), egui::Button::new(crate::localization::text("Expand Alternates to New Playlists"))).clicked() {
+        let _ = app.run("clip.expand_alternates", json!({"clip": c.0, "to": "playlists"}));
+        ui.close();
     }
+    // New tracks, each straight below the original and muted, named after the track, the take or both.
+    ui.add_enabled_ui(!list.is_empty(), |ui| {
+        ui.menu_button(crate::localization::text("Expand Alternates to New Tracks"), |ui| {
+            for (label, by) in [("By Track Name", "track"), ("By Clip Name", "clip"), ("By Track and Clip Name", "track_and_clip")] {
+                if ui.button(crate::localization::text(label)).clicked() {
+                    let _ = app.run("clip.expand_alternates", json!({"clip": c.0, "to": "tracks", "name_by": by}));
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 /// Whether `c` is part of the edit selection: one of the selected clips or, when no clip is selected, a clip on a
