@@ -193,6 +193,15 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
     sent
 }
 
+/// Undo what the clips leave on an instrument when playback stops: the sustain pedal goes up and
+/// the pitch bend back to centre. A bend a live device set is left to it.
+pub(crate) fn release_clip_controllers(inst: &mut PluginSlot, live: &LiveNotes) {
+    inst.plugin.midi(0, [0xB0, 64, 0]);
+    if !live.bends() {
+        inst.plugin.midi(0, [0xE0, 0, 0x40]);
+    }
+}
+
 /// Session audio shared with a sample-playing instrument.
 struct PoolSample(Arc<SourceAudio>);
 

@@ -132,6 +132,8 @@ pub struct MixEngine {
     pub pan_law: PanLaw,
     /// Last rendered position end (to detect seeks).
     last_end: Samples,
+    /// The last block was rendered stopped (`monitor_only`): to see playback stop.
+    was_stopped: bool,
     /// Snapshot key of the session the strips/order were synced to.
     synced: (usize, usize, usize),
     order: Vec<usize>,
@@ -190,6 +192,7 @@ impl MixEngine {
             main_meter: StripMeter::default(),
             pan_law: PanLaw::Minus3,
             last_end: 0,
+            was_stopped: false,
             synced: (0, 0, 0),
             order: Vec::new(),
             latency: 0,
@@ -478,6 +481,14 @@ impl MixEngine {
 
     /// Silence what a seek leaves ringing, sync to the session and clear the block's accumulators.
     fn begin_block(&mut self, s: &Session, pos: Samples, frames: usize) {
+        // Playback stopped (Stop, or the end of a selection): each instrument that played clips
+        // has their pitch bend and pedal to undo, the next time it is processed.
+        if self.monitor_only && !self.was_stopped {
+            for st in self.strips.values_mut().filter(|st| st.clips_played) {
+                st.release_owed = true;
+            }
+        }
+        self.was_stopped = self.monitor_only;
         // While stopped (monitoring only) the position stands still: that is not a seek, and
         // notes played live keep sounding.
         if !self.monitor_only {

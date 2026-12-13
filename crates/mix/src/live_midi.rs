@@ -460,6 +460,11 @@ impl LiveNotes {
         }
     }
 
+    /// Whether a live device set the pitch bend: the instrument holds its value.
+    pub(crate) fn bends(&self) -> bool {
+        self.ctrls.iter().any(|c| c.msg.status & 0xF0 == 0xE0)
+    }
+
     /// Whether a live note may still sound, or a pedal is down.
     pub(crate) fn active(&self) -> bool {
         self.owners.iter().any(|o| o.used)

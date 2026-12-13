@@ -65,6 +65,10 @@ the track's instrument, with the transport stopped or running.
 - Several devices or channels can play one track. A note held on two of them sounds until both
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
+- When playback stops (Stop, or the end of a selection), the clips' sustain pedal goes up and
+  their pitch bend goes back to centre, so keys played after it are neither held nor bent. A bend
+  a device is holding stays. The next play starts from there too, with the values the clips have
+  before the play position.
 
 ## 4. Record
 

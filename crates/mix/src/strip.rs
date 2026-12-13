@@ -2,7 +2,7 @@ use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{chase_controllers, release_clip_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
 use super::send_automation::SignalAge;
@@ -65,6 +65,9 @@ pub(crate) struct Strip {
     pub(crate) restore_controllers: bool,
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
+    /// Playback stopped after the clips played: the next time the instrument is processed, the
+    /// clips' pitch bend goes back to centre and their pedal up before anything else reaches it.
+    pub(crate) release_owed: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
     /// The static fader level (dB) the previous block ended on, so a fader move between blocks
@@ -173,6 +176,7 @@ impl Strip {
             chase: true,
             restore_controllers: false,
             clips_played: false,
+            release_owed: false,
             muted: false,
             gr: 0.0,
             fader_db: None,
@@ -357,6 +361,13 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
         }
         inst.plugin.set_transport(transport);
+        // Playback stopped since the instrument was last given the clips: their pitch bend and
+        // pedal are undone first. The Reset All Controllers the chase below sends is not enough:
+        // a VST3 instrument hears it only when it maps it to a parameter, so one not processed
+        // while stopped would start the next play bent or sustained.
+        if std::mem::take(&mut strip.release_owed) {
+            release_clip_controllers(inst, &strip.live);
+        }
         // Whether the clips' controller values were sent to the instrument for this block.
         // A start or seek: notes already sounding are struck again too (not when only a live
         // source went away, below; those notes are still held).
@@ -396,10 +407,11 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
             // instrument would hold those notes for good. Live input keeps its pedal in
             // `strip.live`, not on the instrument, so keys held live are not released by this.
+            // The clips' pitch bend goes back to centre, so keys played live are not bent by it.
             // The same after the clips' controllers were sent again while stopped (a live device
-            // went away): a pedal the clips hold down there has no pedal-up coming either.
+            // went away): a pedal or bend the clips hold there has no release coming either.
             if std::mem::take(&mut strip.clips_played) || chased {
-                inst.plugin.midi(0, [0xB0, 64, 0]);
+                release_clip_controllers(inst, &strip.live);
             }
         }
         strip.live.set_clip_notes(&strip.held);

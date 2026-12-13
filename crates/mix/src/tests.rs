@@ -2435,6 +2435,75 @@ fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_s
     assert!(tail < 1e-4, "the clips' pedal held the live note: {tail}");
 }
 
+/// The last pitch bend and the last sustain pedal message among `heard`.
+fn last_bend_and_pedal(heard: &[(usize, [u8; 3])]) -> (Option<[u8; 3]>, Option<[u8; 3]>) {
+    let bend = heard.iter().rev().find(|(_, m)| m[0] == 0xE0).map(|(_, m)| *m);
+    let pedal = heard.iter().rev().find(|(_, m)| m[0] == 0xB0 && m[1] == 64).map(|(_, m)| *m);
+    (bend, pedal)
+}
+
+#[test]
+fn after_stop_the_clips_pitch_bend_is_centred_and_their_pedal_up() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
+    const CENTRE: [u8; 3] = [0xE0, 0, 0x40];
+    const PEDAL_UP: [u8; 3] = [0xB0, 64, 0];
+    // Armed, the track goes on playing live input while stopped; not armed, the instrument is not
+    // processed until the next play. Stop pressed resets the mixer; the end of a selection does not.
+    for armed in [true, false] {
+        for stop_pressed in [true, false] {
+            let (mut s, t, mut eng, heard) = ears_session();
+            s.track_mut(t).unwrap().mixer.record_arm = armed;
+            // At 0.5 s the clip bends the pitch up and puts the pedal down, and leaves both there.
+            let mut seq = Sequence::default();
+            seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::PitchBend, value: 4096 });
+            seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+            let cid = s.new_clip_id();
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 96_000, seq));
+            for b in 0..10 {
+                render_block(&mut eng, &s, 24_000 + b * 512);
+            }
+            assert_eq!(last_bend_and_pedal(&heard.lock().unwrap()), (Some([0xE0, 0, 96]), Some([0xB0, 64, 127])));
+            heard.lock().unwrap().clear();
+            if stop_pressed {
+                eng.reset();
+            }
+            eng.monitor_only = true;
+            render_block(&mut eng, &s, 29_120);
+            let stopped = std::mem::take(&mut *heard.lock().unwrap());
+            if armed {
+                assert_eq!(
+                    last_bend_and_pedal(&stopped),
+                    (Some(CENTRE), Some(PEDAL_UP)),
+                    "armed, stop pressed {stop_pressed}: live keys play bent or sustained: {stopped:?}"
+                );
+            }
+            // Play again from before the bend. The instrument starts centred with the pedal up,
+            // also one that does nothing with a Reset All Controllers (a VST3 instrument that does
+            // not map it).
+            eng.reset();
+            eng.monitor_only = false;
+            render_block(&mut eng, &s, 0);
+            let mut all = stopped;
+            all.append(&mut heard.lock().unwrap());
+            assert_eq!(last_bend_and_pedal(&all), (Some(CENTRE), Some(PEDAL_UP)), "armed {armed}, stop pressed {stop_pressed}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn a_live_bend_held_when_playback_runs_out_is_not_centred() {
+    let (s, _, mut eng, heard) = ears_session();
+    // A device bends the pitch during playback and holds it while playback reaches its end.
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F });
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    heard.lock().unwrap().clear();
+    eng.monitor_only = true;
+    render_block(&mut eng, &s, 512);
+    let stopped = std::mem::take(&mut *heard.lock().unwrap());
+    assert_eq!(last_bend_and_pedal(&stopped).0, None, "the held bend was taken back: {stopped:?}");
+}
+
 #[test]
 fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
