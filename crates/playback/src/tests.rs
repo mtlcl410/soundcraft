@@ -1510,6 +1510,22 @@ fn a_short_loop_that_goes_round_several_times_in_a_callback_marks_one_round_betw
 }
 
 #[test]
+fn the_midi_feed_reads_the_playhead_with_every_round_the_loop_went_in_between() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    assert_eq!(feed.playhead(), None, "nothing published before the first callback");
+    // The loop is 128 frames, a callback 512: four rounds to a callback, and the UI may look
+    // only once in several callbacks.
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 128)) }).unwrap();
+    let mut out = vec![0.0f32; 1024];
+    st.fill(&mut out, 2);
+    assert_eq!(feed.playhead(), Some((128, 3)), "three rounds gone, the playhead at the loop end");
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    assert_eq!(feed.playhead(), Some((128, 11)), "every round counts, also those between two looks");
+}
+
+#[test]
 fn a_note_played_before_the_transport_stop_is_in_the_take_when_the_end_of_the_pass_comes_a_callback_later() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);

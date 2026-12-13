@@ -171,6 +171,9 @@ pub(crate) struct AudioState {
     /// Times loop recording went back to the start of the loop since the take was last written
     /// to. A short loop goes round several times in one callback.
     midi_wraps: u8,
+    /// How often the render went round a loop since the stream started, published with the
+    /// position to the MIDI feed ([`midi::MidiFeed::playhead`]).
+    loop_rounds: u64,
     /// The furthest position written to the take in the round of the pass it is writing
     /// (`Samples::MIN`: none). Where the pass stops is not before it (`TakeWriter::heard`). A
     /// callback that runs late reads events that are older than it thinks by its lateness: they
@@ -264,6 +267,7 @@ impl AudioState {
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
             midi_wraps: 0,
+            loop_rounds: 0,
             midi_reach: Samples::MIN,
             midi_ended: None,
             midi_stopped: None,
@@ -677,6 +681,7 @@ impl AudioState {
             && self.pos >= l.end
         {
             self.pos = l.start;
+            self.loop_rounds = self.loop_rounds.wrapping_add(1);
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
             if self.playing && self.recording {
@@ -725,6 +730,9 @@ impl AudioState {
         if self.playing {
             self.pos += n as i64;
             self.shared.position.store(self.pos, Ordering::Relaxed);
+            if let Some(feed) = &self.midi {
+                feed.publish_playhead(self.pos, self.loop_rounds);
+            }
         }
     }
 

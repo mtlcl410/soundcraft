@@ -189,6 +189,11 @@ pub struct MidiFeed {
     /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
     stop_pass: AtomicU64,
+    /// The render playhead the audio thread last published, with the loop rounds it had gone
+    /// through then ([`Self::playhead`]): a sequence number, odd while it writes, then the two.
+    playhead_seq: AtomicU64,
+    playhead_pos: AtomicI64,
+    playhead_rounds: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
     test_clock: AtomicI64,
@@ -218,6 +223,9 @@ impl Default for MidiFeed {
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
+            playhead_seq: AtomicU64::new(0),
+            playhead_pos: AtomicI64::new(0),
+            playhead_rounds: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
         }
@@ -418,6 +426,40 @@ impl MidiFeed {
         for port in (0..63u8).filter(|p| lost & midi_port_bit(*p) != 0) {
             self.record_entry(at, lost_entry(port));
         }
+    }
+
+    /// Audio thread: the render playhead stands at `pos`, after going round a loop `rounds` times
+    /// since the audio engine started.
+    pub(crate) fn publish_playhead(&self, pos: Samples, rounds: u64) {
+        let seq = self.playhead_seq.load(Ordering::Relaxed);
+        self.playhead_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.playhead_pos.store(pos, Ordering::Relaxed);
+        self.playhead_rounds.store(rounds, Ordering::Relaxed);
+        self.playhead_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// UI thread: the render playhead and how often the audio thread had gone round a loop by
+    /// then, read together, so that rounds gone between two looks of the UI count as well.
+    /// `None` before the audio thread published one, or when it was writing at every try.
+    pub fn playhead(&self) -> Option<(Samples, u64)> {
+        for _ in 0..64 {
+            let before = self.playhead_seq.load(Ordering::Acquire);
+            if before == 0 {
+                return None;
+            }
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let pos = self.playhead_pos.load(Ordering::Relaxed);
+            let rounds = self.playhead_rounds.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.playhead_seq.load(Ordering::Relaxed) == before {
+                return Some((pos, rounds));
+            }
+        }
+        None
     }
 
     /// Audio thread: loop recording went back to the start of the loop, which ends at `at`.
