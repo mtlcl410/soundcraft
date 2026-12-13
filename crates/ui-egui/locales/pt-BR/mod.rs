@@ -1191,6 +1191,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Promote to Main Playlist" => "Promover à playlist principal",
         "Recall Memory Location" => "Reativar localização de memória",
         "Record" => "Gravar",
+        "Tracks in an automation write mode also write automation during record passes. Off: only during playback." => {
+            "As faixas num modo de escrita de automação também a escrevem durante as passadas de gravação. Desligado: só durante a reprodução."
+        }
         "Record Enable" => "Ativar gravação",
         "Redo" => "Refazer",
         "Remove Insert" => "Remover insert",

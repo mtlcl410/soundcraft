@@ -937,6 +937,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Reconnectez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
         }
         "Record" => "Enregistrement",
+        "Tracks in an automation write mode also write automation during record passes. Off: only during playback." => {
+            "Les pistes en mode d’écriture d’automation l’écrivent aussi pendant les passes d’enregistrement. Désactivé : seulement pendant la lecture."
+        }
+        "Enable Automation in Record" => "Activer l’automation pendant l’enregistrement",
         "Record (F12 or Cmd+Space)" => "Enregistrement (F12 ou Cmd+Espace)",
         "Record Enable" => "Armement",
         "Record enable" => "Armement",

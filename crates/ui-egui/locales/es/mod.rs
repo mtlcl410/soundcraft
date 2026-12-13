@@ -1551,6 +1551,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Vuelve a conectarlo y usa Reconectar el dispositivo de audio en Configuración › Motor de reproducción."
         }
         "Record" => "Grabar",
+        "Tracks in an automation write mode also write automation during record passes. Off: only during playback." => {
+            "Las pistas en un modo de escritura de automatización también la escriben durante las pasadas de grabación. Desactivado: solo durante la reproducción."
+        }
         "Record (F12 or Cmd+Space)" => "Grabar (F12 o Cmd+Espacio)",
         "Record Enable" => "Habilitar grabación",
         "Record enable" => "Habilitar grabación",

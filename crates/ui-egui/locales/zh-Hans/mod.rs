@@ -826,6 +826,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Reconnect audio device" => "重新连接音频设备",
         "Reconnect it, then use Reconnect audio device in Setup › Playback Engine." => "请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。",
         "Record" => "录音",
+        "Tracks in an automation write mode also write automation during record passes. Off: only during playback." => {
+            "处于自动化写入模式的轨道在录音时也写入自动化。关闭：仅在播放时写入。"
+        }
+        "Enable Automation in Record" => "录音时启用自动化",
         "Record (Cmd+Space)" => "录音（Cmd+Space）",
         "Record (F12 or Cmd+Space)" => "录音（F12 或 Cmd+Space）",
         "Record Enable" => "启用录音",
