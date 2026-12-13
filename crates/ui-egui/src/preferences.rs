@@ -169,10 +169,12 @@ struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
+    destructive_punch_minutes: u32,
     sends_default: SendsDefault,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
+    destructive_punch_minutes_edited: bool,
     sends_default_edited: bool,
 }
 
@@ -183,10 +185,12 @@ impl PreferencesDraft {
             theme: app.ui.theme,
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
+            destructive_punch_minutes: app.ui.destructive_punch_minutes,
             sends_default: app.ui.sends_default,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
+            destructive_punch_minutes_edited: false,
             sends_default_edited: false,
         }
     }
@@ -202,6 +206,9 @@ impl PreferencesDraft {
         if !self.undo_levels_edited {
             self.undo_levels = app.ui.undo_levels;
         }
+        if !self.destructive_punch_minutes_edited {
+            self.destructive_punch_minutes = app.ui.destructive_punch_minutes;
+        }
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
@@ -212,6 +219,7 @@ impl PreferencesDraft {
         self.theme_edited |= self.theme != before.theme;
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
+        self.destructive_punch_minutes_edited |= self.destructive_punch_minutes != before.destructive_punch_minutes;
         self.sends_default_edited |= self.sends_default != before.sends_default;
     }
 }
@@ -245,6 +253,7 @@ enum Control {
     Theme,
     ReduceVisualEffects,
     UndoLevels,
+    DestructivePunchFileLength,
     SendsDefault,
 }
 
@@ -261,6 +270,7 @@ impl Control {
             Self::Theme => "UI Theme",
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
+            Self::DestructivePunchFileLength => "Destructive Punch File Length",
             Self::SendsDefault => "Sends Default to",
         }
     }
@@ -379,7 +389,7 @@ const OPERATION: &[Section] = &[
             Control::Check("Console-Style Input Monitoring Indicators"),
             Control::Check("Create New Playlists when Loop Recording"),
             Control::Radios("Online Recording Starts", &["At Timecode Lock", "At Insertion or Selection"]),
-            Control::Value("Destructive Punch File Length", "25 minutes"),
+            Control::DestructivePunchFileLength,
         ],
     },
     Section {
@@ -876,6 +886,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.theme", json!({"mode": draft.theme.id()}));
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
+            let _ = app.run("ui.destructive_punch_file_length", json!({"minutes": draft.destructive_punch_minutes}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
             open = false;
             app.preferences.discard_draft();
@@ -1018,6 +1029,20 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                         ui.selectable_value(&mut draft.reduce_visual_effects, mode, crate::localization::text(mode.label()));
                     }
                 });
+        }
+        Control::DestructivePunchFileLength => {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Destructive Punch File Length"));
+                ui.add(
+                    egui::DragValue::new(&mut draft.destructive_punch_minutes)
+                        .range(1..=crate::menus::MAX_DESTRUCTIVE_PUNCH_MINUTES)
+                        .suffix(crate::localization::text(" minutes")),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(crate::localization::text(
+                    "The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes.",
+                ));
+            });
         }
         Control::UndoLevels => {
             ui.horizontal(|ui| {
@@ -1187,6 +1212,21 @@ mod tests {
     }
 
     /// Creates a complete application harness with Preferences already open.
+    /// DestructivePunch File Length is a working setting: the row is no placeholder, the command
+    /// sets what Prepare DPE Tracks and DestructivePunch use, and out-of-range lengths are refused.
+    #[test]
+    fn destructive_punch_file_length_is_a_working_setting() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+        harness.run_steps(4);
+        assert!(!harness.get_by_label("Destructive Punch File Length").accesskit_node().is_disabled(), "not a placeholder");
+        let app = harness.state_mut();
+        assert_eq!(app.run("ui.destructive_punch_file_length", json!({"minutes": 3})).unwrap()["minutes"], 3);
+        assert_eq!(app.engine.destructive_punch_minutes, 3);
+        assert!(app.run("ui.destructive_punch_file_length", json!({"minutes": 0})).is_err());
+        assert_eq!(app.engine.destructive_punch_minutes, 3, "a refused length changes nothing");
+    }
+
     fn preferences_harness(size: egui::Vec2) -> Harness<'static, SoundApp> {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.ui.show_preferences = true;

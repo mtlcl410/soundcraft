@@ -2048,6 +2048,16 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{status}; {count} new clip(s) where there was nothing to record over" => {
             "{status}; {count} clipe(s) novo(s) onde não havia nada por cima do que gravar"
         }
+        " minutes" => " minutos",
+        "Cannot record with DestructivePunch: {why}. Choose Options › Prepare DPE Tracks first." => {
+            "Não é possível gravar com DestructivePunch: {why}. Escolha Opções › Preparar faixas DPE primeiro."
+        }
+        "The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes." => {
+            "O arquivo mais curto em que uma faixa pode fazer punch com DestructivePunch, e o comprimento que Opções › Preparar faixas DPE cria."
+        }
+        "DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone" => {
+            "DestructivePunch gravou {n} punch(es) nos arquivos das faixas: não pode ser desfeito"
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

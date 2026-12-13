@@ -23,7 +23,7 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
-pub use destructive::{DestructiveTake, overwrite_source, record_destructive};
+pub use destructive::{DestructiveTake, destructive_punch_file, overwrite_source, record_destructive, record_destructive_punches};
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};

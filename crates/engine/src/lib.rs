@@ -100,6 +100,16 @@ pub enum TransportRequest {
     AllNotesOff,
 }
 
+/// The DestructivePunch File Length a new installation starts with, in minutes.
+pub const DESTRUCTIVE_PUNCH_MINUTES: u32 = 25;
+
+impl Engine {
+    /// The DestructivePunch File Length in samples at the session's rate.
+    pub fn destructive_punch_len(&self) -> Samples {
+        self.session().sample_rate.samples(f64::from(self.destructive_punch_minutes) * 60.0)
+    }
+}
+
 /// Snapshot of the transport reported back by the host (playback position etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
 pub struct TransportStatus {
@@ -214,6 +224,9 @@ pub struct Engine {
     /// The audio tracks enabled for per-track punching (Options › TrackPunch): live state like
     /// record enable, never saved with the session.
     pub trackpunch: Vec<TrackId>,
+    /// Preferences › DestructivePunch File Length, in minutes: the shortest file a track can
+    /// punch into with DestructivePunch, and what Options › Prepare DPE Tracks makes.
+    pub destructive_punch_minutes: u32,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -252,6 +265,7 @@ impl Engine {
             merge_hold: None,
             history_serial: 0,
             trackpunch: Vec::new(),
+            destructive_punch_minutes: DESTRUCTIVE_PUNCH_MINUTES,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),

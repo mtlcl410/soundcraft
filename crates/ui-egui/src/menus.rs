@@ -82,8 +82,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.theme", "Appearance", "", None),
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
+    ("ui.destructive_punch_file_length", "DestructivePunch File Length", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
 ];
+
+/// The longest DestructivePunch File Length the preference takes, in minutes (24 hours).
+pub const MAX_DESTRUCTIVE_PUNCH_MINUTES: u32 = 24 * 60;
 
 /// Extra catalog mappings handled by the UI layer.
 pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
@@ -842,6 +846,17 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.destructive_punch_file_length" => {
+            // `{minutes}` sets it (1 to 24 hours); without it the value is read back.
+            if let Some(m) = p.get("minutes") {
+                let Some(m) = m.as_u64().filter(|m| (1..=u64::from(MAX_DESTRUCTIVE_PUNCH_MINUTES)).contains(m)) else {
+                    return Some(Err(format!("minutes must be a whole number from 1 to {MAX_DESTRUCTIVE_PUNCH_MINUTES}")));
+                };
+                app.ui.destructive_punch_minutes = u32::try_from(m).unwrap_or(soundcraft_engine::DESTRUCTIVE_PUNCH_MINUTES);
+                app.engine.destructive_punch_minutes = app.ui.destructive_punch_minutes;
+            }
+            json!({"minutes": app.ui.destructive_punch_minutes})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {

@@ -51,10 +51,19 @@ pub(crate) struct TrackPunches {
     pub(crate) open: Option<Samples>,
 }
 
-/// Whether TrackPunch is the Record mode: tracks are punched one by one with their Record buttons.
+/// Whether TrackPunch or DestructivePunch is the Record mode: tracks are punched one by one with
+/// their Record buttons.
 fn trackpunch_mode(edit: &soundcraft_model::EditState) -> bool {
-    edit.record_mode == "trackpunch"
+    edit.record_mode == "trackpunch" || destructive_punch_mode(edit)
 }
+
+/// Whether DestructivePunch is the Record mode: the punches are written into each track's file.
+fn destructive_punch_mode(edit: &soundcraft_model::EditState) -> bool {
+    edit.flag("options.destructive_punch")
+}
+
+/// The crossfade a DestructivePunch writes at each edge of a punch, in seconds.
+const DESTRUCTIVE_PUNCH_CROSSFADE: f64 = 0.010;
 
 /// Each track's punches of a TrackPunch pass, the one under way closed at `stop` when given (left
 /// out otherwise).
@@ -125,6 +134,10 @@ impl SoundApp {
         {
             return;
         }
+        if let Some(why) = self.destructive_punch_unready() {
+            self.ui.status = why;
+            return;
+        }
         self.punch_pass = Some(PunchPass { tracks: trackpunch.then(Vec::new), ..PunchPass::default() });
         self.engine.transport.punch_pass = true;
         let audio = if trackpunch {
@@ -185,6 +198,21 @@ impl SoundApp {
             self.ui.status = err.to_string();
         }
         true
+    }
+
+    /// DestructivePunch: why the enabled tracks can't punch into their files, if one of them has
+    /// no usable file (a clip from the session start, at least the DestructivePunch File Length
+    /// long, in an uncompressed file it may write).
+    fn destructive_punch_unready(&self) -> Option<String> {
+        if !destructive_punch_mode(&self.engine.session().edit) {
+            return None;
+        }
+        let min_len = self.engine.destructive_punch_len();
+        let why = self
+            .trackpunch_takers()
+            .into_iter()
+            .find_map(|t| soundcraft_engine::io::destructive_punch_file(self.engine.session(), t, min_len).err())?;
+        Some(crate::localized_format!("Cannot record with DestructivePunch: {why}. Choose Options › Prepare DPE Tracks first.", why = why))
     }
 
     /// The active audio tracks enabled for TrackPunch: the ones a TrackPunch pass records.
@@ -320,6 +348,10 @@ impl SoundApp {
         let midi_ready = midi_tracks && self.midi_connected();
         if trackpunch && armed_audio && takers.is_empty() && !midi_ready {
             self.ui.status = crate::localization::text(NO_TRACKPUNCH_TRACK).into();
+            return;
+        }
+        if let Some(why) = self.destructive_punch_unready() {
+            self.ui.status = why;
             return;
         }
         // Pro Tools punches audio in on the fly only in the punch modes, QuickPunch (Options ›
@@ -620,7 +652,16 @@ impl SoundApp {
         let joins = pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial());
         // Destructive Record writes the take into the files under it; what has no file to go into
         // is placed as a normal take.
-        let (ids, destructive) = if std::mem::take(&mut self.destructive_pass) {
+        let dp_pass = pass.as_ref().is_some_and(|p| p.tracks.is_some()) && destructive_punch_mode(&self.engine.session().edit);
+        let mut dp_written = None;
+        let (ids, destructive) = if dp_pass {
+            // DestructivePunch writes each punch into its track's file: nothing to place or undo.
+            let min_len = self.engine.destructive_punch_len();
+            let xf = self.engine.session().sample_rate.samples(DESTRUCTIVE_PUNCH_CROSSFADE);
+            let done = soundcraft_engine::io::record_destructive_punches(&mut self.engine, &plan, takes, min_len, xf);
+            dp_written = Some(done.written);
+            (Vec::new(), Some(done))
+        } else if std::mem::take(&mut self.destructive_pass) {
             let done = soundcraft_engine::io::record_destructive(&mut self.engine, &plan, takes);
             (done.placed.clone(), Some(done))
         } else {
@@ -663,8 +704,11 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        if let Some(n) = dp_written.filter(|n| *n > 0) {
+            self.ui.status = crate::localized_format!("DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone", n = n);
+        }
         if let Some(done) = destructive {
-            if done.written > 0 {
+            if done.written > 0 && dp_written.is_none() {
                 self.ui.status = crate::localized_format!(
                     "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
                     count = done.written + midi_clips
@@ -1098,9 +1142,16 @@ mod tests {
         for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
             let mut app = playing_with_armed("mono");
             app.run(id, json!({"value": true})).unwrap();
-            // TrackPunch records the tracks enabled for it.
+            // TrackPunch records the tracks enabled for it; DestructivePunch punches into the
+            // track's file from the session start, here one minute long.
             let track = app.engine.session().tracks[0].id;
             app.run("mix.trackpunch", json!({"tracks": [track.0], "value": true})).unwrap();
+            app.engine.destructive_punch_minutes = 1;
+            let s = app.engine.session_mut();
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 48_000 * 60]] };
+            let src = soundcraft_engine::io::add_source(s, "DPE", audio, None, soundcraft_model::FileFormat::Wav);
+            let id = s.new_clip_id();
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(id, "DPE", src, 0, 0, 48_000 * 60));
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(1.0 / 60.0);
             assert!(!app.ui.status.contains("Punch Recording"), "{id}: {}", app.ui.status);
@@ -1285,5 +1336,21 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording);
         assert!(app.ui.status.contains("TrackPunch"), "{}", app.ui.status);
+    }
+
+    /// DestructivePunch punches into each enabled track's file from the session start: without
+    /// one, Record says so and how to make it, and nothing records.
+    #[test]
+    fn destructive_punch_without_a_file_says_how_to_prepare_one() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let t = app.engine.session().tracks[0].id;
+        app.run("options.destructive_punch", json!({"value": true})).unwrap();
+        app.run("mix.trackpunch", json!({"tracks": [t.0]})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [t.0], "value": true})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording);
+        assert!(app.ui.status.contains("Prepare DPE Tracks"), "{}", app.ui.status);
     }
 }

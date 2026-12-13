@@ -412,6 +412,108 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
     out
 }
 
+/// The file a track punches into with DestructivePunch: the audio clip of its shown playlist that
+/// starts at the session start and plays its file from the file's start, at least `min_len` long.
+/// Returns that clip's source and the clip's span, or why the track has none.
+pub fn destructive_punch_file(s: &soundcraft_model::Session, track: TrackId, min_len: Samples) -> std::result::Result<(SourceId, Range), String> {
+    let Some(t) = s.track(track) else { return Err("the track is gone".into()) };
+    let clip = t.clips().iter().find(|c| c.start == 0 && c.source().is_some());
+    let Some((clip, src)) = clip.and_then(|c| Some((c, c.source()?))) else {
+        return Err(format!("{} has no continuous clip from the session start", t.name));
+    };
+    if clip.source_offset() != 0 || clip.stretch != 1.0 {
+        return Err(format!("{}: its first clip does not play its file from the start", t.name));
+    }
+    if clip.length < min_len {
+        return Err(format!("{}: its clip from the session start is shorter than the DestructivePunch File Length", t.name));
+    }
+    Ok((src, clip.range()))
+}
+
+/// DestructivePunch: write each track's punches of a pass ([`Recording::track_punches`]) from its
+/// take into its DestructivePunch file ([`destructive_punch_file`]) in place, each punch blended
+/// in and out of the old audio with a linear crossfade of `crossfade` samples at its edges. No
+/// clip, file or undo step is added, and the take files are removed afterwards. A track without a
+/// usable file, or the part of a punch past the end of its file, is left out and reported.
+pub fn record_destructive_punches(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    min_len: Samples,
+    crossfade: Samples,
+) -> DestructiveTake {
+    let hz = e.session().sample_rate.hz();
+    let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
+    for (tid, path) in takes {
+        match tracks.iter_mut().find(|(t, _)| *t == tid) {
+            Some((_, files)) => files.push(path),
+            None => tracks.push((tid, vec![path])),
+        }
+    }
+    let mut out = DestructiveTake::default();
+    for (tid, paths) in tracks {
+        let punches: Vec<Range> = plan.track_punches.iter().find(|(t, _)| *t == tid).map(|(_, r)| r.clone()).unwrap_or_default();
+        if punches.is_empty() {
+            remove_parts(&paths);
+            continue;
+        }
+        let mut parts = Vec::new();
+        let mut len: Samples = 0;
+        for path in &paths {
+            match decode_take(path, hz) {
+                Ok((audio, resampled)) => {
+                    let n = Samples::try_from(audio.frames()).unwrap_or(0);
+                    parts.push(Part { path: path.clone(), audio, resampled, span: Range::new(len, len.saturating_add(n)) });
+                    len = len.saturating_add(n);
+                }
+                Err(err) => {
+                    out.problems.push(err.to_string());
+                    break;
+                }
+            }
+        }
+        let channels = e.session().track(tid).map_or(0, |t| t.channels());
+        let file = destructive_punch_file(e.session(), tid, min_len).and_then(|(src, span)| {
+            Ok((src, span, target(e, src, channels, &[]).map_err(|why| format!("its DestructivePunch file can't be written: {why}"))?))
+        });
+        let (src, span, dest) = match file {
+            Ok(f) => f,
+            Err(why) => {
+                out.problems.push(format!("not recorded: {why}"));
+                remove_parts(&paths);
+                continue;
+            }
+        };
+        let recorded = Range::new(plan.start, plan.start.saturating_add(len));
+        for punch in punches {
+            let Some(piece) = punch.intersect(&recorded).and_then(|p| p.intersect(&span)).filter(|p| !p.is_empty()) else { continue };
+            if piece.end < punch.end {
+                out.problems.push("a punch went past the end of its DestructivePunch file: that part was not recorded".into());
+            }
+            let n = usize::try_from(piece.len()).unwrap_or(0);
+            let mut frames = take_frames(&parts, channels, piece.start - plan.start, n);
+            let from = usize::try_from(piece.start - span.start).unwrap_or(0);
+            let xf = usize::try_from(crossfade.max(0)).unwrap_or(0).min(n / 2);
+            if xf > 0
+                && let Some(old) = e.session().pool.get(src)
+            {
+                let cut = |at: usize| -> Vec<Vec<f32>> {
+                    old.buffer.channels.iter().map(|ch| ch.get(at..at + xf).map(<[f32]>::to_vec).unwrap_or_default()).collect()
+                };
+                let (head, tail) = (cut(from), cut(from + n - xf));
+                crossfade_edges(&mut frames, &head, &tail, xf);
+            }
+            match write_source(e, src, &dest, from, frames) {
+                Ok(written) if written > 0 => out.written += 1,
+                Ok(_) => {}
+                Err(err) => out.problems.push(format!("a punch was not written: {err}")),
+            }
+        }
+        remove_parts(&paths);
+    }
+    out
+}
+
 /// Remove take files nothing was placed from; one that can't be removed is only logged.
 fn remove_parts(paths: &[PathBuf]) {
     for path in paths {
@@ -502,7 +604,15 @@ mod tests {
         let (clips, sources, undo) = (e.session().track(vox).unwrap().clips().len(), e.session().sources.len(), e.undo_history().len());
 
         write_wav(&take, 600, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 1_400, pass: None, punch: Some(Range::new(1_500, 1_800)), rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 1_400,
+            pass: None,
+            punch: Some(Range::new(1_500, 1_800)),
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+        };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!((done.written, done.placed.len()), (1, 0), "{:?}", done.problems);
         let s = e.session();
@@ -523,6 +633,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// DestructivePunch: each punch of a track goes into the track's file from the session start,
+    /// blended in and out over the crossfade; nothing is added (clip, file, undo step), and a track
+    /// without such a file is left out with the reason.
+    #[test]
+    fn destructive_punches_go_into_the_tracks_file_with_crossfades() {
+        let d = dir("dpunch");
+        let (base, take) = (d.join("Audio Files/Base.wav"), d.join("Audio Files/Vox_02.wav"));
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        write_wav(&base, 4_000, 0.0, SampleFormat::Float32);
+        super::super::add_recording(&mut e, 0, vec![(vox, base.clone())], None);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        assert!(destructive_punch_file(e.session(), vox, 5_000).is_err(), "shorter than the file length");
+        assert!(destructive_punch_file(e.session(), vox, 4_000).is_ok());
+        let (clips, sources, undo) = (e.session().track(vox).unwrap().clips().len(), e.session().sources.len(), e.undo_history().len());
+
+        write_wav(&take, 3_000, 1.0, SampleFormat::Float32);
+        let punches = vec![Range::new(1_000, 1_400), Range::new(2_000, 2_600)];
+        let plan = Recording {
+            start: 500,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: Some(Vec::new()),
+            track_punches: vec![(vox, punches.clone())],
+        };
+        let done = record_destructive_punches(&mut e, &plan, vec![(vox, take.clone())], 4_000, 40);
+        assert_eq!(done.written, punches.len(), "{:?}", done.problems);
+        let s = e.session();
+        assert_eq!((s.track(vox).unwrap().clips().len(), s.sources.len(), e.undo_history().len()), (clips, sources, undo));
+        assert!(!take.exists(), "the pass file is gone");
+        let on_disk = read(&base);
+        for p in &punches {
+            let (a, b) = (p.start as usize, p.end as usize);
+            assert!(on_disk[a + 40..b - 40].iter().all(|v| *v == 1.0), "the punch holds the take between its fades");
+            assert!(on_disk[a] > 0.0 && on_disk[a] < 0.1, "it fades in from the old audio");
+            assert!(on_disk[a..a + 40].windows(2).all(|w| w[1] > w[0]) && on_disk[b - 40..b].windows(2).all(|w| w[1] < w[0]));
+        }
+        assert!(on_disk[..1_000].iter().chain(&on_disk[1_400..2_000]).chain(&on_disk[2_600..]).all(|v| *v == 0.0), "nothing else changed");
+
+        // A track whose only clip starts later has no file to punch into.
+        let other = e.execute("track.new", &json!({"name": "Gtr", "format": "mono"})).unwrap()["tracks"][0].as_u64().map(TrackId).unwrap();
+        let late = d.join("Audio Files/Late.wav");
+        write_wav(&late, 4_000, 0.0, SampleFormat::Float32);
+        super::super::add_recording(&mut e, 100, vec![(other, late)], None);
+        write_wav(&take, 3_000, 1.0, SampleFormat::Float32);
+        let plan = Recording { track_punches: vec![(other, punches)], ..plan };
+        let done = record_destructive_punches(&mut e, &plan, vec![(other, take.clone())], 1_000, 40);
+        assert_eq!(done.written, 0);
+        assert!(!done.problems.is_empty(), "the reason is given");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn where_nothing_can_be_overwritten_the_take_is_placed_as_a_normal_take() {
         let d = dir("fallback");
@@ -536,7 +700,7 @@ mod tests {
         super::super::add_recording(&mut e, 0, vec![(vox, outside.clone())], None);
         let undo = e.undo_history().len();
         write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!(done.written, 0);
         assert_eq!(done.placed.len(), 1, "one new clip over the whole range");
