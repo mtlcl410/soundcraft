@@ -270,11 +270,17 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             if key == HeaderKey::Solo && m.solo_safe {
                 crate::solo_mute::mark_solo_safe(ui, &resp, lit);
             }
+            let resp = if key == HeaderKey::Rec && soundcraft_engine::cmd::record_safe(app.engine.session(), id) {
+                crate::solo_mute::mark_record_safe(ui, &resp)
+            } else {
+                resp
+            };
             if resp.clicked() {
                 let mods = ui.input(|i| i.modifiers);
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
+                    HeaderKey::Rec => crate::solo_mute::record_click(app, id, mods, ui.ctx().os() == egui::os::OperatingSystem::Mac),
                     _ => {
                         let _ = app.run(cmd, json!({"track": id.0}));
                     }

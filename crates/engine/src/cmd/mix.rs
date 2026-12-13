@@ -43,15 +43,24 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
-                tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
+        cmd!(
+            noundo "mix.record_arm",
+            "Record Enable",
+            [],
+            Some("Shift+R"),
+            "{tracks?, value?: bool} — a Record Safe track is never armed: it is listed in `record_safe`, and a call that can arm nothing else is refused",
+            has_selection,
+            record_arm
+        ),
+        cmd!(
+            "mix.record_safe",
+            "Record Safe",
+            [],
+            None,
+            "{tracks?, value?: bool} (toggles when omitted) — a Record Safe track can't be record-enabled; turning it on disarms the track",
+            has_selection,
+            record_safe_cmd
+        ),
         cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
             e,
             p,
@@ -217,6 +226,72 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
         set(s, *t, v);
     }
     Ok(json!({"value": v}))
+}
+
+/// Prefix of the session flag that keeps a track in Record Safe (`mix.record_safe.<track id>`).
+const RECORD_SAFE: &str = "mix.record_safe.";
+
+fn record_safe_flag(t: TrackId) -> String {
+    format!("{RECORD_SAFE}{}", t.0)
+}
+
+/// Whether `t` is in Record Safe: its record enable can't be turned on until Record Safe is off.
+/// Saved with the session, so material protected once stays protected after reopening.
+pub fn record_safe(s: &Session, t: TrackId) -> bool {
+    s.edit.flag(&record_safe_flag(t))
+}
+
+/// `mix.record_safe`: one undo step; turning it on also takes the tracks out of record enable.
+fn record_safe_cmd(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "mix.record_safe", p)?;
+    let s = e.session_mut();
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| record_safe(s, *t)));
+    for t in &tracks {
+        s.edit.set_flag(&record_safe_flag(*t), v);
+        if v && let Some(tr) = s.track_mut(*t) {
+            tr.mixer.record_arm = false;
+        }
+    }
+    Ok(json!({"value": v}))
+}
+
+/// `mix.record_arm`: toggles record enable on the tracks and their record-group siblings, live
+/// state outside Undo. Tracks in Record Safe are never armed; they are listed in `record_safe`.
+fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "mix.record_arm", p)?;
+    let s = e.runtime_session_mut();
+    let safe: Vec<TrackId> = s.tracks.iter().map(|t| t.id).filter(|t| record_safe(s, *t)).collect();
+    // Without a value, toggle by the tracks that can change: safe ones stay off either way.
+    let toggled: Vec<TrackId> = tracks.iter().copied().filter(|t| !safe.contains(t)).collect();
+    let toggled = if toggled.is_empty() { &tracks } else { &toggled };
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !toggled.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));
+    let skipped = std::cell::RefCell::new(Vec::<u64>::new());
+    let changeable = std::cell::Cell::new(false);
+    for t in &tracks {
+        set_grouped(s, *t, "record", |tr| {
+            if !tr.kind.has_playlist() {
+                return;
+            }
+            if v && safe.contains(&tr.id) {
+                let mut left = skipped.borrow_mut();
+                if !left.contains(&tr.id.0) {
+                    left.push(tr.id.0);
+                }
+            } else {
+                tr.mixer.record_arm = v;
+                changeable.set(true);
+            }
+        });
+    }
+    let skipped = skipped.into_inner();
+    if skipped.is_empty() {
+        Ok(json!({"value": v}))
+    } else if changeable.get() {
+        Ok(json!({"value": v, "record_safe": skipped}))
+    } else {
+        let names: Vec<&str> = skipped.iter().filter_map(|id| s.track(TrackId(*id)).map(|t| t.name.as_str())).collect();
+        Err(EngineError::Disabled("mix.record_arm".into(), format!("{} is in Record Safe", names.join(", "))))
+    }
 }
 
 /// Toggle live input flags without marking the saved document as changed.

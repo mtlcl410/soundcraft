@@ -550,3 +550,56 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+fn three_audio_tracks() -> (Engine, [TrackId; 3]) {
+    let mut s = Session::default();
+    let ids = ["Gtr", "Keys", "Bass"].map(|n| s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n)));
+    (Engine::new(s), ids)
+}
+
+fn armed(e: &Engine, t: TrackId) -> bool {
+    e.session().track(t).is_some_and(|tr| tr.mixer.record_arm)
+}
+
+/// A Record Safe track can't be record-enabled from any path, and the reply says why.
+#[test]
+fn record_arm_refuses_a_record_safe_track() {
+    let (mut e, [gtr, keys, _]) = three_audio_tracks();
+    e.execute("mix.record_safe", &json!({"track": gtr.0})).unwrap();
+    assert!(super::record_safe(e.session(), gtr));
+    let err = e.execute("mix.record_arm", &json!({"track": gtr.0})).unwrap_err().to_string();
+    assert!(err.contains("Record Safe"), "{err}");
+    assert!(!armed(&e, gtr));
+    // Several tracks: the safe one is skipped and listed, the others arm.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [gtr.0, keys.0], "value": true})).unwrap();
+    assert!(armed(&e, keys) && !armed(&e, gtr));
+    assert_eq!(r["record_safe"], json!([gtr.0]));
+    // Disarming is never refused, and leaving Record Safe allows arming again.
+    e.execute("mix.record_safe", &json!({"track": gtr.0})).unwrap();
+    e.execute("mix.record_arm", &json!({"track": gtr.0})).unwrap();
+    assert!(armed(&e, gtr));
+}
+
+/// A record group arms its other members but not one in Record Safe.
+#[test]
+fn record_group_skips_its_record_safe_member() {
+    let (mut e, [gtr, keys, bass]) = three_audio_tracks();
+    e.execute("track.group", &json!({"tracks": [gtr.0, keys.0, bass.0]})).unwrap();
+    e.execute("mix.record_safe", &json!({"track": bass.0})).unwrap();
+    e.execute("mix.record_arm", &json!({"track": gtr.0})).unwrap();
+    assert!(armed(&e, gtr) && armed(&e, keys) && !armed(&e, bass));
+}
+
+/// Putting an armed track in Record Safe disarms it; Record Safe is saved and undoable.
+#[test]
+fn record_safe_disarms_and_is_saved_with_the_session() {
+    let (mut e, [gtr, keys, _]) = three_audio_tracks();
+    e.execute("mix.record_arm", &json!({"tracks": [gtr.0, keys.0], "value": true})).unwrap();
+    e.execute("mix.record_safe", &json!({"track": gtr.0})).unwrap();
+    assert!(!armed(&e, gtr) && armed(&e, keys));
+    assert!(e.is_dirty(), "Record Safe is part of the saved session");
+    let reloaded: Session = serde_json::from_str(&serde_json::to_string(e.session()).unwrap()).unwrap();
+    assert!(super::record_safe(&reloaded, gtr) && !super::record_safe(&reloaded, keys));
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert!(!super::record_safe(e.session(), gtr));
+}

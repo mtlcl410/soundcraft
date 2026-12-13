@@ -1,4 +1,4 @@
-//! Modifier clicks on the track headers' Solo and Mute buttons.
+//! Modifier clicks on the track headers' Solo, Mute and Record Enable buttons.
 
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
@@ -122,4 +122,61 @@ fn alt_click_on_mute_sets_every_track_to_match() {
     assert!(!muted(&h).contains(&"Kick".to_string()));
     click(&mut h, "Mute for Snare", ALT);
     assert!(muted(&h).is_empty(), "{:?}", muted(&h));
+}
+
+fn record_safe(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    let s = h.state().engine.session();
+    s.tracks.iter().filter(|t| soundcraft_engine::cmd::record_safe(s, t.id)).map(|t| t.name.clone()).collect()
+}
+
+fn says_record_safe(h: &Harness<'_, SoundApp>, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().description().is_some_and(|d| d.contains("Record Safe"))
+}
+
+/// Ctrl-click (Command on macOS) on a Record Enable button toggles Record Safe, in the Edit and the
+/// Mix window alike; a plain click on a safe track then arms nothing and the status line says why.
+#[test]
+fn command_click_on_record_enable_toggles_record_safe() {
+    for mix in [false, true] {
+        let mut h = harness(false);
+        if mix {
+            h.state_mut().ui.window = soundcraft_ui_egui::MainWindow::Mix;
+            for _ in 0..6 {
+                step(&mut h);
+            }
+        }
+        let armed = |h: &Harness<'_, SoundApp>| on(h, |t| t.mixer.record_arm);
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert_eq!(armed(&h), ["Kick"], "mix window: {mix}");
+        click(&mut h, "Record enable for Kick", CMD);
+        assert_eq!(record_safe(&h), ["Kick"], "mix window: {mix}");
+        assert!(armed(&h).is_empty(), "Record Safe takes the track out of record enable (mix window: {mix})");
+        assert!(says_record_safe(&h, "Record enable for Kick"));
+        assert!(!says_record_safe(&h, "Record enable for Snare"));
+        click(&mut h, "Record enable for Kick", Modifiers::NONE);
+        assert!(armed(&h).is_empty(), "a safe track is not armed (mix window: {mix})");
+        assert!(h.state().ui.status.contains("Record Safe"), "{}", h.state().ui.status);
+        click(&mut h, "Record enable for Kick", CMD);
+        assert!(record_safe(&h).is_empty());
+        assert!(!says_record_safe(&h, "Record enable for Kick"), "the mark goes with Record Safe");
+    }
+}
+
+/// Adding Alt (Option) sets Record Safe on every recordable track; adding Shift as well, on the
+/// selected tracks only.
+#[test]
+fn alt_command_click_sets_record_safe_on_all_or_selected_tracks() {
+    let alt_cmd = Modifiers { alt: true, ..CMD };
+    let alt_shift_cmd = Modifiers { alt: true, shift: true, ..CMD };
+    let mut h = harness(false);
+    let recordable = on(&h, |t| matches!(t.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Instrument));
+    click(&mut h, "Record enable for Snare", alt_cmd);
+    assert_eq!(record_safe(&h), recordable);
+    click(&mut h, "Record enable for Snare", alt_cmd);
+    assert!(record_safe(&h).is_empty());
+    let pick: Vec<soundcraft_model::TrackId> =
+        h.state().engine.session().tracks.iter().filter(|t| t.name == "Kick" || t.name == "Bass").map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = pick;
+    click(&mut h, "Record enable for Kick", alt_shift_cmd);
+    assert_eq!(record_safe(&h), ["Kick", "Bass"]);
 }

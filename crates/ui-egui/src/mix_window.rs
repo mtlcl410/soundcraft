@@ -743,8 +743,13 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let _ = app.run("mix.input_monitor", json!({"track": id.0}));
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
-        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
-            let _ = app.run("mix.record_arm", json!({"track": id.0}));
+        let mut rec = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
+        if soundcraft_engine::cmd::record_safe(app.engine.session(), id) {
+            rec = crate::solo_mute::mark_record_safe(&row, &rec);
+        }
+        if rec.clicked() {
+            let mac = row.ctx().os() == egui::os::OperatingSystem::Mac;
+            crate::solo_mute::record_click(app, id, row.input(|i| i.modifiers), mac);
         }
     }
     y += 22.0;

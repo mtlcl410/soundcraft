@@ -3,6 +3,10 @@
 //! state the clicked one is switching to, so Alt-clicking a lit Solo clears every solo. Shift-click
 //! adds or removes one solo without clearing the others, even in X-OR solo mode. Ctrl-click
 //! (Command on macOS) on Solo toggles the track's Solo Safe.
+//!
+//! The Record Enable button takes the same modifier for Record Safe: Ctrl-click (Command on
+//! macOS) toggles it on the track, adding Alt (Option) toggles it on every audio, MIDI and
+//! instrument track, and adding Shift too toggles it on the selected tracks.
 
 use egui::{Modifiers, Response, Stroke, Ui, pos2};
 use serde_json::json;
@@ -22,6 +26,58 @@ pub(crate) fn mark_solo_safe(ui: &Ui, resp: &Response, lit: bool) {
     ui.painter().line_segment([pos2(r.center().x - half, y), pos2(r.center().x + half, y)], Stroke::new(1.5, ink));
     let safe = crate::localization::text("Solo Safe");
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
+}
+
+/// Marks a Record Enable button whose track is in Record Safe: the button is dimmed and crossed
+/// by a bar (so colour is not the only signal), says "Record Safe" as its accessible description,
+/// and its hover text says how to leave Record Safe.
+pub(crate) fn mark_record_safe(ui: &Ui, resp: &Response) -> Response {
+    let t = Tokens::current();
+    let r = resp.rect;
+    ui.painter().rect_filled(r, 2.0, t.panel_bg.gamma_multiply(0.6));
+    let bar = r.shrink(r.width() * 0.2);
+    ui.painter().line_segment([bar.left_bottom(), bar.right_top()], Stroke::new(1.5, t.text_dim));
+    let safe = crate::localization::text("Record Safe");
+    resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(safe));
+    resp.clone().on_hover_text(leave_record_safe_hint(ui.ctx().os() == egui::os::OperatingSystem::Mac))
+}
+
+fn leave_record_safe_hint(mac: bool) -> &'static str {
+    if mac {
+        crate::localization::text("Record Safe: Command-click to allow recording")
+    } else {
+        crate::localization::text("Record Safe: Ctrl-click to allow recording")
+    }
+}
+
+/// The tracks Record Safe applies to when it is set on all tracks: audio, MIDI and instrument.
+fn record_safe_tracks(app: &SoundApp) -> Vec<u64> {
+    let s = app.engine.session();
+    s.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Instrument)).map(|t| t.id.0).collect()
+}
+
+/// A click on `track`'s Record Enable button, with the modifiers held. `mac` picks the modifier
+/// named in the status line.
+pub(crate) fn record_click(app: &mut SoundApp, track: TrackId, mods: Modifiers, mac: bool) {
+    let safe = soundcraft_engine::cmd::record_safe(app.engine.session(), track);
+    if mods.command {
+        let tracks = if mods.alt && mods.shift {
+            let selected = &app.engine.session().edit.selected_tracks;
+            let mut tracks: Vec<u64> = record_safe_tracks(app).into_iter().filter(|t| selected.contains(&TrackId(*t))).collect();
+            if !tracks.contains(&track.0) {
+                tracks.push(track.0);
+            }
+            tracks
+        } else if mods.alt {
+            record_safe_tracks(app)
+        } else {
+            vec![track.0]
+        };
+        let _ = app.run("mix.record_safe", json!({"tracks": tracks, "value": !safe}));
+    } else if app.run("mix.record_arm", json!({"track": track.0})).is_err() && safe {
+        let name = app.engine.session().track(track).map(|t| t.name.clone()).unwrap_or_default();
+        app.ui.status = crate::localized_format!("{} is in Record Safe. {}", name, leave_record_safe_hint(mac));
+    }
 }
 
 /// Every track a Solo or Mute button can change: all but the master. Hidden and inactive tracks are

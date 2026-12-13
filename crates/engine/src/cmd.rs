@@ -65,6 +65,7 @@ mod panic_probe {
 
 pub use clip_more::is_looped;
 pub use file::bounce_job;
+pub use mix::record_safe;
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
