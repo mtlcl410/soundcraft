@@ -1622,21 +1622,21 @@ mod tests {
         }
     }
 
-    /// Enable Automation in Record is a working checkbox, on by default: a click applies on OK,
+    /// Enable Automation in Record is a working checkbox, off by default: a click applies on OK,
     /// not on Cancel, never touches the session, and the window opens again showing it as it is.
     #[test]
     fn enable_automation_in_record_applies_on_ok_and_not_on_cancel() {
         const LABEL: &str = "Enable Automation in Record";
-        for (button, expected) in [("OK", false), ("Cancel", true)] {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
             let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
             harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
             harness.run_steps(4);
-            assert!(harness.state().ui.automation_in_record, "on by default");
+            assert!(!harness.state().ui.automation_in_record, "off by default");
             let check = harness.get_by_label(LABEL);
             assert!(!check.accesskit_node().is_disabled(), "the checkbox is not a placeholder");
             check.click();
             harness.run_steps(2);
-            assert!(harness.state().ui.automation_in_record, "staged until {button}");
+            assert!(!harness.state().ui.automation_in_record, "staged until {button}");
             harness.get_by_label(button).click();
             harness.run_steps(2);
             assert_eq!(harness.state().ui.automation_in_record, expected, "after {button}");

@@ -340,20 +340,24 @@ fn a_write_pass_replaces_the_automation_it_plays_over() {
     assert_eq!(lane.value_at(10 * q, 0.0), -30.0);
 }
 
-/// Enable Automation in Record: with it off, a Write-mode track writes nothing during a record
-/// pass, and writes again once the pass is punched out while playing; with it on, the record pass
-/// writes like a playback pass.
+/// Enable Automation in Record: off (the default), a Write-mode track writes nothing during a
+/// record pass, also after a punch-out while the transport plays on, and the pass leaves no undo
+/// step; with it on, the record pass writes like a playback pass. A new playback pass writes again.
 #[test]
 fn automation_in_record_decides_whether_a_record_pass_writes() {
+    let fresh = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    assert!(!fresh.ui.automation_in_record, "off by default");
     for on in [true, false] {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
         app.run("ui.automation_in_record", json!({"value": on})).unwrap();
         let q = i64::from(app.engine.session().sample_rate.hz()) / 4;
         app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+        let undo_before = app.engine.undo_history().len();
         // A record pass in progress, the playhead moved by hand (the headless app has no input
         // to record from and no audio engine to move it).
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
+        app.record_pass = true;
         app.engine.transport.position = 0;
         for _ in 0..4 {
             app.engine.transport.position += q;
@@ -362,20 +366,54 @@ fn automation_in_record_decides_whether_a_record_pass_writes() {
         let points = |app: &SoundApp| {
             app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
         };
-        let during_pass = points(&app);
-        assert_eq!(during_pass > 0, on, "points written during the record pass with the setting {on}");
-        // Punched out, still playing: a playback pass writes whatever the setting.
+        assert_eq!(points(&app) > 0, on, "points written during the record pass with the setting {on}");
+        // Punched out, still playing: the same pass, so the setting still decides.
         app.engine.transport.recording = false;
-        let resumed_at = app.engine.transport.position;
         for _ in 0..4 {
             app.engine.transport.position += q;
             app.write_automation();
         }
-        let lane = app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
-        assert!(lane.points.iter().any(|p| p.at >= resumed_at && p.at > 2 * q), "playback after the punch-out writes ({on})");
-        if !on {
-            assert!(lane.points.iter().all(|p| p.at >= resumed_at), "nothing from the record pass");
+        assert_eq!(points(&app) > 0, on, "points written after the punch-out with the setting {on}");
+        app.stop_play();
+        app.write_automation();
+        assert_eq!(app.engine.undo_history().len() > undo_before, on, "undo step left by the pass with the setting {on}");
+        // A later playback pass writes whatever the setting.
+        app.engine.transport.playing = true;
+        for _ in 0..4 {
+            app.engine.transport.position += q;
+            app.write_automation();
         }
+        assert!(points(&app) > 0, "a playback pass writes ({on})");
+    }
+}
+
+/// With Enable Automation in Record on, a Latch track touched before the punch-in keeps writing
+/// straight through the punch-in and the punch-out.
+#[test]
+fn latch_writes_straight_through_a_punch_with_automation_in_record_on() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("ui.automation_in_record", json!({"value": true})).unwrap();
+    let q = i64::from(app.engine.session().sample_rate.hz()) / 4;
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "latch"})).unwrap();
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.engine.transport.playing = true;
+    app.engine.transport.position = 0;
+    // Latched before the punch.
+    app.touched.insert(kick);
+    let step = |app: &mut SoundApp, recording: bool| {
+        app.engine.transport.recording = recording;
+        if recording {
+            app.record_pass = true;
+        }
+        app.engine.transport.position += q;
+        app.write_automation();
+    };
+    for recording in [false, false, true, true, true, false, false] {
+        step(&mut app, recording);
+    }
+    let lane = app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
+    for at in [2 * q, 4 * q, 6 * q] {
+        assert!(lane.points.iter().any(|p| p.at == at), "a Latch point at {at} (before, in and after the punch)");
     }
 }
 

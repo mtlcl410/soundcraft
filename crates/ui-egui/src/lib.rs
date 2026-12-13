@@ -165,8 +165,8 @@ pub struct UiState {
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
     /// Automation is written during record passes as well as during playback (Preferences ›
-    /// Operation › Enable Automation in Record). On by default: playback passes always write, and
-    /// record passes did too before the setting existed.
+    /// Operation › Enable Automation in Record). Off by default: a record pass, from its start to
+    /// Stop, writes no automation; playback passes always write.
     pub automation_in_record: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
@@ -252,7 +252,7 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
-            automation_in_record: true,
+            automation_in_record: false,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -425,6 +425,9 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
+    /// The transport run under way recorded at some point: from the first record start (or
+    /// punch-in) until Stop it is a record pass, punched out or not.
+    pub(crate) record_pass: bool,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,

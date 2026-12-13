@@ -67,6 +67,7 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.recording = false;
+        self.record_pass = false;
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -149,6 +150,7 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.record_pass = true;
         self.record_heard_lag = 0;
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output
@@ -319,15 +321,17 @@ impl SoundApp {
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step. During a record pass this only
-    /// happens with Preferences › Operation › Enable Automation in Record on.
+    /// dragged during it, its fader included, are one undo step. During a record pass (from its
+    /// start to Stop, punched out or not) this only happens with Preferences › Operation › Enable
+    /// Automation in Record on; then Latch writes straight through punch-ins and punch-outs.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         const PASS: &str = "automation_pass";
         let playing = self.is_playing();
-        if playing && self.engine.transport.recording && !self.ui.automation_in_record {
-            // Enable Automation in Record is off: a record pass writes no automation. What it
-            // plays back is unchanged; writing goes on once the pass ends (a punch-out while playing).
+        if playing && (self.engine.transport.recording || self.record_pass) && !self.ui.automation_in_record {
+            // Enable Automation in Record is off: a record pass writes no automation, also where
+            // it is punched out, and leaves no undo step. What it plays back is unchanged; the
+            // next playback pass writes again.
             self.engine.hold_merge(None);
             self.touched.clear();
             self.touched_sends.clear();
@@ -456,6 +460,7 @@ impl SoundApp {
                     self.touched.clear();
                     self.touched_sends.clear();
                     self.last_write_at = i64::MIN;
+                    self.record_pass = false;
                     self.edit_layout.follow_hold = false;
                     self.meters.clear();
                     self.main_meter = MeterDisplay::default();
