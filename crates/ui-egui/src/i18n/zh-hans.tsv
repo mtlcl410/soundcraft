@@ -586,6 +586,7 @@
 	Built-in	内置
 	Bus	总线
 	Busses	总线
+	Default Output Bus	默认输出总线
 	CLAP	CLAP
 	Cancel	取消
 	Cannot record: {error}	无法录音：{error}

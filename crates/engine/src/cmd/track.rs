@@ -317,6 +317,12 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
         crate::no_input::assign_first_input(s, id);
+        if matches!(kind, TrackKind::Audio | TrackKind::Aux | TrackKind::Instrument | TrackKind::Folder) {
+            let output = super::setup_more::default_output_bus(s, format);
+            if let Some(t) = s.track_mut(id) {
+                t.mixer.output = output;
+            }
+        }
         if let Some(t) = s.track_mut(id) {
             if let Some(tb) = ticks {
                 t.ticks_timebase = tb;

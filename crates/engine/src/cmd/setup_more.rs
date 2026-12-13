@@ -72,6 +72,15 @@ pub fn specs() -> Vec<CommandSpec> {
             io_setup
         ),
         cmd!(
+            "setup.default_output_bus",
+            "Default Output Bus",
+            [],
+            None,
+            "{format: mono|stereo|…, output: main|bus name} — the output a new track of that format gets",
+            always,
+            set_default_output_bus
+        ),
+        cmd!(
             "setup.current_timecode",
             "Current Timecode Position...",
             ["Setup"],
@@ -291,7 +300,52 @@ fn peripherals(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn io_state(s: &Session) -> Value {
-    json!({"busses": s.busses, "outputs": s.outputs})
+    let defaults: serde_json::Map<String, Value> = s
+        .edit
+        .values
+        .keys()
+        .filter_map(|k| k.strip_prefix(DEFAULT_OUTPUT_KEY))
+        .filter_map(ChannelFormat::from_id)
+        .filter_map(|f| match default_output_bus(s, f) {
+            Route::Bus(bus) => s.bus(bus).map(|b| (f.label().to_string(), json!(b.name))),
+            _ => None,
+        })
+        .collect();
+    json!({"busses": s.busses, "outputs": s.outputs, "default_output_bus": defaults})
+}
+
+/// Session value holding the bus id a new track of a format is routed to, as
+/// `io.default_output_bus.<format>`. Absent: the main output.
+const DEFAULT_OUTPUT_KEY: &str = "io.default_output_bus.";
+
+/// The output a new track of `format` gets: the Default Output Bus chosen for that format, or the
+/// main output when none is chosen or its bus is gone.
+pub fn default_output_bus(s: &Session, format: ChannelFormat) -> Route {
+    s.edit
+        .values
+        .get(&format!("{DEFAULT_OUTPUT_KEY}{}", format.label()))
+        .filter(|id| id.fract() == 0.0 && **id >= 0.0)
+        .map(|id| BusId(*id as u64))
+        .filter(|bus| s.bus(*bus).is_some())
+        .map_or(Route::Main, Route::Bus)
+}
+
+fn set_default_output_bus(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "setup.default_output_bus";
+    let f = str_param(p, "format").ok_or_else(|| bad(id, "`format` required"))?;
+    let format = ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?;
+    let output = str_param(p, "output").map(str::trim).ok_or_else(|| bad(id, "`output` required (main or a bus name)"))?;
+    let s = e.session_mut();
+    let key = format!("{DEFAULT_OUTPUT_KEY}{}", format.label());
+    if output.eq_ignore_ascii_case("main") {
+        s.edit.values.remove(&key);
+        return Ok(json!({"format": format.label(), "output": "main"}));
+    }
+    let bus = s.bus_by_name(output).ok_or_else(|| bad(id, format!("no bus `{output}`")))?;
+    let (bus_id, name) = (bus.id, bus.name.clone());
+    // Bus ids are small counters; an f64 holds them exactly.
+    s.edit.values.insert(key, bus_id.0 as f64);
+    Ok(json!({"format": format.label(), "output": name}))
 }
 
 /// Disconnect every track input, output and send that used bus `bid`.
@@ -343,6 +397,7 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
             let bid: BusId = s.bus_by_name(&name).map(|b| b.id).ok_or_else(|| bad(id, format!("no bus `{name}`")))?;
             s.busses.retain(|b| b.id != bid);
             unroute_bus(s, bid);
+            s.edit.values.retain(|k, v| !(k.starts_with(DEFAULT_OUTPUT_KEY) && *v == bid.0 as f64));
         }
         "create_output" => {
             if s.outputs.iter().any(|o| o.name.eq_ignore_ascii_case(&name)) {
@@ -786,5 +841,48 @@ mod tests {
         assert_eq!(src.name, "hit");
         assert!(e.session().pool.get(sample).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// New tracks take the Default Output Bus of their format; renaming the bus keeps it, deleting
+    /// it falls back to the main output, and the choice is one undo step saved with the session.
+    #[test]
+    fn new_tracks_follow_the_default_output_bus_of_their_format() {
+        let mut e = Engine::default();
+        e.execute("mix.new_bus", &json!({"name": "Stems", "format": "stereo"})).unwrap();
+        e.execute("mix.new_bus", &json!({"name": "Dialog", "format": "mono"})).unwrap();
+        let out = |e: &mut Engine, p: Value| {
+            let id = e.execute("track.new", &p).unwrap()["tracks"][0].as_u64().unwrap();
+            e.session().track(TrackId(id)).unwrap().mixer.output.clone()
+        };
+        assert_eq!(out(&mut e, json!({"format": "stereo"})), Route::Main);
+
+        let before = e.undo_history().len();
+        e.execute("setup.default_output_bus", &json!({"format": "stereo", "output": "Stems"})).unwrap();
+        e.execute("setup.default_output_bus", &json!({"format": "mono", "output": "dialog"})).unwrap();
+        assert_eq!(e.undo_history().len(), before + 2, "each choice is one undo step");
+        let stems = e.session().bus_by_name("Stems").unwrap().id;
+        let dialog = e.session().bus_by_name("Dialog").unwrap().id;
+        assert_eq!(out(&mut e, json!({"format": "stereo"})), Route::Bus(stems));
+        assert_eq!(out(&mut e, json!({"format": "mono"})), Route::Bus(dialog));
+        assert_eq!(out(&mut e, json!({"kind": "aux", "format": "stereo"})), Route::Bus(stems), "an Aux Input too");
+        assert_eq!(out(&mut e, json!({"kind": "instrument"})), Route::Bus(stems), "an instrument track is stereo");
+        assert_eq!(out(&mut e, json!({"format": "5.1"})), Route::Main, "a format without a choice keeps the main output");
+        assert_eq!(e.execute("setup.io", &json!({})).unwrap()["default_output_bus"], json!({"Mono": "Dialog", "Stereo": "Stems"}));
+
+        // The choice survives a save and reopen.
+        let text = serde_json::to_string(e.session()).unwrap();
+        let reopened: soundcraft_model::Session = serde_json::from_str(&text).unwrap();
+        assert_eq!(super::default_output_bus(&reopened, ChannelFormat::Stereo), Route::Bus(stems));
+
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": "Stems", "new_name": "Mix Stems"})).unwrap();
+        assert_eq!(out(&mut e, json!({"format": "stereo"})), Route::Bus(stems), "renaming keeps the choice");
+        e.execute("setup.io", &json!({"action": "delete_bus", "name": "Mix Stems"})).unwrap();
+        assert_eq!(out(&mut e, json!({"format": "stereo"})), Route::Main, "a deleted bus falls back to the main output");
+        e.execute("setup.default_output_bus", &json!({"format": "mono", "output": "main"})).unwrap();
+        assert_eq!(out(&mut e, json!({"format": "mono"})), Route::Main);
+
+        assert!(e.execute("setup.default_output_bus", &json!({"format": "stereo", "output": "Nope"})).is_err());
+        assert!(e.execute("setup.default_output_bus", &json!({"format": "weird", "output": "main"})).is_err());
+        assert!(e.execute("setup.default_output_bus", &json!({"format": "stereo"})).is_err());
     }
 }

@@ -765,6 +765,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Built-in" => "Integrados",
         "Bus" => "Bus",
         "Busses" => "Buses",
+        "Default Output Bus" => "Bus de salida predeterminado",
         "Bypass" => "Bypass",
         "Bypass Insert" => "Bypass del inserto",
         "Bypass Inserts" => "Bypass de los insertos",

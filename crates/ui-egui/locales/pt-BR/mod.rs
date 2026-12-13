@@ -73,6 +73,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Buffer size" => "Tamanho do buffer",
         "Built-in" => "Integrados",
         "Busses" => "Buses",
+        "Default Output Bus" => "Barramento de saída padrão",
         "Bypass" => "Ignorar",
         "Cancel" => "Cancelar",
         "Check for Updates" => "Verificar atualizações",

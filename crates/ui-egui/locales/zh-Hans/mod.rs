@@ -185,6 +185,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Bus" => "总线",
         "Bus name: {name}" => "总线名称：{name}",
         "Busses" => "总线",
+        "Default Output Bus" => "默认输出总线",
         "Bypass" => "旁通",
         "Bypass Insert" => "旁通插入",
         "Bypass Inserts" => "旁通插入",

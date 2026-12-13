@@ -927,6 +927,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
             let n = app.engine.session().busses.len() + 1;
             let _ = app.run("mix.new_bus", json!({"name": format!("Bus {n}")}));
         }
+        default_output_bus_rows(app, ui);
         ui.separator();
         ui.label(egui::RichText::new(crate::localization::text("Outputs")).strong());
         // Main output format: stereo, or a surround format (the mix and master faders follow).
@@ -949,6 +950,50 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         }
     });
     app.ui.show_io_setup = open;
+}
+
+/// The Default Output Bus per track format: where a new track of that format is routed. Mono and
+/// stereo, and the main format when it is wider.
+fn default_output_bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use soundcraft_model::{ChannelFormat, Route};
+    let session = app.engine.session();
+    let main = session.main_format();
+    let mut formats = vec![ChannelFormat::Mono, ChannelFormat::Stereo];
+    if main.channels() > 2 {
+        formats.push(main);
+    }
+    let busses: Vec<String> = session.busses.iter().map(|b| b.name.clone()).collect();
+    let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
+    let current: Vec<String> = formats
+        .iter()
+        .map(|f| match soundcraft_engine::cmd::default_output_bus(session, *f) {
+            Route::Bus(bus) => session.bus(bus).map_or_else(|| main_name.clone(), |b| b.name.clone()),
+            _ => main_name.clone(),
+        })
+        .collect();
+    ui.add_space(4.0);
+    let heading = ui.label(egui::RichText::new(crate::localization::text("Default Output Bus")).strong());
+    egui::Grid::new("default_output_bus").num_columns(2).show(ui, |ui| {
+        for (format, shown) in formats.into_iter().zip(current) {
+            let row = ui.label(crate::localization::text(format.label()));
+            let mut picked = None;
+            let combo = egui::ComboBox::from_id_salt(("default_output_bus", format.label())).selected_text(shown.clone()).show_ui(ui, |ui| {
+                if ui.selectable_label(shown == main_name, &main_name).clicked() {
+                    picked = Some("main".to_string());
+                }
+                for bus in &busses {
+                    if ui.selectable_label(&shown == bus, bus).clicked() {
+                        picked = Some(bus.clone());
+                    }
+                }
+            });
+            combo.response.labelled_by(row.id).labelled_by(heading.id);
+            if let Some(output) = picked {
+                let _ = app.run("setup.default_output_bus", json!({"format": format.label(), "output": output}));
+            }
+            ui.end_row();
+        }
+    });
 }
 
 /// Setup › Keyboard Shortcuts.
