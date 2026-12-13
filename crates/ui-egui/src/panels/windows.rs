@@ -753,6 +753,21 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
             let _ = app.run("options.delay_compensation", json!({"value": dc}));
         }
+        let mut ignore = !app.engine.session().edit.flag(soundcraft_engine::io::STOP_ON_DROPOUT);
+        if crate::widgets::checkbox(ui, &mut ignore, crate::localization::text("Ignore errors during playback/record"))
+            .on_hover_text(crate::localization::text(
+                "On: an audio dropout is reported and playback or recording goes on. Off: playback or recording stops at the dropout, keeping the take up to there.",
+            ))
+            .changed()
+        {
+            let _ = app.engine.execute("setup.playback_engine", &json!({"ignore_errors": ignore}));
+        }
+        if app.dropouts.count > 0 {
+            ui.label(
+                egui::RichText::new(crate::localized_format!("Audio dropouts in the last take: {count}", count = app.dropouts.count))
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
         if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
             app.reconnect_audio();
         }
@@ -878,6 +893,11 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     {
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
+    if id == "setup.playback_engine"
+        && let Some(on) = p.get("ignore_errors").and_then(Value::as_bool)
+    {
+        app.engine.execute("setup.playback_engine", &json!({"ignore_errors": on})).map_err(|e| e.to_string())?;
+    }
     let applied = app.player.as_ref().is_some_and(|player| !player.silent);
     let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
         Some(player) => (
@@ -897,6 +917,7 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
         "delay_compensation": app.engine.session().edit.delay_compensation,
+        "ignore_errors": !app.engine.session().edit.flag(soundcraft_engine::io::STOP_ON_DROPOUT),
     }))
 }
 

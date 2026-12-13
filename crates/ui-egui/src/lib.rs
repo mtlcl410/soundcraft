@@ -438,6 +438,8 @@ pub struct SoundApp {
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
+    /// Audio dropouts of the current (or last) record pass.
+    dropouts: app::Dropouts,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,

@@ -105,6 +105,25 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "{at} and {more} more places" => "{at} e mais {more} lugares",
+        "Use a larger buffer size, or turn on Ignore errors during playback/record in Setup › Playback Engine." => {
+            "Use um tamanho de buffer maior ou ative Ignorar erros durante a reprodução/gravação em Configuração › Mecanismo de reprodução."
+        }
+        "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}" => {
+            "Gravação interrompida: o áudio falhou em {when}. A tomada é mantida até ali. {then}"
+        }
+        "Playback stopped: the audio dropped out at {when}. {then}" => "Reprodução interrompida: o áudio falhou em {when}. {then}",
+        "Audio dropout while recording at {when} ({count} in this take so far)." => {
+            "Falha de áudio durante a gravação em {when} ({count} nesta tomada até agora)."
+        }
+        "{count} audio dropout(s) during the take, at {at}; marked on the timeline" => {
+            "{count} falha(s) de áudio durante a tomada, em {at}; marcadas na linha do tempo"
+        }
+        "Ignore errors during playback/record" => "Ignorar erros durante a reprodução/gravação",
+        "On: an audio dropout is reported and playback or recording goes on. Off: playback or recording stops at the dropout, keeping the take up to there." => {
+            "Ativado: a falha de áudio é informada e a reprodução ou gravação continua. Desativado: a reprodução ou gravação para na falha, mantendo a tomada até ali."
+        }
+        "Audio dropouts in the last take: {count}" => "Falhas de áudio na última tomada: {count}",
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",

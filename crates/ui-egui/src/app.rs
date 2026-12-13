@@ -10,12 +10,14 @@ use super::{
 mod audio;
 mod commands;
 mod control;
+mod dropouts;
 mod files;
 mod input;
 mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use dropouts::Dropouts;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -55,6 +57,7 @@ impl SoundApp {
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
+            dropouts: dropouts::Dropouts::default(),
             take_plan: None,
             ui: UiState::default(),
             audio_health_report: None,
@@ -256,6 +259,7 @@ impl SoundApp {
         }
         self.watch_output();
         self.watch_input();
+        self.watch_dropouts();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {

@@ -310,6 +310,25 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retard (ticks)",
         "Delay Compensation" => "Compensation du délai",
         "Delay compensation" => "Compensation du délai",
+        "{at} and {more} more places" => "{at} et {more} autres endroits",
+        "Use a larger buffer size, or turn on Ignore errors during playback/record in Setup › Playback Engine." => {
+            "Utilisez une taille de tampon plus grande, ou activez Ignorer les erreurs pendant la lecture/l'enregistrement dans Configuration › Moteur de lecture."
+        }
+        "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}" => {
+            "Enregistrement arrêté : l'audio a décroché à {when}. La prise est conservée jusque-là. {then}"
+        }
+        "Playback stopped: the audio dropped out at {when}. {then}" => "Lecture arrêtée : l'audio a décroché à {when}. {then}",
+        "Audio dropout while recording at {when} ({count} in this take so far)." => {
+            "Décrochage audio pendant l'enregistrement à {when} ({count} dans cette prise jusqu'ici)."
+        }
+        "{count} audio dropout(s) during the take, at {at}; marked on the timeline" => {
+            "{count} décrochage(s) audio pendant la prise, à {at} ; marqués sur la timeline"
+        }
+        "Ignore errors during playback/record" => "Ignorer les erreurs pendant la lecture/l'enregistrement",
+        "On: an audio dropout is reported and playback or recording goes on. Off: playback or recording stops at the dropout, keeping the take up to there." => {
+            "Activé : un décrochage audio est signalé et la lecture ou l'enregistrement continue. Désactivé : la lecture ou l'enregistrement s'arrête au décrochage, en gardant la prise jusque-là."
+        }
+        "Audio dropouts in the last take: {count}" => "Décrochages audio dans la dernière prise : {count}",
         "Delete" => "Supprimer",
         "Delete Group" => "Supprimer le groupe",
         "Delete Memory Location" => "Supprimer l'emplacement mémoire",

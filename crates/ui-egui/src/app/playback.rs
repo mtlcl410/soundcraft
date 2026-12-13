@@ -149,6 +149,7 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.begin_dropouts();
         self.record_heard_lag = 0;
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output
@@ -280,7 +281,7 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        let ids = soundcraft_engine::io::place_recording_noting_dropouts(&mut self.engine, &plan, takes, &self.dropouts.at);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -312,6 +313,10 @@ impl SoundApp {
         if let Some(p) = problem {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+        if let Some(note) = self.dropout_note() {
+            log::warn!("recording: {note}");
+            self.ui.status = format!("{} ({note})", self.ui.status);
         }
     }
 

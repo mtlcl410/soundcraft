@@ -920,6 +920,25 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
+        "{at} and {more} more places" => "{at} y {more} lugares más",
+        "Use a larger buffer size, or turn on Ignore errors during playback/record in Setup › Playback Engine." => {
+            "Use un tamaño de búfer mayor o active Ignorar errores durante la reproducción/grabación en Configuración › Motor de reproducción."
+        }
+        "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}" => {
+            "Grabación detenida: el audio se cortó en {when}. La toma se conserva hasta ahí. {then}"
+        }
+        "Playback stopped: the audio dropped out at {when}. {then}" => "Reproducción detenida: el audio se cortó en {when}. {then}",
+        "Audio dropout while recording at {when} ({count} in this take so far)." => {
+            "Corte de audio durante la grabación en {when} ({count} en esta toma hasta ahora)."
+        }
+        "{count} audio dropout(s) during the take, at {at}; marked on the timeline" => {
+            "{count} corte(s) de audio durante la toma, en {at}; marcados en la línea de tiempo"
+        }
+        "Ignore errors during playback/record" => "Ignorar errores durante la reproducción/grabación",
+        "On: an audio dropout is reported and playback or recording goes on. Off: playback or recording stops at the dropout, keeping the take up to there." => {
+            "Activado: se informa del corte de audio y la reproducción o grabación continúa. Desactivado: la reproducción o grabación se detiene en el corte y conserva la toma hasta ahí."
+        }
+        "Audio dropouts in the last take: {count}" => "Cortes de audio en la última toma: {count}",
         "Delete" => "Eliminar",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",

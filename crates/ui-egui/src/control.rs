@@ -604,6 +604,10 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),
                     "buffer_default": !player.silent && player.device_buffer.is_none(),
                     "health": h,
+                    // Dropouts of the record pass running, else of the last one, and where they
+                    // were heard (timeline samples, the first 32).
+                    "take_dropouts": {"count": app.dropouts.count, "at": app.dropouts.at, "recording": app.engine.transport.recording},
+                    "ignore_errors": !app.engine.session().edit.flag(soundcraft_engine::io::STOP_ON_DROPOUT),
                 }))
             }
             None => err("no audio output"),

@@ -105,6 +105,8 @@ struct Shared {
     dropped: AtomicUsize,
     /// Input callbacks so far, to tell a device that stopped sending.
     beats: AtomicU64,
+    /// Overruns (dropouts) the input device reported since it opened.
+    xruns: AtomicU64,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
@@ -114,7 +116,7 @@ struct Shared {
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, fault, failed }
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, xruns: AtomicU64::new(0), fault, failed }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -193,9 +195,12 @@ where
             crate::mark_audio_thread();
             // cpal 0.18 reports every operation through one error type; a device that went away
             // or a stream that must be rebuilt (`StreamInvalidated`) stops capture.
-            // `DeviceChanged` (a rerouted default device) and an xrun are not faults.
+            // `DeviceChanged` (a rerouted default device) and an xrun are not faults; an xrun is
+            // counted as a dropout.
             if crate::devices::stream_lost(&e) {
                 let _ = errors.fault.compare_exchange(0, GONE, Ordering::Relaxed, Ordering::Relaxed);
+            } else if e.kind() == cpal::ErrorKind::Xrun {
+                errors.xruns.fetch_add(1, Ordering::Relaxed);
             }
             log::warn!("input stream error: {e}");
         },
@@ -331,6 +336,11 @@ impl Recorder {
             self.seen = (beats, Instant::now());
         }
         (self.seen.1.elapsed() >= STALL).then(|| Trouble::Device(format!("“{name}” stopped sending audio")))
+    }
+
+    /// Overruns (dropouts) the input device reported since it opened.
+    pub fn xruns(&self) -> u64 {
+        self.shared.xruns.load(Ordering::Relaxed)
     }
 
     /// Input the current take has lost to a slow disk so far, in milliseconds.

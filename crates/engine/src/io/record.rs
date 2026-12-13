@@ -51,7 +51,26 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 
 /// Place recorded take files as `plan` says, as one undo step ("Record").
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch)
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[])
+}
+
+/// The session flag that stops playback and recording at an audio dropout. Off, the default, is
+/// "Ignore errors during playback/record": the pass goes on and its dropouts are reported.
+pub const STOP_ON_DROPOUT: &str = "engine.stop_on_dropout";
+
+/// The name of the memory location that marks an audio dropout heard during a take.
+pub const DROPOUT_MARKER: &str = "Dropout";
+
+/// [`place_recording`], and a memory location named [`DROPOUT_MARKER`] at each of `dropouts`
+/// (timeline positions where the audio dropped out during the pass), in the same undo step.
+/// Nothing is marked when no clip is placed.
+pub fn place_recording_noting_dropouts(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+    dropouts: &[Samples],
+) -> Vec<soundcraft_model::ClipId> {
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, dropouts)
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
@@ -62,7 +81,7 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None)
+    add_recording_in(e, start, takes, pass, None, &[])
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
@@ -73,6 +92,7 @@ fn add_recording_in(
     takes: Vec<(TrackId, PathBuf)>,
     pass: Option<Samples>,
     punch: Option<Range>,
+    dropouts: &[Samples],
 ) -> Vec<soundcraft_model::ClipId> {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
@@ -104,6 +124,17 @@ fn add_recording_in(
         out.extend(clips);
     }
     if !out.is_empty() {
+        let names: Vec<String> = out.iter().filter_map(|id| e.session().find_clip(*id).map(|(_, c)| c.name.clone())).collect();
+        let comments = format!("Audio dropout while recording {}", names.join(", "));
+        for &at in dropouts {
+            let s = e.session_mut();
+            let number = crate::free_marker_number(s);
+            let id = s.add_marker(DROPOUT_MARKER, soundcraft_model::MarkerKind::Marker, at.max(0), at.max(0));
+            if let Some(m) = s.markers.iter_mut().find(|m| m.id == id) {
+                m.number = number;
+                m.comments.clone_from(&comments);
+            }
+        }
         e.push_undo("Record", before);
     }
     out
@@ -287,6 +318,31 @@ mod record_tests {
         assert_eq!((src.name.as_str(), src.path.as_str(), src.unsaved, src.frames), ("Vox_02", "Audio Files/Vox_02.wav", false, 4_800));
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dropouts heard during a take are marked where they happened, in the take's own undo
+    /// step; a pass that placed nothing marks nothing.
+    #[test]
+    fn dropouts_during_a_take_are_marked_with_it_in_one_undo_step() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-dropout-take-{}", std::process::id()));
+        let path = dir.join("Audio Files/Vox_01.wav");
+        write_take(&path, 4_800);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan = Recording { start: 1_000, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let markers_before = e.session().markers.len();
+        let clips = place_recording_noting_dropouts(&mut e, &plan, vec![(vox, path.clone())], &[2_000, 3_500]);
+        assert_eq!(clips.len(), 1);
+        let marks: Vec<_> = e.session().markers.iter().skip(markers_before).map(|m| (m.name.clone(), m.start, m.comments.clone())).collect();
+        let note = "Audio dropout while recording Vox_01".to_string();
+        assert_eq!(marks, vec![(DROPOUT_MARKER.to_string(), 2_000, note.clone()), (DROPOUT_MARKER.to_string(), 3_500, note)]);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().find_clip(clips[0]).is_none());
+        assert_eq!(e.session().markers.len(), markers_before, "the marks go with the take");
+        // Nothing placed (an unreadable file): no marks.
+        assert!(place_recording_noting_dropouts(&mut e, &plan, vec![(vox, dir.join("missing.wav"))], &[2_000]).is_empty());
+        assert_eq!(e.session().markers.len(), markers_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
