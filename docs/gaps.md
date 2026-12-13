@@ -15,7 +15,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
-| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio only; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
+| G-01 | **Alpha blocker.** Output routing to named paths within the main mix's width on every system, and to every interface output on Core Audio and on a multichannel WASAPI endpoint; no input mapping or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import only; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
@@ -60,8 +60,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   3–4; moving the path to channel 7 while it plays silences them, and moving it back restores
   them. Paths on ADAT outputs 17–18 and 21–22 (past the 16-channel main) play at the track's level.
   The assignment survives save and reopen. With a 2-channel output device, I/O Setup marks the
-  path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
-  there must fit within it.
+  path Unavailable and playback goes on. Shared-mode WASAPI opens every channel of the endpoint
+  (the layout set in the Windows sound settings) at the chosen rate, so a path on outputs 3–4 of a
+  multichannel endpoint plays; an interface whose driver lists each pair as its own endpoint
+  ("Analog (3+4)") reaches only the chosen endpoint's pair. Other hosts open only the main mix's
+  width, so a path there must fit within it.
   A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) renders what reaches
   the main path and nothing else: tracks and sends assigned to other paths are left out, even a
   path that shares the main path's channels, so such a bounce can differ from what playback
@@ -91,7 +94,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
 - **Missing:** full hardware input mapping in I/O Setup, outputs past the main mix's width outside
-  Core Audio, one duplex stream on one clock (input and output are still separate cpal streams),
+  Core Audio and WASAPI, one duplex stream on one clock (input and output are still separate cpal streams),
   latency reporting and record-offset compensation, ASIO in official builds (owner decision:
   Steinberg's SDK is proprietary or GPLv3), JACK, and verification on Linux. The mix
   still runs in fixed 512-sample blocks.

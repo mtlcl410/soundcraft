@@ -119,11 +119,37 @@ fn core_audio_opens_every_interface_output() {
     assert_eq!(opened("CoreAudio"), Some(30), "named paths on outputs 3-30 need the whole device");
     let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
     assert_eq!(pick_output_config(&builtin, &[48_000], output_width("CoreAudio", 2)).map(|(c, _, _)| c.channels), Some(2));
-    // WASAPI lists an interface's pairs as separate devices, and a desktop output may upmix:
-    // only the main mix's width opens there.
-    for host in ["WASAPI", "ALSA", "JACK", "PulseAudio"] {
+    // A device there may offer narrower and wider layouts of one output and upmix: only the main
+    // mix's width opens there (WASAPI: `a_multichannel_wasapi_endpoint_opens_every_channel_at_the_chosen_rate`).
+    for host in ["ALSA", "JACK", "PulseAudio"] {
         assert_eq!(output_width(host, 2), 2, "{host}");
     }
+}
+
+/// Shared-mode WASAPI lists one width per endpoint (the layout set in the Windows sound
+/// settings) at every rate its converter takes. A multichannel endpoint opens all its channels,
+/// so a named path on outputs 3-4 (a headphone mix) is heard, and at the chosen rate: before, no
+/// configuration fit the main mix's width, so the device default opened at the rate Windows runs
+/// it at and the chosen rate was ignored. A stereo endpoint is unchanged.
+#[test]
+fn a_multichannel_wasapi_endpoint_opens_every_channel_at_the_chosen_rate() {
+    use crate::stream::{output_width, pick_device_output_config};
+    let endpoint = |channels: u16| -> Vec<cpal::SupportedStreamConfigRange> {
+        [44_100, 48_000, 88_200, 96_000].into_iter().map(|rate| range(channels, rate, rate, cpal::SampleFormat::F32)).collect()
+    };
+    let open = |configs: &[cpal::SupportedStreamConfigRange], rates: &[u32]| {
+        pick_device_output_config("WASAPI", configs, rates, 2, || panic!("WASAPI keeps the requested rate"))
+            .map(|(c, _, _)| (c.channels, c.sample_rate))
+    };
+    assert_eq!(open(&endpoint(8), &[44_100]), Some((8, 44_100)), "every channel of an 8-channel endpoint at the chosen rate");
+    assert_eq!(open(&endpoint(4), &[96_000, 48_000]), Some((4, 96_000)));
+    assert_eq!(open(&endpoint(2), &[44_100]), Some((2, 44_100)), "a stereo endpoint as before");
+    // A rate the endpoint does not list: the session rate next, else the device default.
+    assert_eq!(open(&endpoint(8), &[192_000, 48_000]), Some((8, 48_000)));
+    assert_eq!(open(&endpoint(8), &[192_000]), None);
+    // A surround main mix on a wider endpoint opens the whole endpoint too.
+    assert_eq!(pick_device_output_config("WASAPI", &endpoint(8), &[48_000], 6, || None).map(|(c, _, _)| c.channels), Some(8));
+    assert_eq!(output_width("WASAPI", 2), soundcraft_mix::MAX_HARDWARE_CHANNELS as u16);
 }
 
 /// Opening every output of an interface must not switch its hardware rate: an interface that
@@ -150,7 +176,7 @@ fn a_widened_output_opens_at_the_rate_the_interface_runs_at() {
     assert_eq!(open("CoreAudio", &[96_000], None), None);
     // Hosts that open only the main mix's width find no stereo configuration here and fall back
     // to the default configuration, as before.
-    assert_eq!(open("WASAPI", &[96_000], Some(48_000)), None);
+    assert_eq!(open("ALSA", &[96_000], Some(48_000)), None);
     // A device with a configuration within the main mix's width keeps the chosen rate, as before
     // the output was widened (built-in speakers).
     let builtin = [range(2, 44_100, 96_000, cpal::SampleFormat::F32)];
