@@ -869,12 +869,18 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "ui.audio_track_record_lock" | "ui.transport_record_lock" => {
             let setting = if id == "ui.audio_track_record_lock" { &mut app.ui.audio_track_record_lock } else { &mut app.ui.transport_record_lock };
             // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            let before = *setting;
             match p.get("value") {
                 None => {}
                 Some(Value::Bool(value)) => *setting = *value,
                 Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
             }
-            json!({"value": *setting})
+            let value = *setting;
+            if id == "ui.transport_record_lock" && before && !value {
+                // Unchecking Transport Record Lock disarms the transport.
+                app.leave_record_ready();
+            }
+            json!({"value": value})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

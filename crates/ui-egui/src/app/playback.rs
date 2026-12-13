@@ -13,7 +13,7 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 }
 
 /// The status line in Record Ready.
-const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
+const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again cancels.";
 
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
@@ -59,9 +59,10 @@ impl SoundApp {
 
     #[track_caller]
     pub(crate) fn stop_play(&mut self) {
-        // Stop in Record Ready disarms it, recording nothing.
+        // A stop forced on the transport (a lost device, a closed session) ends Record Ready too,
+        // recording nothing; the Stop the user asks for keeps it (`stop_transport`).
         let armed = self.record_ready();
-        self.disarm_record_ready("Record Ready off: Stop was pressed.");
+        self.leave_record_ready();
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
@@ -113,9 +114,14 @@ impl SoundApp {
     /// Transport Record Lock on, a record pass ended this way leaves the transport in Record Ready
     /// (`may_stay_armed`: false for a punch-out by Record), except in Destructive Record. Stops
     /// forced by a lost device or by closing the session use [`Self::stop_play`] and keep neither.
+    /// Stop never disarms an armed transport, whichever way Transport Record Lock is set: Record
+    /// Ready stays until Record is pressed again or the lock is turned off.
     pub(crate) fn stop_transport(&mut self, may_stay_armed: bool) {
         let was_recording = self.engine.transport.recording;
         let was_running = was_recording || self.engine.transport.playing;
+        if !was_running && self.record_ready() {
+            return;
+        }
         self.stop_play();
         if !was_running {
             return;
@@ -147,8 +153,8 @@ impl SoundApp {
     }
 
     /// Record Ready: the Record button was pressed with the transport stopped. The Record buttons
-    /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again or
-    /// Stop leave it without recording.
+    /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again leaves
+    /// it without recording. Stop keeps it.
     pub fn record_ready(&self) -> bool {
         self.engine.transport.record_ready
     }
@@ -178,7 +184,7 @@ impl SoundApp {
         }
     }
 
-    /// Record again or Stop in Record Ready: leave it and say so (`why` is the status line).
+    /// Record again in Record Ready: leave it and say so (`why` is the status line).
     #[track_caller]
     fn disarm_record_ready(&mut self, why: &'static str) {
         if self.record_ready() {
@@ -846,6 +852,73 @@ mod tests {
         assert!(!app.record_ready(), "Destructive Record");
     }
 
+    /// Stop never disarms an armed transport, whichever way Transport Record Lock is set: armed by
+    /// the Record button or kept armed by the lock after a pass, it stays in Record Ready until
+    /// Record is pressed again.
+    #[test]
+    fn stop_never_disarms_an_armed_transport() {
+        for lock in [false, true] {
+            let mut app = armed("audio");
+            app.run("ui.transport_record_lock", json!({"value": lock})).unwrap();
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.record_ready(), "lock {lock}");
+            for _ in 0..2 {
+                app.engine.transport_requests.push(TransportRequest::Stop);
+                app.handle_transport(1.0 / 60.0);
+                assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording, "Stop keeps it armed (lock {lock})");
+            }
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.record_ready(), "Record again disarms (lock {lock})");
+        }
+        // Kept armed by the lock after a pass: a later Stop keeps it armed too.
+        let mut app = pass_with_locks(true, true);
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready(), "a second Stop");
+    }
+
+    /// Turning Transport Record Lock off disarms the transport; turning it on, or setting it off
+    /// again, leaves Record Ready as it is.
+    #[test]
+    fn turning_transport_record_lock_off_disarms_the_transport() {
+        let mut app = pass_with_locks(true, true);
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.run("ui.transport_record_lock", json!({"value": true})).unwrap();
+        assert!(app.record_ready(), "set on again");
+        app.run("ui.transport_record_lock", json!({"value": false})).unwrap();
+        assert!(!app.record_ready(), "unchecked");
+        // Armed by the Record button with the lock already off: setting it off again changes nothing.
+        let mut app = armed("audio");
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("ui.transport_record_lock", json!({"value": false})).unwrap();
+        assert!(app.record_ready());
+    }
+
+    /// Transport Record Lock on and Audio Track Record Lock off: after a record pass and Stop the
+    /// transport stays armed and the audio track is out of record enable, so Play then refuses with
+    /// the reason and nothing plays.
+    #[test]
+    fn transport_lock_without_track_lock_leaves_an_armed_transport_with_nothing_to_record() {
+        let mut app = pass_with_locks(false, true);
+        app.run("mix.record_arm", json!({"tracks": ["Keys"], "value": false})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready(), "the transport stays armed");
+        assert_eq!(arms(&app), [false, false], "the audio track is disarmed");
+        app.engine.transport_requests.push(TransportRequest::TogglePlay);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.is_playing() && !app.engine.transport.recording, "nothing plays");
+        assert!(app.ui.status.contains("record-enabled"), "says why: {:?}", app.ui.status);
+    }
+
     /// An app with one record-enabled `kind` track and no audio engine.
     fn armed(kind: &str) -> SoundApp {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -947,8 +1020,8 @@ mod tests {
         }
     }
 
-    /// Stop in Record Ready only disarms: with Insertion Follows Playback on, the selection made
-    /// while armed stays (the playhead last stopped elsewhere).
+    /// Stop in Record Ready keeps it armed and moves nothing: with Insertion Follows Playback on,
+    /// the selection made while armed stays (the playhead last stopped elsewhere).
     #[test]
     fn stop_in_record_ready_keeps_the_selection_with_insertion_following_playback() {
         let mut app = armed("audio");
@@ -961,7 +1034,7 @@ mod tests {
         assert!(app.record_ready());
         app.run("transport.stop", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
-        assert!(!app.record_ready());
+        assert!(app.record_ready());
         assert_eq!(app.engine.session().edit.selection, punch);
     }
 
@@ -984,18 +1057,16 @@ mod tests {
         }
     }
 
-    /// Record again and Stop end Record Ready with a message, never an empty status line.
+    /// Record again ends Record Ready with a message, never an empty status line.
     #[test]
     fn leaving_record_ready_by_a_gesture_says_so() {
-        for (cmd, says) in [("transport.record_ready", "Record was pressed again"), ("transport.stop", "Stop was pressed")] {
-            let mut app = armed("audio");
-            app.run("transport.record_ready", json!({})).unwrap();
-            app.handle_transport(1.0 / 60.0);
-            assert!(app.record_ready());
-            app.run(cmd, json!({})).unwrap();
-            app.handle_transport(1.0 / 60.0);
-            assert!(!app.record_ready());
-            assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
-        }
+        let mut app = armed("audio");
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready());
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready());
+        assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains("Record was pressed again"), "{:?}", app.ui.status);
     }
 }

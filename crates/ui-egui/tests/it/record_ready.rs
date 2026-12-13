@@ -1,5 +1,5 @@
 //! Record Ready: from stop, the Record button arms the transport (it flashes) and nothing rolls;
-//! Play or Space then starts the pass, and Record again or Stop disarms. F12 and Cmd+Space
+//! Play or Space then starts the pass, and Record again disarms (Stop leaves it armed). F12 and Cmd+Space
 //! (Ctrl+Space) still record at once.
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
@@ -77,7 +77,7 @@ fn record_from_stop_arms_without_rolling_and_play_starts_the_pass() {
 }
 
 #[test]
-fn space_starts_the_pass_and_record_again_or_stop_disarms_without_recording() {
+fn space_starts_the_pass_and_record_again_disarms_without_recording_while_stop_keeps_it_armed() {
     let mut h = armed();
     click(&mut h, "transport.record_ready");
     key(&mut h, Key::Space, Modifiers::NONE);
@@ -86,13 +86,13 @@ fn space_starts_the_pass_and_record_again_or_stop_disarms_without_recording() {
     assert_eq!(state(&mut h), (false, false, false));
     let clips = h.state().engine.session().tracks[0].clips().len();
     let undo = h.state().engine.undo_label().map(str::to_owned);
-    for leave in ["transport.record_ready", "transport.stop"] {
-        click(&mut h, "transport.record_ready");
-        assert!(state(&mut h).0);
-        click(&mut h, leave);
-        assert_eq!(state(&mut h), (false, false, false), "{leave} leaves Record Ready");
-        assert!(h.state().ui.status.starts_with("Record Ready off: "), "{leave} says why: {}", h.state().ui.status);
-    }
+    click(&mut h, "transport.record_ready");
+    assert!(state(&mut h).0);
+    click(&mut h, "transport.stop");
+    assert_eq!(state(&mut h), (true, false, false), "Stop keeps the transport armed");
+    click(&mut h, "transport.record_ready");
+    assert_eq!(state(&mut h), (false, false, false), "Record again leaves Record Ready");
+    assert!(h.state().ui.status.starts_with("Record Ready off: "), "says why: {}", h.state().ui.status);
     assert_eq!(h.state().engine.session().tracks[0].clips().len(), clips, "nothing recorded");
     assert_eq!(h.state().engine.undo_label().map(str::to_owned), undo, "no undo step");
 }
@@ -186,6 +186,8 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
             assert_eq!(selected(&h), [true, true], "{os:?}: Record Ready, on every frame");
         }
         click(&mut h, "transport.stop");
+        assert_eq!(selected(&h), [true, true], "{os:?}: Stop keeps it armed");
+        click(&mut h, "transport.record_ready");
         assert_eq!(selected(&h), [false, false], "{os:?}");
     }
 }
