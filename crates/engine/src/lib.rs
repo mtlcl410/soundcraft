@@ -453,14 +453,20 @@ impl Engine {
     /// Put `audio` in place of the decoded audio of source `id`, in the session and in every Undo
     /// and Redo step that holds the same audio as the session does now: the file behind it was
     /// overwritten, so no step may bring the old sound back. Steps keep their clips and edits; only
-    /// what the source sounds like changes. No undo step is made. The saved state takes it too when
-    /// the source is already on disk (so the session does not count as modified for it); audio
-    /// still waiting to be written by Save leaves the session modified.
+    /// what the source sounds like (and its length, when it grew) changes. No undo step is made.
+    /// The saved state takes it too when the source is already on disk (so the session does not
+    /// count as modified for it); audio still waiting to be written by Save leaves the session
+    /// modified.
     pub fn replace_source_audio(&mut self, id: soundcraft_model::SourceId, audio: Arc<soundcraft_model::SourceAudio>) {
         let Some(old) = self.doc.pool.get(id).cloned() else { return };
+        let frames = audio.frames() as u64;
         let swap = |doc: &mut Arc<Session>| {
             if doc.pool.get(id).is_some_and(|a| Arc::ptr_eq(a, &old)) {
-                Arc::make_mut(doc).pool.insert(id, Arc::clone(&audio));
+                let doc = Arc::make_mut(doc);
+                doc.pool.insert(id, Arc::clone(&audio));
+                if let Some(src) = doc.sources.iter_mut().find(|s| s.id == id) {
+                    src.frames = frames;
+                }
             }
         };
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
@@ -469,7 +475,33 @@ impl Engine {
         if self.doc.source(id).is_some_and(|src| !src.unsaved) {
             swap(&mut self.saved);
         }
-        self.session_mut().pool.insert(id, audio);
+        let doc = self.session_mut();
+        doc.pool.insert(id, audio);
+        if let Some(src) = doc.sources.iter_mut().find(|s| s.id == id) {
+            src.frames = frames;
+        }
+    }
+
+    /// Make the session's next id larger than every id any Undo or Redo step holds, so ids taken
+    /// next are new in the whole history (for [`Engine::apply_to_history`]).
+    pub fn reserve_ids_past_history(&mut self) {
+        let top = self.undo.iter().chain(&self.redo).map(|h| h.doc.next_id).fold(self.doc.next_id, u64::max);
+        if top > self.doc.next_id {
+            self.session_mut().next_id = top;
+        }
+    }
+
+    /// Apply `edit` to every Undo and Redo step (not to the session itself), with no undo step of
+    /// its own: for a change that can't be undone, such as clips a destructive recording added,
+    /// so that no step takes it back out. Every step's next id is raised to the session's. Take
+    /// the ids the change uses after [`Engine::reserve_ids_past_history`].
+    pub fn apply_to_history(&mut self, edit: impl Fn(&mut Session)) {
+        let next = self.doc.next_id;
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            let doc = Arc::make_mut(&mut entry.doc);
+            edit(doc);
+            doc.next_id = doc.next_id.max(next);
+        }
     }
 
     /// Record an undo point manually (for interactive gestures committed by the UI).

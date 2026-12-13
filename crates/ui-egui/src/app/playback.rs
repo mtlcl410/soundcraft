@@ -354,10 +354,10 @@ impl SoundApp {
             self.ui.status = why;
             return;
         }
-        // Pro Tools punches audio in on the fly only in the punch modes, QuickPunch (Options ›
-        // Punch Recording), TrackPunch and DestructivePunch: in Normal, Loop and Destructive
-        // Record an audio punch is a record range set before recording, while MIDI punches in
-        // during playback in any mode (Reference Guide p.772, 773, 776, 833).
+        // Audio punches in on the fly only in the punch modes, QuickPunch (Options › Punch
+        // Recording), TrackPunch and DestructivePunch: in Normal, Loop and Destructive Record an
+        // audio punch is a record range set before recording, while MIDI punches in during
+        // playback in any mode.
         let punch_mode = soundcraft_engine::cmd::punches_audio_on_the_fly(&self.engine.session().edit);
         let skipped_audio = audio_tracks && self.is_playing() && !punch_mode;
         if skipped_audio && !midi_ready {
@@ -650,10 +650,11 @@ impl SoundApp {
             }
         }
         let joins = pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial());
-        // Destructive Record writes the take into the files under it; what has no file to go into
-        // is placed as a normal take.
         let dp_pass = pass.as_ref().is_some_and(|p| p.tracks.is_some()) && destructive_punch_mode(&self.engine.session().edit);
         let mut dp_written = None;
+        // Destructive Record writes the take into the files under it, and records new files and
+        // clips where there is nothing under it; over a clip whose file can't be written, the
+        // take is placed as a normal take.
         let (ids, destructive) = if dp_pass {
             // DestructivePunch writes each punch into its track's file: nothing to place or undo.
             let min_len = self.engine.destructive_punch_len();
@@ -663,7 +664,7 @@ impl SoundApp {
             (Vec::new(), Some(done))
         } else if std::mem::take(&mut self.destructive_pass) {
             let done = soundcraft_engine::io::record_destructive(&mut self.engine, &plan, takes);
-            (done.placed.clone(), Some(done))
+            (done.added.iter().chain(&done.placed).copied().collect::<Vec<_>>(), Some(done))
         } else {
             (soundcraft_engine::io::place_recording_in_pass(&mut self.engine, &plan, takes, joins), None)
         };
@@ -713,13 +714,18 @@ impl SoundApp {
                     "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
                     count = done.written + midi_clips
                 );
-                if !done.placed.is_empty() {
+                if !done.added.is_empty() {
                     self.ui.status = crate::localized_format!(
                         "{status}; {count} new clip(s) where there was nothing to record over",
                         status = self.ui.status,
-                        count = done.placed.len()
+                        count = done.added.len()
                     );
                 }
+            } else if !done.added.is_empty() {
+                self.ui.status = crate::localized_format!(
+                    "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone",
+                    count = done.added.len() + midi_clips
+                );
             }
             if let Some(first) = done.problems.first() {
                 self.ui.status = format!("{} ({first})", self.ui.status);
@@ -1113,10 +1119,10 @@ mod tests {
         app
     }
 
-    /// Normal, Loop and Destructive Record: Record during playback does not punch audio in. Pro
-    /// Tools punches audio on the fly only in QuickPunch, TrackPunch and DestructivePunch; in the
-    /// other modes a punch is set up as a record range before recording (Reference Guide p.772,
-    /// 776, 833). The status line says how to punch instead of the press doing nothing silently.
+    /// Normal, Loop and Destructive Record: Record during playback does not punch audio in. Audio
+    /// punches on the fly only in QuickPunch, TrackPunch and DestructivePunch; in the other modes a
+    /// punch is set up as a record range before recording. The status line says how to punch
+    /// instead of the press doing nothing silently.
     #[test]
     fn record_while_playing_does_not_punch_audio_in_without_punch_recording() {
         for mode in [None, Some("options.loop_record"), Some("options.destructive_record")] {
@@ -1159,8 +1165,8 @@ mod tests {
         }
     }
 
-    /// MIDI is punched on the fly in Normal Record mode too (Reference Guide p.773, 833): a MIDI
-    /// track punches in during playback with Punch Recording off.
+    /// MIDI is punched on the fly in Normal Record mode too: a MIDI track punches in during
+    /// playback with Punch Recording off.
     #[test]
     fn record_while_playing_punches_midi_in_without_punch_recording() {
         let mut app = playing_with_armed("midi");
