@@ -579,15 +579,15 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
         if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
             let _ = app.run("mix.input_monitor", json!({"track": id.0}));
         }
-        let mut record_label = crate::localized_format!("Record enable for {}", track.name);
-        let punch = app.engine.trackpunch.contains(&id);
-        if punch {
-            record_label = format!("{record_label} ({})", crate::localization::text("TrackPunch enabled"));
-        }
-        let resp = rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label);
-        if punch {
-            row.painter().rect_stroke(resp.rect, 2.0, egui::Stroke::new(2.0, t.punch_enabled), egui::StrokeKind::Inside);
-        }
+        let record_label = crate::localized_format!("Record enable for {}", track.name);
+        // TrackPunch mode: the button shows the track's TrackPunch state; the tooltip stays.
+        let resp = match app.trackpunch_look(id) {
+            Some(look) => {
+                let name = format!("{record_label} ({})", crate::localization::text(look.label()));
+                crate::widgets::trackpunch_rec_toggle(&mut row, vec2(bw, 18.0), look, &name, &record_label)
+            }
+            None => rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label),
+        };
         if !app.trackpunch_gesture(id, &resp) && resp.clicked() {
             let _ = app.run("mix.record_arm", json!({"track": id.0}));
         }

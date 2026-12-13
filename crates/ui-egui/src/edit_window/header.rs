@@ -4,6 +4,7 @@ use super::{
     Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
+use crate::app::TrackPunchLook;
 
 /// Draw one track header: resize edge, selection and context menu, folder/options control, automation-lane toggle,
 /// name and the remaining track controls.
@@ -234,12 +235,12 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             (HeaderKey::Solo, m.solo, false, "mix.solo", mixes),
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
         ];
-        let punch = app.engine.trackpunch.contains(&id);
+        let punch = app.trackpunch_look(id);
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
             if !shown {
                 continue;
             }
-            let punch = punch && key == HeaderKey::Rec;
+            let punch = punch.filter(|_| key == HeaderKey::Rec);
             let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), track, key, lit, implied, punch);
             if key == HeaderKey::Rec && app.trackpunch_gesture(id, &resp) {
                 continue;
@@ -486,9 +487,9 @@ enum HeaderKey {
 
 /// Record, input, solo or mute: `lit` gives the key its colour, `implied` a dark shade of it (a
 /// mute that another track's solo implies). Record keys stay dark red when off, as in Pro Tools.
-/// `punch`: the track is enabled for TrackPunch (Record button only): the button is ringed in the
-/// TrackPunch colour and its name says so.
-fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, implied: bool, punch: bool) -> egui::Response {
+/// `punch`: the Record button's state in TrackPunch mode (grey, steady blue, blinking red and blue,
+/// solid red); its accessible name says which, and the tooltip stays the same.
+fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, implied: bool, punch: Option<TrackPunchLook>) -> egui::Response {
     let track_name = track.name.as_str();
     let t = Tokens::current();
     let (source_label, color) = match key {
@@ -507,13 +508,17 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, imp
         HeaderKey::Mute => "M",
     };
     let mut name = crate::localized_format!("{} for {}", label, track_name);
-    if punch {
-        name = format!("{name} ({})", crate::localization::text("TrackPunch enabled"));
+    if let Some(look) = punch {
+        name = format!("{name} ({})", crate::localization::text(look.label()));
     }
     let resp = ui.interact(r, ui.scope_id().with((source_label, track.id.0)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
     let rec = key == HeaderKey::Rec;
-    let (tint, k) = if lit {
+    let punch_colour = punch.map(|look| crate::widgets::trackpunch_colour(ui, look));
+    let lit = punch_colour.map_or(lit, |c| c.is_some());
+    let (tint, k) = if let Some(c) = punch_colour {
+        c.map_or((color, 0.0), |c| (c, 0.85))
+    } else if lit {
         (color, 0.85)
     } else if implied {
         (shade(color, -0.35), 0.55)
@@ -532,10 +537,8 @@ fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, imp
         t.text
     };
     if rec {
-        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
-        if punch {
-            ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, t.punch_enabled), StrokeKind::Inside);
-        }
+        let off = if punch.is_some() { t.text_dim } else { t.text.lerp_to_gamma(color, 0.3) };
+        ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { off });
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
