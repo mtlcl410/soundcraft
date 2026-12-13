@@ -61,6 +61,32 @@ fn note_off_at_the_clip_end_on_a_block_boundary_releases_the_note() {
     assert!(peak(30_000..48_000) < 1e-4, "the note must be released at the clip end");
 }
 
+/// Two notes of one pitch that overlap: the second is struck while the first still sounds, and the
+/// pitch keeps sounding until the later note-off. Only then is it released.
+#[test]
+fn overlapping_notes_of_one_pitch_sound_until_the_last_note_off() {
+    use soundcraft_midi::Note;
+    let mut s = synth_session(-6.0);
+    if let Some(ins) = s.tracks[0].instrument.as_mut() {
+        ins.params.insert("amp_release".into(), 20.0);
+    }
+    let clip = &mut s.tracks[0].playlist_mut().unwrap().clips[0];
+    clip.length = 96_000;
+    if let ClipContent::Midi { sequence } = &mut clip.content {
+        // 0 to 24,000 samples, then 12,000 to 48,000 (960 ticks is half a second at 120 bpm).
+        sequence.notes = vec![
+            Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 },
+            Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 480, length: 1440 },
+        ];
+    }
+    for block in [480, 512] {
+        let out = render_range(&s, Range::new(0, 96_000), block);
+        let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        assert!(peak(30_000..46_000) > 0.01, "block {block}: the first note-off ended the later note");
+        assert!(peak(54_000..96_000) < 1e-4, "block {block}: the pitch must be released at the last note-off");
+    }
+}
+
 #[test]
 fn stored_instrument_params_reach_the_plugin() {
     // #152: a saved instrument level of -12 dB must render quieter than -6 dB.

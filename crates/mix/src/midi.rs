@@ -71,19 +71,29 @@ pub(crate) fn schedule_notes(
         // The block in clip ticks, one tick wider on each side so rounding never drops an event.
         let near = s.tempo.samples_to_ticks(pos, sr).saturating_sub(base).saturating_sub(1)
             ..=s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_add(1);
-        for n0 in &sequence.notes {
+        // A note as it plays: the Real-Time Properties applied.
+        let played = |n0: &soundcraft_midi::Note| {
             let mut n = *n0;
             n.velocity = (i64::from(n.velocity) + dv).clamp(1, 127) as u8;
             n.pitch = (i64::from(n.pitch) + dp).clamp(0, 127) as u8;
             n.length = ((n.length as f64 * dur) as i64).max(1);
             n.start = n.start.saturating_add(delay).max(0);
+            n
+        };
+        // Where a played note starts and ends, in samples; its end is held to the clip end.
+        let span = |n: &soundcraft_midi::Note| {
+            let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
+            let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
+            (on, off)
+        };
+        for n0 in &sequence.notes {
+            let n = played(n0);
             // A note whose on and off both fall outside the block sends nothing: skip it before
             // converting its positions, so a long sequence costs a comparison per note per block.
             if n.start > *near.end() || n.start.saturating_add(n.length) < *near.start() {
                 continue;
             }
-            let on = s.tempo.tick_to_samples(base.saturating_add(n.start), sr);
-            let off = s.tempo.tick_to_samples(base.saturating_add(n.start).saturating_add(n.length), sr).min(clip.end());
+            let (on, off) = span(&n);
             if on >= clip.end() {
                 continue;
             }
@@ -93,7 +103,10 @@ pub(crate) fn schedule_notes(
                     held.push(n.pitch);
                 }
             }
-            if off >= pos && off < end {
+            // Instruments end notes by pitch: while another note of this pitch in the clip still
+            // sounds, this note-off would cut it short, so only the last of overlapping notes ends
+            // the pitch.
+            if off >= pos && off < end && !sounds_on(sequence, n0, off, &played, &span) {
                 let at = usize::try_from(off - pos).unwrap_or(0);
                 if live.holds(n.pitch) {
                     live.clip_off_held_back(n.pitch, at);
@@ -115,6 +128,31 @@ pub(crate) fn schedule_notes(
             }
         }
     }
+}
+
+/// Whether a note of the same pitch as `this`, other than it, in `sequence` has started before `at`
+/// and ends after it, as played (`played`, `span`). The notes are sorted by start, so the search
+/// stops at the first note that starts at or after `at`.
+fn sounds_on(
+    sequence: &soundcraft_midi::Sequence,
+    this: &soundcraft_midi::Note,
+    at: Samples,
+    played: &impl Fn(&soundcraft_midi::Note) -> soundcraft_midi::Note,
+    span: &impl Fn(&soundcraft_midi::Note) -> (Samples, Samples),
+) -> bool {
+    for other in &sequence.notes {
+        if std::ptr::eq(other, this) || other.pitch != this.pitch {
+            continue;
+        }
+        let (on, off) = span(&played(other));
+        if on >= at {
+            break;
+        }
+        if off > at {
+            return true;
+        }
+    }
+    false
 }
 
 /// A controller event as a MIDI 1.0 message on channel 1 (where the notes go), with `transpose`
