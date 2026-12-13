@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.punch_crossfade", "Punch Recording Crossfade Length", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -920,6 +921,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.punch_crossfade" => {
+            if let Some(v) = p.get("ms") {
+                let max = crate::app::PUNCH_CROSSFADE_MAX_MS;
+                let Some(ms) = v.as_f64().filter(|ms| ms.is_finite() && (0.0..=max).contains(ms)) else {
+                    return Some(Err(format!("punch crossfade length must be a number of milliseconds from 0 to {max}, not {v}")));
+                };
+                app.ui.punch_crossfade_ms = ms;
+            }
+            json!({"ms": app.ui.punch_crossfade_ms})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

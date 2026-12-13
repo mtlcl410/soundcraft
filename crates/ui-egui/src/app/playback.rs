@@ -12,6 +12,9 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+/// The longest punch crossfade the preference takes, in milliseconds.
+pub(crate) const PUNCH_CROSSFADE_MAX_MS: f64 = 100.0;
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -157,7 +160,9 @@ impl SoundApp {
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
-            self.plan_recording(takes, None);
+            // A punch on the fly is crossfaded with the material around it, as the setting says.
+            let crossfade = self.engine.session().sample_rate.samples(self.ui.punch_crossfade_ms.clamp(0.0, PUNCH_CROSSFADE_MAX_MS) / 1000.0);
+            self.plan_recording(takes, None, crossfade);
             return;
         }
         let e = self.engine.session().edit.clone();
@@ -168,7 +173,7 @@ impl SoundApp {
             self.record_start = sel.start;
             self.punch = None;
             self.start_play(sel.start, None, Some(sel));
-            self.plan_recording(takes, Some(sel.len()));
+            self.plan_recording(takes, Some(sel.len()), 0);
         } else {
             // Record into the selection when there is one (punch), with pre/post-roll if enabled;
             // the take is trimmed back to the punch range afterwards.
@@ -178,15 +183,17 @@ impl SoundApp {
             self.punch = (!sel.is_empty()).then_some(sel);
             let end = (!sel.is_empty()).then_some(sel.end + post);
             self.start_play(from, end, None);
-            self.plan_recording(takes, None);
+            self.plan_recording(takes, None, 0);
         }
     }
 
-    /// Remember where the armed `takes` go (split into passes of `pass` when loop recording) and
-    /// autosave that plan with the session.
-    fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
+    /// Remember where the armed `takes` go (split into passes of `pass` when loop recording, with
+    /// `crossfade`-long crossfades into the material around them) and autosave that plan with the
+    /// session.
+    fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>, crossfade: Samples) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
-        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes });
+        self.take_plan =
+            Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes, punch_crossfade: crossfade });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -279,6 +286,7 @@ impl SoundApp {
             punch: self.punch,
             rate: 0,
             takes: Vec::new(),
+            punch_crossfade: 0,
         });
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
@@ -621,6 +629,7 @@ mod tests {
             punch: app.punch,
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            punch_crossfade: 0,
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);

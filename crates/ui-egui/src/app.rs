@@ -16,6 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use playback::PUNCH_CROSSFADE_MAX_MS;
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]

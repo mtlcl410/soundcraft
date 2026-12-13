@@ -1,5 +1,5 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{AutoFade, ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
@@ -286,6 +286,7 @@ fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usi
 fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
+    let auto_len = crate::clips::auto_fade_len(s);
     for clip in t.clips() {
         if clip.muted || !clip.is_audio() {
             continue;
@@ -296,15 +297,16 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             }
             continue;
         }
+        let auto = AutoFade::for_clip(auto_len, clip, t.clips());
         match clip_fx_params(s, clip.id.0) {
-            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch),
+            None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch, auto),
             Some(params) => {
                 let nch = strip.buf.len();
                 if strip.clipbuf.len() != nch || strip.clipbuf.first().map_or(0, Vec::len) < frames {
                     strip.clipbuf = vec![vec![0.0; frames.max(strip.scratch.len())]; nch];
                 }
                 zero_buf(&mut strip.clipbuf, frames);
-                render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch);
+                render_clip(s, clip, pos, frames, &mut strip.clipbuf, &mut strip.scratch, auto);
                 let fx = strip.clip_fx.entry(clip.id.0).or_insert_with(|| ClipFx::new(s.sample_rate.as_f64() as f32, nch));
                 fx.configure(params);
                 fx.process(&mut strip.clipbuf, frames);

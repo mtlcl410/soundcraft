@@ -1874,7 +1874,7 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
         let params = crate::clips::clip_fx_params(s, c.id.0).unwrap();
         let mut tmp = vec![vec![0.0f32; len]; out.len()];
-        crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch);
+        crate::clips::render_clip(s, c, range.start, len, &mut tmp, &mut scratch, Default::default());
         let mut fx = crate::clips::ClipFx::new(48_000.0, tmp.len());
         fx.configure(params);
         for done in (0..len).step_by(4096) {
@@ -2544,4 +2544,55 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     eng.midi_lost = midi_port_bit(0);
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
+}
+
+/// The session's clip auto fade length (in ms, saved with the session).
+const AUTO_FADE_KEY: &str = "fades.auto_length_ms";
+
+/// With an auto fade length set, a clip edge that faces silence ramps in and out over that length
+/// on playback and in a bounce; with none (the default), the edge is hard, as before.
+#[test]
+fn auto_fade_ramps_free_clip_edges() {
+    let (mut s, t) = session_with_dc(1.0, 9_600);
+    s.track_mut(t).unwrap().mixer.pan = vec![-1.0];
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].start = 4_800;
+    let hard = render_range(&s, Range::new(0, 19_200), 512);
+    assert!(hard[0][4_800] > 0.9, "no auto fade by default: {}", hard[0][4_800]);
+    s.edit.values.insert(AUTO_FADE_KEY.into(), 5.0); // 240 samples at 48 kHz
+    for block in [512, 100] {
+        let out = render_range(&s, Range::new(0, 19_200), block);
+        let l = &out[0];
+        assert!(l[4_800] < 0.05, "starts from silence: {}", l[4_800]);
+        assert!(l[4_800 + 60] > l[4_800] && l[4_800 + 120] > l[4_800 + 60], "rises");
+        assert!(l[4_800 + 120] < hard[0][4_800 + 120], "below full level inside the fade");
+        assert!((l[4_800 + 400] - hard[0][4_800 + 400]).abs() < 1e-6, "full level after it");
+        assert!(l[14_399] < 0.05, "ends in silence: {}", l[14_399]);
+        assert!(l[14_399 - 120] < hard[0][14_399 - 120] && l[14_399 - 120] > l[14_399], "falls");
+    }
+}
+
+/// Edges with a fade of their own keep it; edges that butt against another clip, and the overlap
+/// of a crossfade, get no auto fade; Consolidate (clip render) never writes it.
+#[test]
+fn auto_fade_leaves_fades_splices_and_consolidate_alone() {
+    let (mut s, t) = session_with_dc(1.0, 9_600);
+    s.track_mut(t).unwrap().mixer.pan = vec![-1.0];
+    {
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips[0].length = 4_800;
+        let mut next = pl.clips[0].clone();
+        next.id = soundcraft_model::ClipId(77);
+        next.start = 4_800;
+        pl.clips.push(next);
+        pl.clips[0].fade_in = soundcraft_model::Fade { len: 2_000, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
+    }
+    let before = render_range(&s, Range::new(0, 9_600), 512);
+    s.edit.values.insert(AUTO_FADE_KEY.into(), 10.0);
+    let after = render_range(&s, Range::new(0, 9_600), 512);
+    for i in [0, 100, 1_000, 4_700, 4_799, 4_800, 4_900] {
+        assert!((after[0][i] - before[0][i]).abs() < 1e-6, "sample {i}: {} vs {}", after[0][i], before[0][i]);
+    }
+    assert!(after[0][9_599] < 0.05, "the free end of the second clip still fades: {}", after[0][9_599]);
+    let clips = crate::render_clips(&s, t, Range::new(0, 9_600));
+    assert!(clips[0][9_599] > 0.9, "Consolidate renders the clip without the auto fade: {}", clips[0][9_599]);
 }

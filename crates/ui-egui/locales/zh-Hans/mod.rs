@@ -8,6 +8,10 @@
 #[rustfmt::skip]
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off." => "在每个面向静音的片段边缘播放此长度的淡变；不会绘制，也不会写入文件。随会话保存；0 表示关闭。",
+        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades." => "走带运行时进行的穿插录音会与两侧音频按此长度交叉淡变；0 表示不创建交叉淡变。",
+        "Clip Auto Fade In/Out Length" => "片段自动淡入/淡出长度",
+        "Punch Recording Crossfade Length" => "穿插录音交叉淡变长度",
         "Expanded folder. Clips are shown on their tracks." => "文件夹已展开。片段显示在各自的轨道上。",
         "Collapsed folder. No clips on the active playlists." => "文件夹已折叠。当前播放列表中没有片段。",
         "Collapsed folder. No clips in view." => "文件夹已折叠。当前视图中没有片段。",

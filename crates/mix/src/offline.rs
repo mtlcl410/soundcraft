@@ -1,4 +1,4 @@
-use super::clips::{ClipFx, clip_fx_params, render_clip};
+use super::clips::{AutoFade, ClipFx, clip_fx_params, render_clip};
 use super::pan::itu_stereo_fold;
 use super::{AutoParam, BusId, ChannelFormat, MixEngine, Range, Route, Samples, Session, TrackId, main_channels};
 
@@ -182,6 +182,9 @@ const CLIP_FX_CHUNK: usize = 32;
 /// A tail block whose peak is below this (-180 dBFS) ends a clip effect's tail.
 const CLIP_FX_TAIL_FLOOR: f32 = 1e-9;
 
+/// Consolidate writes the clips' own audio: the playback-only auto fades stay out of it.
+const NO_AUTO_FADE: AutoFade = AutoFade { start: 0, end: 0 };
+
 /// Render only one track's clips (no mixer processing) — Consolidate.
 pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
     let Some(t) = s.track(track) else { return Vec::new() };
@@ -193,7 +196,7 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
     let max_tail = s.sample_rate.samples(MAX_CLIP_FX_TAIL_SECONDS).max(0);
     for c in t.clips().iter().filter(|c| !c.muted && c.range().overlaps(&range)) {
         match clip_fx_params(s, c.id.0) {
-            None => render_clip(s, c, range.start, len, &mut out, &mut scratch),
+            None => render_clip(s, c, range.start, len, &mut out, &mut scratch, NO_AUTO_FADE),
             Some(params) => {
                 if block.len() != out.len() {
                     block = vec![vec![0.0f32; CLIP_FX_BLOCK]; out.len()];
@@ -231,7 +234,7 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
                         ch.fill(0.0);
                     }
                     if done < clip_end {
-                        render_clip(s, c, range.start.saturating_add(done as i64), n, &mut block, &mut scratch);
+                        render_clip(s, c, range.start.saturating_add(done as i64), n, &mut block, &mut scratch, NO_AUTO_FADE);
                     }
                     fx.process(&mut block, n);
                     let mut peak = 0.0f32;

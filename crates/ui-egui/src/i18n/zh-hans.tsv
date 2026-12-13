@@ -1440,3 +1440,7 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+	Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off.	在每个面向静音的片段边缘播放此长度的淡变；不会绘制，也不会写入文件。随会话保存；0 表示关闭。
+	A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades.	走带运行时进行的穿插录音会与两侧音频按此长度交叉淡变；0 表示不创建交叉淡变。
+	Clip Auto Fade In/Out Length	片段自动淡入/淡出长度
+	Punch Recording Crossfade Length	穿插录音交叉淡变长度

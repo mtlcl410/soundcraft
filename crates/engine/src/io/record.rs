@@ -14,6 +14,10 @@ pub struct Recording {
     /// The input's sample rate, which the take files are written at.
     pub rate: u32,
     pub takes: Vec<Take>,
+    /// The length of the crossfades laid where each take meets the material around it (0 = none):
+    /// set for a punch made while the transport rolls. See [`crate::edit::punch_crossfades`].
+    #[serde(default)]
+    pub punch_crossfade: Samples,
 }
 
 /// One track's take file.
@@ -51,7 +55,7 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 
 /// Place recorded take files as `plan` says, as one undo step ("Record").
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch)
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch, plan.punch_crossfade)
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
@@ -62,17 +66,19 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None)
+    add_recording_in(e, start, takes, pass, None, 0)
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
-/// the material around the punch isn't overwritten.
+/// the material around the punch isn't overwritten. With a `crossfade` length (and no `pass`), each
+/// track's take is crossfaded with the clips on either side of it, in the same undo step.
 fn add_recording_in(
     e: &mut Engine,
     start: Samples,
     takes: Vec<(TrackId, PathBuf)>,
     pass: Option<Samples>,
     punch: Option<Range>,
+    crossfade: Samples,
 ) -> Vec<soundcraft_model::ClipId> {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
@@ -100,6 +106,14 @@ fn add_recording_in(
         let (clips, problems) = place_take(e.session_mut(), tid, files, start, pass, punch);
         for problem in problems {
             e.message(problem);
+        }
+        if crossfade > 0 && pass.is_none() {
+            let s = e.session_mut();
+            let placed = s.track(tid).map(|t| t.clips().iter().filter(|c| clips.contains(&c.id)).map(Clip::range).collect::<Vec<_>>());
+            let take = placed.unwrap_or_default().into_iter().reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end)));
+            if let Some(take) = take {
+                crate::edit::punch_crossfades(s, tid, take, crossfade, soundcraft_model::FadeShape::EqualPower);
+            }
         }
         out.extend(clips);
     }
@@ -325,11 +339,86 @@ mod record_tests {
             punch: Some(Range::new(1_400, 1_600)),
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            punch_crossfade: 0,
         };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         let clips: Vec<_> = e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect();
         assert_eq!(clips, vec![(0, 1_400, 0), (1_400, 200, 400), (1_600, 1_400, 1_600)]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A punch made while the transport rolls is crossfaded with the material on each side, in the
+    /// pass's one undo step. The take file starts at the punch-in and ends at the punch-out (no
+    /// audio of its own around the punch), so both crossfades lie over the old clip's audio: after
+    /// the punch-in and before the punch-out. The punch edges stay where the punch was made.
+    #[test]
+    fn a_punch_on_the_fly_is_crossfaded_with_the_material_around_it() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-punch-xfade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let base = dir.join("Audio Files/Base.wav");
+        let take = dir.join("Audio Files/Take.wav");
+        write_take(&base, 9_600);
+        write_take(&take, 2_400);
+        add_recording(&mut e, 0, vec![(vox, base)], None);
+        let plan = Recording {
+            start: 4_800,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            punch_crossfade: 480,
+        };
+        let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
+        assert_eq!(placed.len(), 1);
+        let clips = e.session().track(vox).unwrap().clips().to_vec();
+        assert_eq!(clips.len(), 3);
+        let (before, punch, after) = (&clips[0], &clips[1], &clips[2]);
+        assert_eq!((punch.start, punch.end()), (4_800, 7_200), "the punch keeps its place");
+        assert!(before.end() > punch.start, "the clip before runs on under the punch-in");
+        assert_eq!(before.fade_out.len, before.end() - punch.start, "and fades out over the overlap");
+        assert_eq!(punch.fade_in.len, before.end() - punch.start, "while the punch fades in");
+        assert!(after.start < punch.end(), "the clip after starts under the punch-out");
+        assert_eq!(after.fade_in.len, punch.end() - after.start);
+        assert_eq!(punch.fade_out.len, punch.end() - after.start);
+        assert!(before.fade_out.len > 0 && after.fade_in.len > 0);
+        // Undo takes the pass back whole, crossfades and all.
+        e.execute("edit.undo", &serde_json::json!({})).unwrap();
+        let clips = e.session().track(vox).unwrap().clips().to_vec();
+        assert_eq!(clips.len(), 1, "one undo removes the punch");
+        assert_eq!((clips[0].start, clips[0].length, clips[0].fade_out.len), (0, 9_600, 0), "the old clip is whole again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With audio of the take around the punch (a take recorded from before the punch-in), the
+    /// crossfade lies before the punch-in and after the punch-out; with no clip beside an edge, that
+    /// edge gets none; a length of 0 makes none.
+    #[test]
+    fn punch_crossfades_use_the_take_audio_around_the_punch_first() {
+        let mut s = Session::default();
+        let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let old = add_source(&mut s, "Old", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 10_000]] }, None, FileFormat::Wav);
+        let new = add_source(&mut s, "New", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 10_000]] }, None, FileFormat::Wav);
+        let ids = [s.new_clip_id(), s.new_clip_id(), s.new_clip_id()];
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.push(Clip::audio(ids[0], "Old", old, 0, 0, 4_000));
+        pl.clips.push(Clip::audio(ids[1], "New", new, 4_000, 4_000, 2_000));
+        pl.clips.push(Clip::audio(ids[2], "Old", old, 6_000, 6_000, 4_000));
+        let punch = Range::new(4_000, 6_000);
+        let mut none = s.clone();
+        assert_eq!(crate::edit::punch_crossfades(&mut none, t, punch, 0, soundcraft_model::FadeShape::EqualPower), 0);
+        assert_eq!(crate::edit::punch_crossfades(&mut s, t, punch, 300, soundcraft_model::FadeShape::EqualPower), 2);
+        let clips = s.track(t).unwrap().clips();
+        assert_eq!((clips[0].end(), clips[0].fade_out.len), (4_000, 300), "the old clip ends at the punch-in");
+        assert_eq!((clips[1].start, clips[1].fade_in.len), (3_700, 300), "the take opens before it");
+        assert_eq!((clips[1].end(), clips[1].fade_out.len), (6_300, 300), "and runs past the punch-out");
+        assert_eq!((clips[2].start, clips[2].fade_in.len), (6_000, 300), "the old clip starts at the punch-out");
+        // A punch into empty space: nothing to crossfade with.
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.retain(|c| c.id == ids[1]);
+        let clip = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
+        (clip.fade_in, clip.fade_out) = Default::default();
+        assert_eq!(crate::edit::punch_crossfades(&mut s, t, Range::new(3_700, 6_300), 300, soundcraft_model::FadeShape::EqualPower), 0);
     }
 
     #[test]
@@ -355,6 +444,7 @@ mod record_tests {
             punch: Some(Range::new(5_000, 6_000)),
             rate: 48_000,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            punch_crossfade: 0,
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
         assert!(placed.is_empty());
@@ -394,7 +484,7 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
 
         let sources = e.session().sources.len();
-        let plan = Recording { start: 1_000, pass: None, punch: Some(Range::new(1_800, 2_200)), rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 1_000, pass: None, punch: Some(Range::new(1_800, 2_200)), rate: 48_000, takes: Vec::new(), punch_crossfade: 0 };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 1_800, 200, 800), ("Vox_01-2".into(), 2_000, 200, 0)]]);
         assert_eq!(e.session().sources.len(), sources + 2, "the third file holds nothing inside the punch");
@@ -468,7 +558,7 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         // a punch over the second and third files: only they are read and placed
         let sources = e.session().sources.len();
-        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(1_500, 1_900)), rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(1_500, 1_900)), rate: 48_000, takes: Vec::new(), punch_crossfade: 0 };
         place_recording(&mut e, &plan, takes);
         assert_eq!(heard(&e, vox), [vec![0.2, 0.3]]);
         assert_eq!(passes(&e, vox), [vec![("Vox_01-2".into(), 1_500, 200, 500), ("Vox_01-3".into(), 1_700, 200, 0)]]);
@@ -493,7 +583,7 @@ mod record_tests {
         add_recording(&mut e, 0, takes.clone(), None);
         assert_eq!(heard(&e, vox), [vec![0.1]]);
         e.execute("edit.undo", &json!({})).unwrap();
-        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(500, 5_000)), rate: 48_000, takes: Vec::new() };
+        let plan = Recording { start: 0, pass: None, punch: Some(Range::new(500, 5_000)), rate: 48_000, takes: Vec::new(), punch_crossfade: 0 };
         place_recording(&mut e, &plan, takes);
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 500, 500, 500)]]);
         let _ = std::fs::remove_dir_all(&dir);

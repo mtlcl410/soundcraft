@@ -125,7 +125,58 @@ impl ClipFx {
     }
 }
 
-pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], _scratch: &mut [f32]) {
+/// The session setting for the clip auto fade length, in milliseconds (saved with the session).
+pub const AUTO_FADE_MS: &str = "fades.auto_length_ms";
+/// The longest clip auto fade, in milliseconds.
+pub const AUTO_FADE_MAX_MS: f64 = 10.0;
+
+/// The session's clip auto fade length in samples: 0 (off) unless set, at most
+/// [`AUTO_FADE_MAX_MS`].
+pub fn auto_fade_len(s: &Session) -> Samples {
+    let ms = s.edit.value(AUTO_FADE_MS, 0.0).clamp(0.0, AUTO_FADE_MAX_MS);
+    (ms * s.sample_rate.as_f64() / 1000.0).round() as Samples
+}
+
+/// Playback-only fades at a clip's edges, never drawn or written to the clip: `start` and `end`
+/// samples long (0 = none).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct AutoFade {
+    pub start: Samples,
+    pub end: Samples,
+}
+
+impl AutoFade {
+    /// The auto fade `len` long for `clip` among its playlist's `clips`, on each edge that faces
+    /// silence: the edge has no fade of its own and no other sounding audio clip touches or
+    /// overlaps it (a butt splice or a crossfade is left as it is).
+    pub(crate) fn for_clip(len: Samples, clip: &Clip, clips: &[Clip]) -> Self {
+        if len <= 0 {
+            return Self::default();
+        }
+        let others = || clips.iter().filter(|c| c.id != clip.id && !c.muted && c.is_audio());
+        let start = clip.fade_in.len <= 0 && !others().any(|c| c.start < clip.start && c.end() >= clip.start);
+        let end = clip.fade_out.len <= 0 && !others().any(|c| c.start <= clip.end() && c.end() > clip.end());
+        // (a clip shorter than both fades gets each one at most half its length)
+        let half = (clip.length / 2).max(0);
+        let len = if start && end { len.min(half) } else { len.min(clip.length.max(0)) };
+        Self { start: if start { len } else { 0 }, end: if end { len } else { 0 } }
+    }
+
+    /// The gain at `rel` samples into a clip `length` long.
+    fn gain(self, rel: Samples, length: Samples) -> f32 {
+        let mut g = 1.0f32;
+        if self.start > 0 && rel < self.start {
+            g *= (rel.max(0) as f32 / self.start as f32).clamp(0.0, 1.0);
+        }
+        let left = length.saturating_sub(rel).saturating_sub(1);
+        if self.end > 0 && left < self.end {
+            g *= (left.max(0) as f32 / self.end as f32).clamp(0.0, 1.0);
+        }
+        g
+    }
+}
+
+pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize, buf: &mut [Vec<f32>], _scratch: &mut [f32], auto: AutoFade) {
     let ClipContent::Audio { source, offset } = clip.content else { return };
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     let Some(isect) = clip.range().intersect(&block) else { return };
@@ -137,7 +188,7 @@ pub(crate) fn render_clip(s: &Session, clip: &Clip, pos: Samples, frames: usize,
     let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
     let i0 = usize::try_from(isect.start - pos).unwrap_or(0);
     let i1 = usize::try_from(isect.end - pos).unwrap_or(0).min(frames);
-    let span = Span { clip, pos, i0, i1, offset, stretch };
+    let span = Span { clip, pos, i0, i1, offset, stretch, auto };
     let first = (offset as f64 + isect.start.saturating_sub(clip.start) as f64 / stretch).floor() as i64;
     let streamed = crate::stream::render_streamed(
         audio,
@@ -164,11 +215,12 @@ struct Span<'a> {
     i1: usize,
     offset: Samples,
     stretch: f64,
+    auto: AutoFade,
 }
 
 impl Span<'_> {
     fn mix(&self, dst: &mut [f32], mut at: impl FnMut(i64) -> f32) {
-        let Span { clip, pos, i0, i1, offset, stretch } = *self;
+        let Span { clip, pos, i0, i1, offset, stretch, auto } = *self;
         // Gain is evaluated every 32 samples and interpolated (fades and envelopes stay smooth).
         const STEP: usize = 32;
         let mut i = i0;
@@ -178,8 +230,8 @@ impl Span<'_> {
             // The last sample of this step, not the first sample of the next one, so a breakpoint
             // on the boundary does not ramp the audio before it.
             let rel1 = pos.saturating_add(seg_end.saturating_sub(1) as i64).saturating_sub(clip.start);
-            let g0 = clip.gain_at(rel0);
-            let g1 = clip.gain_at(rel1.min(clip.length));
+            let g0 = clip.gain_at(rel0) * auto.gain(rel0, clip.length);
+            let g1 = clip.gain_at(rel1.min(clip.length)) * auto.gain(rel1.min(clip.length), clip.length);
             let n = (seg_end - i).saturating_sub(1).max(1) as f32;
             for k in i..seg_end {
                 let rel = pos.saturating_add(k as i64).saturating_sub(clip.start);

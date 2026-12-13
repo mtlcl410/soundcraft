@@ -83,6 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.current_feet_frames", "Current Feet+Frames Position...", ["Setup"], None, "{feet_frames: 'F+FF'} — the feet+frames reading at the insertion point", always, current_feet_frames),
         cmd!(noundo "setup.external_timecode_offset", "External Timecode Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset applied to incoming timecode", always, |e, p| offset_setting(e, p, "sync.external_offset")),
         cmd!(noundo "setup.video_sync_offset", "Video Sync Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset between audio and video playback", always, |e, p| offset_setting(e, p, "video.sync_offset")),
+        cmd!(noundo "setup.clip_auto_fade_length", "Clip Auto Fade In/Out Length", [], None, "{ms?: 0..10} — playback-only fades on clip edges that face silence, saved with the session; 0 turns them off; no `ms` reads the length", always, clip_auto_fade_length),
         cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
         cmd!(query "setup.keyboard_shortcuts", "Keyboard Shortcuts...", ["Setup"], None, "{filter?} — every command shortcut", always, |_, p| {
             let f = str_param(p, "filter").map(str::to_ascii_lowercase);
@@ -415,6 +416,26 @@ fn offset_setting(e: &mut Engine, p: &Value, key: &str) -> Result<Value> {
     Ok(json!({"samples": samples, "frames": samples / per_frame.max(1e-9)}))
 }
 
+/// Setup › Preferences › Clip Auto Fade In/Out Length: a session setting the mix reads on
+/// playback and in a bounce (never written into the clips or their files).
+fn clip_auto_fade_length(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "setup.clip_auto_fade_length";
+    if let Some(v) = p.get("ms") {
+        let ms = v
+            .as_f64()
+            .filter(|ms| ms.is_finite() && (0.0..=soundcraft_mix::AUTO_FADE_MAX_MS).contains(ms))
+            .ok_or_else(|| bad(ID, "ms must be a number from 0 to 10"))?;
+        let edit = &mut e.session_mut().edit;
+        if ms == 0.0 {
+            edit.values.remove(soundcraft_mix::AUTO_FADE_MS);
+        } else {
+            edit.values.insert(soundcraft_mix::AUTO_FADE_MS.to_string(), ms);
+        }
+    }
+    let s = e.session();
+    Ok(json!({"ms": s.edit.value(soundcraft_mix::AUTO_FADE_MS, 0.0), "samples": soundcraft_mix::auto_fade_len(s)}))
+}
+
 fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     store_value(&mut s.edit, p, "volume_db", "click.volume_db", -60.0, 12.0);
@@ -627,6 +648,23 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    /// The clip auto fade length is kept with the session, read back without `ms`, turned off by 0,
+    /// and a length outside 0..10 ms is refused without changing it.
+    #[test]
+    fn clip_auto_fade_length_is_a_session_setting_within_range() {
+        let mut e = Engine::default();
+        let set = |e: &mut Engine, ms: Value| e.execute("setup.clip_auto_fade_length", &json!({"ms": ms}));
+        assert_eq!(e.execute("setup.clip_auto_fade_length", &json!({})).unwrap()["ms"], 0.0);
+        assert!(set(&mut e, json!(4)).unwrap()["samples"].as_i64().unwrap() > 0);
+        for bad in [json!(10.5), json!(-1), json!("4")] {
+            assert!(set(&mut e, bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(e.session().edit.value(soundcraft_mix::AUTO_FADE_MS, 0.0), 4.0, "a refused length changes nothing");
+        assert!(e.is_dirty(), "saved with the session");
+        set(&mut e, json!(0)).unwrap();
+        assert_eq!(soundcraft_mix::auto_fade_len(e.session()), 0);
     }
 
     #[test]

@@ -178,10 +178,15 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    /// Clip Auto Fade In/Out Length (ms): a setting of the open session, applied on OK as well.
+    auto_fade_ms: f64,
+    punch_crossfade_ms: f64,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    auto_fade_ms_edited: bool,
+    punch_crossfade_ms_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +197,14 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            auto_fade_ms: live_auto_fade_ms(app),
+            punch_crossfade_ms: app.ui.punch_crossfade_ms,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            auto_fade_ms_edited: false,
+            punch_crossfade_ms_edited: false,
         }
     }
 
@@ -213,6 +222,12 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.auto_fade_ms_edited {
+            self.auto_fade_ms = live_auto_fade_ms(app);
+        }
+        if !self.punch_crossfade_ms_edited {
+            self.punch_crossfade_ms = app.ui.punch_crossfade_ms;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,7 +236,14 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.auto_fade_ms_edited |= self.auto_fade_ms != before.auto_fade_ms;
+        self.punch_crossfade_ms_edited |= self.punch_crossfade_ms != before.punch_crossfade_ms;
     }
+}
+
+/// The open session's clip auto fade length, in milliseconds.
+fn live_auto_fade_ms(app: &SoundApp) -> f64 {
+    app.engine.session().edit.value(soundcraft_mix::AUTO_FADE_MS, 0.0).clamp(0.0, soundcraft_mix::AUTO_FADE_MAX_MS)
 }
 
 /// Transient Preferences-window state that is never stored in a session.
@@ -254,6 +276,8 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    ClipAutoFade,
+    PunchCrossfade,
 }
 
 impl Control {
@@ -270,6 +294,8 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::ClipAutoFade => "Clip Auto Fade In/Out Length",
+            Self::PunchCrossfade => "Punch Recording Crossfade Length",
         }
     }
 
@@ -402,7 +428,7 @@ const OPERATION: &[Section] = &[
         title: "Miscellaneous",
         controls: &[
             Control::Check("Mouse Wheel Scrolling Snaps to Track"),
-            Control::Value("Clip Auto Fade In/Out Length", "0 ms"),
+            Control::ClipAutoFade,
             Control::Value("Local Waveform Cache Versions", "0"),
         ],
     },
@@ -456,7 +482,7 @@ const EDITING: &[Section] = &[
         controls: &[
             Control::Value("Fades Dialog Preview Pre-Roll", "3000 ms"),
             Control::Value("Fades Dialog Preview Post-Roll", "3000 ms"),
-            Control::Value("Punch Recording Crossfade Length", "0 ms"),
+            Control::PunchCrossfade,
             Control::Check("Preserve Fades when Editing"),
             Control::Check("Auto Accept Adjust Bounds"),
             Control::Choice("Smart Tool Fade Adjustment", "Always On"),
@@ -904,6 +930,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.punch_crossfade", json!({"ms": draft.punch_crossfade_ms}));
+            // A session setting: only written when it changes, so OK alone leaves the session clean.
+            if draft.auto_fade_ms != live_auto_fade_ms(app) {
+                let _ = app.run("setup.clip_auto_fade_length", json!({"ms": draft.auto_fade_ms}));
+            }
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1189,26 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::ClipAutoFade => {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Clip Auto Fade In/Out Length"));
+                ui.add(egui::DragValue::new(&mut draft.auto_fade_ms).range(0.0..=soundcraft_mix::AUTO_FADE_MAX_MS).speed(0.1).suffix(" ms"))
+                    .labelled_by(caption.id)
+                    .on_hover_text(crate::localization::text(
+                        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off.",
+                    ));
+            });
+        }
+        Control::PunchCrossfade => {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Punch Recording Crossfade Length"));
+                ui.add(egui::DragValue::new(&mut draft.punch_crossfade_ms).range(0.0..=crate::app::PUNCH_CROSSFADE_MAX_MS).speed(0.5).suffix(" ms"))
+                    .labelled_by(caption.id)
+                    .on_hover_text(crate::localization::text(
+                        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades.",
+                    ));
+            });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1585,6 +1636,43 @@ mod tests {
 
         assert!(!harness.state().ui.show_preferences);
         assert_eq!(harness.state().ui.theme, ThemeMode::Dark);
+    }
+
+    /// Clip Auto Fade In/Out Length (a setting of the session) and Punch Recording Crossfade Length
+    /// (of this computer) are working length fields, applied on OK and not on Cancel; OK with the
+    /// auto fade unchanged leaves the session clean.
+    #[test]
+    fn auto_fade_and_punch_crossfade_lengths_apply_on_ok_and_not_on_cancel() {
+        let field_on = |harness: &Harness<'static, SoundApp>, label: &str| {
+            harness
+                .query_all_by_label(label)
+                .any(|n| n.accesskit_node().role() == egui::accesskit::Role::SpinButton && !n.accesskit_node().is_disabled())
+        };
+        for (page, label) in
+            [(PreferencesPage::Operation, "Clip Auto Fade In/Out Length"), (PreferencesPage::Editing, "Punch Recording Crossfade Length")]
+        {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = page;
+            harness.run_steps(4);
+            assert!(field_on(&harness, label), "{label} is an editable field, not a placeholder");
+        }
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.run_steps(4);
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert!(!harness.state().engine.is_dirty(), "OK alone does not touch the session");
+        for (button, applied) in [("Cancel", false), ("OK", true)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.run_steps(4);
+            let draft = harness.state_mut().preferences.draft.as_mut().unwrap();
+            (draft.auto_fade_ms, draft.punch_crossfade_ms) = (4.0, 10.0);
+            (draft.auto_fade_ms_edited, draft.punch_crossfade_ms_edited) = (true, true);
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            let app = harness.state();
+            let auto = app.engine.session().edit.value(soundcraft_mix::AUTO_FADE_MS, 0.0);
+            assert_eq!((auto > 0.0, app.ui.punch_crossfade_ms > 0.0), (applied, applied), "after {button}");
+        }
     }
 
     /// Choosing 0 dB for Sends Default to applies on OK and is discarded on Cancel (#1423).
