@@ -256,9 +256,11 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     if h >= 37.0 && !is_master {
         let (records, mixes) = (track.kind.has_playlist(), true);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
+        // Monitoring that follows the selected track is drawn dimly lit.
+        let auto = m.input_monitor && app.auto_monitor == Some(id);
         let keys = [
             (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
-            (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
+            (HeaderKey::Input, m.input_monitor && !auto, auto, "mix.input_monitor", records),
             (HeaderKey::Solo, m.solo, false, "mix.solo", mixes),
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
         ];
@@ -538,7 +540,9 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     };
     let name = crate::localized_format!("{} for {}", label, track_name);
     let resp = ui.interact(r, ui.scope_id().with((source_label, track.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
+    // Input monitoring that follows the selection is on, though drawn dimly.
+    let on = lit || (key == HeaderKey::Input && implied);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
     let rec = key == HeaderKey::Rec;
     let (tint, k) = if lit {
         (color, 0.85)

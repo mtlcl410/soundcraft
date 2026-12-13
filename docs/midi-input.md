@@ -65,6 +65,10 @@ the track's instrument, with the transport stopped or running.
 - Several devices or channels can play one track. A note held on two of them sounds until both
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
+- With **Preferences › MIDI › MIDI Input Monitoring Follows Selected Track** on, selecting a MIDI or
+  instrument track switches its input monitor on (the **I** button is dimly lit) and off on the one
+  selected before, so the keyboard plays whichever track you select. Selecting other kinds of track
+  leaves it where it is, and a monitor you switched on yourself stays on.
 
 ## 4. Record
 

@@ -52,6 +52,8 @@ impl SoundApp {
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
+            auto_monitor: None,
+            monitor_selection_seen: Vec::new(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,
@@ -258,6 +260,7 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        self.follow_midi_monitor();
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {

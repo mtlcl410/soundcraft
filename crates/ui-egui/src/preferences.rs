@@ -178,10 +178,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    monitor_follows: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    monitor_follows_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +194,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            monitor_follows: app.ui.midi_monitor_follows_selection,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            monitor_follows_edited: false,
         }
     }
 
@@ -213,6 +217,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.monitor_follows_edited {
+            self.monitor_follows = app.ui.midi_monitor_follows_selection;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +228,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.monitor_follows_edited |= self.monitor_follows != before.monitor_follows;
     }
 }
 
@@ -254,6 +262,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    MonitorFollowsSelection,
 }
 
 impl Control {
@@ -270,6 +279,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::MonitorFollowsSelection => "MIDI Input Monitoring Follows Selected Track",
         }
     }
 
@@ -687,7 +697,7 @@ const MIDI: &[Section] = &[
             Control::Check("Display Events as Modified by Real-Time Properties"),
             Control::Check("Use F11 for Wait for Note"),
             Control::Check("Automatically Create Click Track in New Sessions"),
-            Control::Check("MIDI Input Monitoring Follows Selected Track"),
+            Control::MonitorFollowsSelection,
             Control::Value("Pencil Resolution for Controller Data", "30 ms"),
             Control::Value("Global MIDI Playback Offset", "0 samples"),
             Control::Choice("Double-Clicking a MIDI Clip Opens", "Docked MIDI Editor"),
@@ -904,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.midi_monitor_follows_selection", json!({"value": draft.monitor_follows}));
             open = false;
             discard_drafts(app);
         }
@@ -1157,6 +1168,13 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                         ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
                     }
                 },
+            );
+        }
+        Control::MonitorFollowsSelection => {
+            crate::widgets::checkbox(ui, &mut draft.monitor_follows, label("MIDI Input Monitoring Follows Selected Track")).on_hover_text(
+                crate::localization::text(
+                    "Selecting a MIDI or instrument track turns its input monitoring on (drawn dimly lit) and moves it off the track selected before. Monitoring you switch on yourself stays on.",
+                ),
             );
         }
         Control::Check(text) => {
@@ -1603,6 +1621,22 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// MIDI Input Monitoring Follows Selected Track is a working checkbox, applied on OK only.
+    #[test]
+    fn monitor_follows_selection_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+            harness.run_steps(4);
+            harness.get_by_label("MIDI Input Monitoring Follows Selected Track").click();
+            harness.run_steps(2);
+            assert!(!harness.state().ui.midi_monitor_follows_selection, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.midi_monitor_follows_selection, expected, "after {button}");
         }
     }
 

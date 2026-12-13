@@ -155,6 +155,51 @@ impl SoundApp {
         }
     }
 
+    /// Preferences › MIDI › MIDI Input Monitoring Follows Selected Track. While it is on, the MIDI
+    /// or instrument track selected last has its input monitoring on, so the keyboard plays it
+    /// without record-enabling it: selecting another one moves the monitoring there. Monitoring
+    /// switched on by hand is never switched off by this, and selecting other kinds of track
+    /// leaves the monitoring where it is. Switching the preference off takes back what it turned
+    /// on.
+    pub(crate) fn follow_midi_monitor(&mut self) {
+        if !self.ui.midi_monitor_follows_selection {
+            if let Some(t) = self.auto_monitor.take() {
+                self.set_input_monitor(t, false);
+            }
+            self.monitor_selection_seen.clear();
+            return;
+        }
+        let s = self.engine.session();
+        if s.edit.selected_tracks == self.monitor_selection_seen {
+            return;
+        }
+        // The last of the MIDI or instrument tracks that joined the selection.
+        let next = s
+            .edit
+            .selected_tracks
+            .iter()
+            .rev()
+            .copied()
+            .find(|t| !self.monitor_selection_seen.contains(t) && s.track(*t).is_some_and(|tr| tr.kind.is_midi() && !tr.inactive));
+        self.monitor_selection_seen = s.edit.selected_tracks.clone();
+        let Some(next) = next else { return };
+        if self.auto_monitor == Some(next) {
+            return;
+        }
+        if let Some(prev) = self.auto_monitor.take() {
+            self.set_input_monitor(prev, false);
+        }
+        if self.engine.session().track(next).is_some_and(|t| !t.mixer.input_monitor) {
+            self.set_input_monitor(next, true);
+            self.auto_monitor = Some(next);
+        }
+    }
+
+    /// Input monitoring of `track` on or off, as the track's I button does (no undo step).
+    fn set_input_monitor(&mut self, track: soundcraft_model::TrackId, on: bool) {
+        self.engine.set_input_monitor(track, on);
+    }
+
     /// Use or ignore a MIDI input port. Remembered in the UI prefs.
     pub fn set_midi_input_enabled(&mut self, name: &str, on: bool) {
         if let Some(m) = &mut self.midi_inputs {
@@ -260,6 +305,76 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{MidiPass, Range, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop};
+
+    mod monitor_follows_selection {
+        use crate::{Services, SoundApp};
+        use serde_json::json;
+        use soundcraft_model::TrackId;
+
+        fn app() -> (SoundApp, [TrackId; 4]) {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+            let mut new =
+                |kind: &str, name: &str| TrackId(app.run("track.new", json!({"kind": kind, "name": name})).unwrap()["tracks"][0].as_u64().unwrap());
+            let ids = [new("instrument", "Keys"), new("midi", "Synth"), new("audio", "Vox"), new("instrument", "Pad")];
+            (app, ids)
+        }
+
+        fn select(app: &mut SoundApp, t: &[TrackId]) {
+            app.run("edit.select", json!({"tracks": t.iter().map(|t| t.0).collect::<Vec<_>>()})).unwrap();
+            app.follow_midi_monitor();
+        }
+
+        fn monitored(app: &SoundApp) -> Vec<String> {
+            app.engine.session().tracks.iter().filter(|t| t.mixer.input_monitor).map(|t| t.name.clone()).collect()
+        }
+
+        #[test]
+        fn monitoring_moves_with_the_selected_midi_or_instrument_track() {
+            let (mut app, [keys, synth, vox, pad]) = app();
+            select(&mut app, &[keys]);
+            assert!(monitored(&app).is_empty(), "off by default");
+            app.run("ui.midi_monitor_follows_selection", json!({"value": true})).unwrap();
+            assert_eq!(monitored(&app), ["Keys"], "turning it on follows the track already selected");
+            assert_eq!(app.auto_monitor, Some(keys));
+            select(&mut app, &[synth]);
+            assert_eq!(monitored(&app), ["Synth"], "a MIDI track takes it from the instrument track");
+            select(&mut app, &[vox]);
+            assert_eq!(monitored(&app), ["Synth"], "an audio track leaves it where it is");
+            // Adding to the selection: the track added last gets it.
+            select(&mut app, &[vox, keys, pad]);
+            assert_eq!(monitored(&app), ["Pad"]);
+            // Nothing selected: the monitoring stays, and switching the preference off still takes it back.
+            select(&mut app, &[]);
+            assert_eq!(monitored(&app), ["Pad"]);
+            app.run("ui.midi_monitor_follows_selection", json!({"value": false})).unwrap();
+            assert!(monitored(&app).is_empty(), "switching it off takes back what it turned on");
+            assert_eq!(app.auto_monitor, None);
+        }
+
+        #[test]
+        fn monitoring_switched_on_by_hand_stays_on() {
+            let (mut app, [keys, synth, _, pad]) = app();
+            app.run("mix.input_monitor", json!({"tracks": [synth.0], "value": true})).unwrap();
+            app.run("ui.midi_monitor_follows_selection", json!({"value": true})).unwrap();
+            select(&mut app, &[synth]);
+            assert_eq!(app.auto_monitor, None, "already monitored: not this preference's to take back");
+            select(&mut app, &[keys]);
+            assert_eq!(monitored(&app), ["Keys", "Synth"]);
+            // Switched off by hand while it follows: selecting the next track turns nothing off twice.
+            app.run("mix.input_monitor", json!({"tracks": [keys.0], "value": false})).unwrap();
+            select(&mut app, &[pad]);
+            assert_eq!(monitored(&app), ["Synth", "Pad"]);
+        }
+
+        #[test]
+        fn another_session_starts_over() {
+            let (mut app, [keys, ..]) = app();
+            app.run("ui.midi_monitor_follows_selection", json!({"value": true})).unwrap();
+            select(&mut app, &[keys]);
+            app.document_replaced();
+            assert_eq!(app.auto_monitor, None);
+        }
+    }
 
     #[test]
     fn the_stop_of_a_loop_pass_is_not_used_when_entries_of_the_take_went_missing() {

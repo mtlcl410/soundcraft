@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.midi_monitor_follows_selection", "MIDI Input Monitoring Follows Selected Track", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -899,6 +900,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.midi_monitor_follows_selection" => {
+            let v = toggle(&mut app.ui.midi_monitor_follows_selection);
+            // At once, not at the next frame: a script that selects a track next sees it monitored.
+            app.follow_midi_monitor();
+            v
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {

@@ -355,6 +355,18 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// Input monitoring of `track` on or off, as `mix.input_monitor` sets it (live state, no undo
+    /// step), whatever is selected. False when there is no such track.
+    pub fn set_input_monitor(&mut self, track: TrackId, on: bool) -> bool {
+        if !self.session().track(track).is_some_and(|t| t.mixer.input_monitor != on) {
+            return self.session().track(track).is_some();
+        }
+        if let Some(t) = self.runtime_session_mut().track_mut(track) {
+            t.mixer.input_monitor = on;
+        }
+        true
+    }
+
     /// Mutable access for live state that redraws and reaches playback but is not part of the
     /// saved document. Callers must also keep the fields out of serialization and Undo/Redo.
     pub(crate) fn runtime_session_mut(&mut self) -> &mut Session {

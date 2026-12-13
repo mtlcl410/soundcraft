@@ -199,6 +199,9 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Preferences › MIDI › MIDI Input Monitoring Follows Selected Track: selecting a MIDI or
+    /// instrument track turns its input monitoring on and moves it off the one selected before.
+    pub midi_monitor_follows_selection: bool,
 }
 
 impl Default for UiState {
@@ -273,6 +276,7 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            midi_monitor_follows_selection: false,
         }
     }
 }
@@ -434,6 +438,10 @@ pub struct SoundApp {
     /// The MIDI input each record-enabled track had when the current pass started: the pass
     /// records from it even if the track is switched to another device meanwhile.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// The track whose input monitoring Follows Selected Track turned on, while it holds it.
+    pub(crate) auto_monitor: Option<TrackId>,
+    /// The track selection Follows Selected Track last looked at.
+    monitor_selection_seen: Vec<TrackId>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).

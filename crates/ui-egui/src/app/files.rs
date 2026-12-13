@@ -13,6 +13,9 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        // Follows Selected Track starts over with the new session's tracks.
+        self.auto_monitor = None;
+        self.monitor_selection_seen.clear();
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
