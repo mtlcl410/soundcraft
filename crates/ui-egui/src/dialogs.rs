@@ -61,6 +61,8 @@ pub enum Dialog {
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
+    // Setup › MIDI › MIDI Input Filter: the filter as it will be stored on OK.
+    MidiInputFilter(soundcraft_engine::io::MidiInputFilter),
     SaveChanges { then: (String, Value) },
 }
 
@@ -121,6 +123,7 @@ impl Dialogs {
             Dialog::Session { .. } => "session",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
+            Dialog::MidiInputFilter(_) => "midi_input_filter",
             Dialog::SaveChanges { .. } => "save_changes",
         })
     }
@@ -306,6 +309,7 @@ impl Dialogs {
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
             }
             "clip.auto_rename" => return self.open_auto_rename(e, e.session().edit.selected_clips.clone()),
+            "setup.midi_input_filter" => Dialog::MidiInputFilter(soundcraft_engine::io::MidiInputFilter::of(e.session())),
             "clip.rename" => {
                 let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
                 let Some((_, clip)) = target else { return false };
@@ -617,6 +621,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::Session { .. } => "Session Setup",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
+        Dialog::MidiInputFilter(_) => "MIDI Input Filter",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
     }
@@ -893,6 +898,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ));
                     }
                 }
+                Dialog::MidiInputFilter(f) => midi_input_filter_dialog(ui, f, enter, &mut action),
                 Dialog::SaveChanges { then } => {
                     let name = &app.engine.session().name;
                     let revert = then.0 == "session.revert";
@@ -1014,6 +1020,76 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
+/// The labels of the MIDI Input Filter's message kinds, in the order of
+/// [`soundcraft_engine::io::MIDI_FILTER_KINDS`].
+const MIDI_FILTER_LABELS: [&str; 8] =
+    ["Notes", "Pitch Bend", "Mono Aftertouch", "Poly Aftertouch", "Program Changes", "All Controllers", "System Exclusive", "Realtime Events"];
+
+/// The MIDI Input Filter dialog's controls: what to record, the message kinds, and the controller rows.
+fn midi_input_filter_ui(ui: &mut egui::Ui, f: &mut soundcraft_engine::io::MidiInputFilter) {
+    use soundcraft_engine::io::MidiFilterMode;
+    ui.label(crate::localization::text("Record"));
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut f.mode, MidiFilterMode::All, crate::localization::text("All"));
+        ui.radio_value(&mut f.mode, MidiFilterMode::Only, crate::localization::text("Only"));
+        ui.radio_value(&mut f.mode, MidiFilterMode::AllExcept, crate::localization::text("All Except"));
+    });
+    ui.label(crate::localization::text(match f.mode {
+        MidiFilterMode::All => "Every message is recorded; the checks below are kept for later.",
+        MidiFilterMode::Only => "Only the checked messages and controllers are recorded.",
+        MidiFilterMode::AllExcept => "The checked messages and controllers are not recorded.",
+    }));
+    ui.add_enabled_ui(f.mode != MidiFilterMode::All, |ui| {
+        ui.separator();
+        egui::Grid::new("midi_filter_kinds").num_columns(2).show(ui, |ui| {
+            for (kind, label) in MIDI_FILTER_LABELS.iter().enumerate() {
+                let mut on = f.checked(kind);
+                if crate::widgets::checkbox(ui, &mut on, crate::localization::text(label)).changed() {
+                    f.set_checked(kind, on);
+                }
+                if kind % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.separator();
+        ui.label(crate::localization::text("Controllers"));
+        egui::Grid::new("midi_filter_controllers").num_columns(4).show(ui, |ui| {
+            for (row, c) in f.controllers.iter_mut().enumerate() {
+                let mut on = c.is_some();
+                let name = crate::localized_format!("Controller row {row}", row = row + 1);
+                if crate::widgets::checkbox(ui, &mut on, name.clone()).changed() {
+                    *c = on.then_some(c.unwrap_or(0));
+                }
+                let mut number = c.unwrap_or(0);
+                let field = ui
+                    .add_enabled(on, egui::DragValue::new(&mut number).range(0..=127))
+                    .accessible_name(crate::localized_format!("{name} controller number", name = name));
+                if field.changed() && on {
+                    *c = Some(number);
+                }
+                if row % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+    });
+}
+
+/// The MIDI Input Filter dialog with its buttons: on OK, `action` is the command that stores `f`.
+fn midi_input_filter_dialog(ui: &mut egui::Ui, f: &mut soundcraft_engine::io::MidiInputFilter, enter: bool, action: &mut Option<(String, Value)>) {
+    midi_input_filter_ui(ui, f);
+    if buttons(ui, "OK", enter) {
+        *action = Some(("setup.midi_input_filter".to_string(), midi_input_filter_params(f)));
+    }
+}
+
+/// `setup.midi_input_filter`'s parameters for the filter `f`.
+fn midi_input_filter_params(f: &soundcraft_engine::io::MidiInputFilter) -> Value {
+    let kinds: Vec<&str> = soundcraft_engine::io::MIDI_FILTER_KINDS.iter().enumerate().filter(|(i, _)| f.checked(*i)).map(|(_, k)| *k).collect();
+    json!({"mode": f.mode.id(), "kinds": kinds, "controllers": f.controllers})
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }

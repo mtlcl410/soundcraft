@@ -164,6 +164,7 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "setup.midi_input_filter",
     "clip.unloop",
     "track.delete",
     "markers.add",

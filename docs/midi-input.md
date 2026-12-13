@@ -93,8 +93,13 @@ this. An audio callback that runs late takes what arrived meanwhile as that much
 place it up to its lateness early, but never before what was played ahead of it: the take keeps the
 order things were played in.
 
-**Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+**Setup › MIDI › MIDI Input Filter…** decides what a pass records: **All** messages, **Only** the
+checked ones, or **All Except** the checked ones. The checks are the message kinds (notes, pitch
+bend, mono and poly aftertouch, program changes, all controllers, system exclusive, realtime events)
+and up to eight controller rows, each a controller number (for example 64, the sustain pedal), so
+one controller can be kept or left out without the others. The filter is saved with the session and
+acts on recordings only: what the keyboard plays through the tracks is not filtered. System
+messages are not recorded into clips yet, whatever the filter says.
 
 ## If something is lost
 

@@ -15,7 +15,7 @@ macro_rules! option {
     };
 }
 
-const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
+use crate::io::{MIDI_FILTER_CONTROLLER_ROWS, MIDI_FILTER_KINDS, MidiFilterMode, MidiInputFilter, kind_index};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -114,7 +114,15 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"enabled": s.edit.flag("midi.beat_clock"), "offset": s.edit.value("midi.beat_clock.offset", 0.0), "destination": text(&s.edit, "midi.beat_clock.destination")}))
         }),
-        cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{filter?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
+        cmd!(
+            noundo "setup.midi_input_filter",
+            "MIDI Input Filter...",
+            ["Setup", "MIDI"],
+            None,
+            "{mode?: all|only|except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], controllers?: [up to 8 controller numbers 0..=127 or null], filter?: [kinds], allow?: [kinds]} — what record passes keep: everything (all), only the checked kinds and controllers (only), or everything except them (except). `kinds` replaces the checked kinds (cc: every controller); `controllers` replaces the 8 controller rows. `filter` keeps kinds out of recordings and `allow` lets them in, whatever the mode. Playing through tracks is not filtered. Replies {mode, kinds, controllers, filtered}",
+            always,
+            midi_filter
+        ),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
         cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: 'en'}", always, |e, p| {
             let s = e.session_mut();
@@ -451,15 +459,52 @@ fn kinds(p: &Value, key: &str) -> Vec<&'static str> {
 }
 
 fn midi_filter(e: &mut Engine, p: &Value) -> Result<Value> {
-    let s = e.session_mut();
-    for k in kinds(p, "filter") {
-        s.edit.set_flag(&format!("midi.filter.{k}"), true);
+    let id = "setup.midi_input_filter";
+    let mut f = MidiInputFilter::of(e.session());
+    if let Some(m) = p.get("mode").filter(|m| !m.is_null()) {
+        f.mode = m.as_str().and_then(MidiFilterMode::parse).ok_or_else(|| bad(id, "`mode` is all, only or except"))?;
     }
-    for k in kinds(p, "allow") {
-        s.edit.set_flag(&format!("midi.filter.{k}"), false);
+    if let Some(list) = p.get("controllers").filter(|c| !c.is_null()) {
+        let list = list.as_array().ok_or_else(|| bad(id, "`controllers` is a list of controller numbers"))?;
+        if list.len() > MIDI_FILTER_CONTROLLER_ROWS {
+            return Err(bad(id, format!("at most {MIDI_FILTER_CONTROLLER_ROWS} controller rows")));
+        }
+        let mut rows = [None; MIDI_FILTER_CONTROLLER_ROWS];
+        for (row, v) in rows.iter_mut().zip(list) {
+            *row = match v {
+                Value::Null => None,
+                v => Some(v.as_u64().filter(|n| *n <= 127).ok_or_else(|| bad(id, "a controller number is 0..=127 or null"))? as u8),
+            };
+        }
+        f.controllers = rows;
     }
-    let filtered: Vec<&str> = MIDI_FILTER_KINDS.iter().copied().filter(|k| s.edit.flag(&format!("midi.filter.{k}"))).collect();
-    Ok(json!({"filtered": filtered}))
+    if p.get("kinds").is_some() {
+        f.kinds = 0;
+        for k in kinds(p, "kinds") {
+            f.set_checked(kind_index(k).unwrap_or(usize::MAX), true);
+        }
+    }
+    // Kept out of recordings, or let in, whatever the mode says the checks mean.
+    for (key, keep_out) in [("filter", true), ("allow", false)] {
+        for k in kinds(p, key) {
+            let kind = kind_index(k).unwrap_or(usize::MAX);
+            match (f.mode, keep_out) {
+                (MidiFilterMode::All, true) => {
+                    f.mode = MidiFilterMode::AllExcept;
+                    f.set_checked(kind, true);
+                }
+                (MidiFilterMode::All, false) => {}
+                (MidiFilterMode::AllExcept, on) => f.set_checked(kind, on),
+                (MidiFilterMode::Only, on) => f.set_checked(kind, !on),
+            }
+        }
+    }
+    let changed = ["mode", "controllers", "kinds", "filter", "allow"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+    if changed {
+        f.store(&mut e.session_mut().edit);
+    }
+    let checked: Vec<&str> = MIDI_FILTER_KINDS.iter().enumerate().filter(|(i, _)| f.checked(*i)).map(|(_, k)| *k).collect();
+    Ok(json!({"mode": f.mode.id(), "kinds": checked, "controllers": f.controllers, "filtered": f.filtered()}))
 }
 
 fn device_key(name: &str) -> String {

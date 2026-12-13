@@ -16,6 +16,7 @@ mod import;
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
+mod midi_filter;
 mod midi_take;
 mod record;
 mod render;
@@ -29,6 +30,7 @@ pub use import::decode_link;
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
+pub use midi_filter::{MIDI_FILTER_CONTROLLER_ROWS, MIDI_FILTER_KINDS, MidiFilterMode, MidiInputFilter, kind_index, message_kind};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };

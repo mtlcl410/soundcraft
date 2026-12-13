@@ -1,5 +1,6 @@
 //! MIDI played during a record pass, turned into MIDI clips.
 
+use super::midi_filter::MidiInputFilter;
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipId, MidiInput, Route};
@@ -67,20 +68,6 @@ fn records_midi_on(t: &soundcraft_model::Track) -> bool {
     t.mixer.record_arm && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
 }
 
-/// The MIDI kinds Setup › MIDI › Input Filter keeps out of recordings.
-fn midi_filtered(s: &Session, status: u8) -> bool {
-    let kind = match status & 0xF0 {
-        0x80 | 0x90 => "notes",
-        0xA0 => "poly_aftertouch",
-        0xB0 => "cc",
-        0xC0 => "program",
-        0xD0 => "mono_aftertouch",
-        0xE0 => "pitch_bend",
-        _ => return true,
-    };
-    !s.edit.flags.is_empty() && s.edit.flag(&format!("midi.filter.{kind}"))
-}
-
 /// Whether a [`MidiTakeEvent::LOST`] entry for `lost` covers `device`.
 fn lost_covers(lost: u8, device: u8) -> bool {
     lost == u8::MAX || lost == device
@@ -94,6 +81,8 @@ fn lost_covers(lost: u8, device: u8) -> bool {
 /// that holds for a key still down when the pass stops too ([`MidiPass::Loop`]). In a pass that
 /// did not loop ([`MidiPass::Linear`]) nothing is read as the loop going round.
 fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: MidiPass, events: &[MidiTakeEvent], devices: &[String]) -> Sequence {
+    // Setup › MIDI › MIDI Input Filter: what the take keeps.
+    let filter = MidiInputFilter::of(s);
     let sr = s.sample_rate;
     let base = s.tempo.samples_to_ticks(range.start, sr);
     let tick = |at: Samples| s.tempo.samples_to_ticks(at, sr).saturating_sub(base).max(0);
@@ -158,7 +147,7 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
             // still down when the range starts is recorded from the start of the range, "the
             // start of the note is quantized to the punch-in point" (Reference Guide p.822).
             // An entry there that ends a note pressed in the range is a late callback, as below.
-            if round > 0 || held_into_range(s, input, devices, e, &mut down, range.start) {
+            if round > 0 || held_into_range(&filter, input, devices, e, &mut down, range.start) {
                 continue;
             }
         }
@@ -176,7 +165,7 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
             continue;
         }
         let (channel, d1, d2) = (e.status & 0x0F, e.data1 & 0x7F, e.data2 & 0x7F);
-        if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
+        if !filter.records(e.status, e.data1) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
             continue;
         }
         let key = (e.device, channel, d1);
@@ -226,7 +215,7 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
 /// false when `e` is left to the range: a lost-input entry (for the keys pressed in the range),
 /// or an entry for a key pressed in the range, stamped early by a late audio callback.
 fn held_into_range(
-    s: &Session,
+    filter: &MidiInputFilter,
     input: &MidiInput<'_>,
     devices: &[String],
     e: &MidiTakeEvent,
@@ -238,7 +227,7 @@ fn held_into_range(
         return false;
     }
     let channel = e.status & 0x0F;
-    if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
+    if !filter.records(e.status, e.data1) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
         return true;
     }
     let key = (e.device, channel, e.data1 & 0x7F);
@@ -392,6 +381,57 @@ mod tests {
         add_midi_recording(&mut e, range, &events, &devices, false);
         assert!(sequence(&e, all, range).ctrls.is_empty());
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
+    }
+
+    #[test]
+    fn the_input_filter_records_only_the_checked_messages_or_all_except_them() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events = [
+            ev(48_000, 0, 0x90, 60, 100),
+            ev(52_000, 0, 0xB0, 1, 40),   // mod wheel
+            ev(54_000, 0, 0xB0, 64, 127), // sustain pedal
+            ev(56_000, 0, 0xE0, 0, 80),
+            ev(58_000, 0, 0xC0, 5, 0),
+            ev(72_000, 0, 0x80, 60, 0),
+        ];
+        let devices = ["Keys".to_string()];
+        let range = Range::new(48_000, 96_000);
+        let take = |e: &mut Engine| {
+            add_midi_recording(e, range, &events, &devices, false);
+            let seq = sequence(e, keys, range);
+            e.run("edit.undo").unwrap();
+            (seq.notes.len(), seq.ctrls.iter().map(|c| c.kind).collect::<Vec<_>>())
+        };
+        // Only notes and the sustain pedal (a controller row).
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes"], "controllers": [64]})).unwrap();
+        assert_eq!(r["filtered"], json!(["pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "sysex", "realtime"]));
+        assert_eq!(take(&mut e), (1, vec![CtrlKind::Cc(64)]));
+        // Everything except pitch bend and the mod wheel.
+        e.execute("setup.midi_input_filter", &json!({"mode": "except", "kinds": ["pitch_bend"], "controllers": [1]})).unwrap();
+        assert_eq!(take(&mut e), (1, vec![CtrlKind::Cc(64), CtrlKind::Program]));
+        // All: the checks stay but everything is recorded.
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all"})).unwrap();
+        assert_eq!((r["kinds"].clone(), r["controllers"][0].clone()), (json!(["pitch_bend"]), json!(1)));
+        assert_eq!(take(&mut e), (1, vec![CtrlKind::Cc(1), CtrlKind::Cc(64), CtrlKind::PitchBend, CtrlKind::Program]));
+        // Only with nothing checked records nothing: no clip at all.
+        e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": [], "controllers": []})).unwrap();
+        assert!(add_midi_recording(&mut e, range, &events, &devices, false).clips.is_empty());
+    }
+
+    #[test]
+    fn the_input_filter_command_refuses_bad_rows_and_modes() {
+        let mut e = Engine::default();
+        assert!(e.execute("setup.midi_input_filter", &json!({"mode": "some"})).is_err());
+        assert!(e.execute("setup.midi_input_filter", &json!({"controllers": [128]})).is_err());
+        assert!(e.execute("setup.midi_input_filter", &json!({"controllers": [1, 2, 3, 4, 5, 6, 7, 8, 9]})).is_err());
+        let r = e.execute("setup.midi_input_filter", &json!({})).unwrap();
+        assert_eq!(r, json!({"mode": "all", "kinds": [], "controllers": [null, null, null, null, null, null, null, null], "filtered": []}));
+        assert!(!e.is_dirty(), "a query changes nothing");
+        // `filter` keeps a kind out whatever the mode: in Only, it unchecks it.
+        e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "program"]})).unwrap();
+        let r = e.execute("setup.midi_input_filter", &json!({"filter": ["program"], "allow": ["pitch_bend"]})).unwrap();
+        assert_eq!(r["kinds"], json!(["notes", "pitch_bend"]));
     }
 
     #[test]
