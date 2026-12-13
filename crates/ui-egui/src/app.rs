@@ -211,6 +211,7 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
+        soundcraft_dsp::offline::set_src_quality(preferences::src_quality(&self.ui.src_quality));
         let light = theme::wants_light(ctx, self.ui.theme);
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);
