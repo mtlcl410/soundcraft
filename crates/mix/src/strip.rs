@@ -297,7 +297,7 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             }
             continue;
         }
-        let auto = AutoFade::for_clip(auto_len, clip, t.clips());
+        let auto = AutoFade::for_clip(auto_len, clip);
         match clip_fx_params(s, clip.id.0) {
             None => render_clip(s, clip, pos, frames, &mut strip.buf, &mut strip.scratch, auto),
             Some(params) => {

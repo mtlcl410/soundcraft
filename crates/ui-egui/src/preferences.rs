@@ -1196,17 +1196,17 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 ui.add(egui::DragValue::new(&mut draft.auto_fade_ms).range(0.0..=soundcraft_mix::AUTO_FADE_MAX_MS).speed(0.1).suffix(" ms"))
                     .labelled_by(caption.id)
                     .on_hover_text(crate::localization::text(
-                        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off.",
+                        "Fades this long play at every clip edge, also on both sides where two clips meet; they are not drawn or written to the files. Saved with the session; 0 turns them off.",
                     ));
             });
         }
         Control::PunchCrossfade => {
             ui.horizontal(|ui| {
                 let caption = ui.label(label("Punch Recording Crossfade Length"));
-                ui.add(egui::DragValue::new(&mut draft.punch_crossfade_ms).range(0.0..=crate::app::PUNCH_CROSSFADE_MAX_MS).speed(0.5).suffix(" ms"))
+                ui.add(egui::DragValue::new(&mut draft.punch_crossfade_ms).range(0.0..=crate::app::PUNCH_CROSSFADE_MAX_MS).speed(1.0).suffix(" ms"))
                     .labelled_by(caption.id)
                     .on_hover_text(crate::localization::text(
-                        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades.",
+                        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it, just inside its start and end; 0 makes no crossfades.",
                     ));
             });
         }
@@ -1673,6 +1673,12 @@ mod tests {
             let auto = app.engine.session().edit.value(soundcraft_mix::AUTO_FADE_MS, 0.0);
             assert_eq!((auto > 0.0, app.ui.punch_crossfade_ms > 0.0), (applied, applied), "after {button}");
         }
+        // The punch crossfade takes up to a second.
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        let app = harness.state_mut();
+        assert_eq!(app.run("ui.punch_crossfade", json!({"ms": 1000.0})).unwrap()["ms"], 1000.0);
+        assert!(app.run("ui.punch_crossfade", json!({"ms": 1000.5})).is_err());
+        assert_eq!(app.ui.punch_crossfade_ms, 1000.0, "a refused length changes nothing");
     }
 
     /// Choosing 0 dB for Sends Default to applies on OK and is discarded on Cancel (#1423).

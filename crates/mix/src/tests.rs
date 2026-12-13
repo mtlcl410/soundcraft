@@ -2549,10 +2549,11 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
 /// The session's clip auto fade length (in ms, saved with the session).
 const AUTO_FADE_KEY: &str = "fades.auto_length_ms";
 
-/// With an auto fade length set, a clip edge that faces silence ramps in and out over that length
-/// on playback and in a bounce; with none (the default), the edge is hard, as before.
+/// With an auto fade length set, a clip's edges ramp in and out over that length on playback and in
+/// a bounce, equal power (sine): halfway through the fade the gain is about 0.71, not 0.5; with
+/// none (the default), the edge is hard, as before.
 #[test]
-fn auto_fade_ramps_free_clip_edges() {
+fn auto_fade_ramps_clip_edges_equal_power() {
     let (mut s, t) = session_with_dc(1.0, 9_600);
     s.track_mut(t).unwrap().mixer.pan = vec![-1.0];
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0].start = 4_800;
@@ -2565,16 +2566,20 @@ fn auto_fade_ramps_free_clip_edges() {
         assert!(l[4_800] < 0.05, "starts from silence: {}", l[4_800]);
         assert!(l[4_800 + 60] > l[4_800] && l[4_800 + 120] > l[4_800 + 60], "rises");
         assert!(l[4_800 + 120] < hard[0][4_800 + 120], "below full level inside the fade");
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((l[4_800 + 120] - half).abs() < 0.03, "equal power halfway in: {}", l[4_800 + 120]);
+        assert!((l[14_399 - 120] - half).abs() < 0.03, "equal power halfway out: {}", l[14_399 - 120]);
         assert!((l[4_800 + 400] - hard[0][4_800 + 400]).abs() < 1e-6, "full level after it");
         assert!(l[14_399] < 0.05, "ends in silence: {}", l[14_399]);
         assert!(l[14_399 - 120] < hard[0][14_399 - 120] && l[14_399 - 120] > l[14_399], "falls");
     }
 }
 
-/// Edges with a fade of their own keep it; edges that butt against another clip, and the overlap
-/// of a crossfade, get no auto fade; Consolidate (clip render) never writes it.
+/// Edges with a fade of their own keep it. A butt splice gets the auto fade on both sides (a fade-out
+/// at the end of the left clip and a fade-in at the start of the right one, a dip at the splice),
+/// from the same file or another. Consolidate (clip render) never writes it.
 #[test]
-fn auto_fade_leaves_fades_splices_and_consolidate_alone() {
+fn auto_fade_fades_both_sides_of_a_butt_splice_but_keeps_own_fades_and_consolidate_alone() {
     let (mut s, t) = session_with_dc(1.0, 9_600);
     s.track_mut(t).unwrap().mixer.pan = vec![-1.0];
     {
@@ -2587,12 +2592,17 @@ fn auto_fade_leaves_fades_splices_and_consolidate_alone() {
         pl.clips[0].fade_in = soundcraft_model::Fade { len: 2_000, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
     }
     let before = render_range(&s, Range::new(0, 9_600), 512);
-    s.edit.values.insert(AUTO_FADE_KEY.into(), 10.0);
+    s.edit.values.insert(AUTO_FADE_KEY.into(), 10.0); // 480 samples
     let after = render_range(&s, Range::new(0, 9_600), 512);
-    for i in [0, 100, 1_000, 4_700, 4_799, 4_800, 4_900] {
+    for i in [0, 100, 1_000, 4_000, 5_600] {
         assert!((after[0][i] - before[0][i]).abs() < 1e-6, "sample {i}: {} vs {}", after[0][i], before[0][i]);
     }
-    assert!(after[0][9_599] < 0.05, "the free end of the second clip still fades: {}", after[0][9_599]);
+    assert!(before[0][4_799] > 0.9 && before[0][4_800] > 0.9, "no dip without the auto fade");
+    assert!(after[0][4_799] < 0.05, "the left clip fades out into the splice: {}", after[0][4_799]);
+    assert!(after[0][4_800] < 0.05, "the right clip fades in from it: {}", after[0][4_800]);
+    assert!(after[0][4_560] < 0.9 && after[0][5_040] < 0.9, "inside both fades");
+    assert!(after[0][9_599] < 0.05, "the free end of the second clip fades too: {}", after[0][9_599]);
     let clips = crate::render_clips(&s, t, Range::new(0, 9_600));
     assert!(clips[0][9_599] > 0.9, "Consolidate renders the clip without the auto fade: {}", clips[0][9_599]);
+    assert!(clips[0][4_799] > 0.9, "nor at the splice: {}", clips[0][4_799]);
 }

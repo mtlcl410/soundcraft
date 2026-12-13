@@ -1,11 +1,11 @@
 /// Returns the French translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
-        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
-            "Des fondus de cette durée sont joués à chaque bord de clip qui donne sur le silence ; ils ne sont ni dessinés ni écrits dans les fichiers. Enregistré avec la session ; 0 les désactive."
+        "Fades this long play at every clip edge, also on both sides where two clips meet; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
+            "Des fondus de cette durée sont joués à chaque bord de clip, y compris des deux côtés là où deux clips se touchent ; ils ne sont ni dessinés ni écrits dans les fichiers. Enregistré avec la session ; 0 les désactive."
         }
-        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades." => {
-            "Un punch fait pendant que le transport défile est enchaîné pendant cette durée avec l'audio de chaque côté ; 0 ne crée aucun fondu enchaîné."
+        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it, just inside its start and end; 0 makes no crossfades." => {
+            "Un punch fait pendant que le transport défile est enchaîné pendant cette durée avec l'audio de chaque côté, juste à l'intérieur de son début et de sa fin ; 0 ne crée aucun fondu enchaîné."
         }
         "Clip Auto Fade In/Out Length" => "Durée des fondus automatiques d'entrée/sortie des clips",
         "Punch Recording Crossfade Length" => "Durée du fondu enchaîné de l'enregistrement punch",

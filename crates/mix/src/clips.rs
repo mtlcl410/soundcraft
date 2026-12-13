@@ -146,31 +146,31 @@ pub(crate) struct AutoFade {
 }
 
 impl AutoFade {
-    /// The auto fade `len` long for `clip` among its playlist's `clips`, on each edge that faces
-    /// silence: the edge has no fade of its own and no other sounding audio clip touches or
-    /// overlaps it (a butt splice or a crossfade is left as it is).
-    pub(crate) fn for_clip(len: Samples, clip: &Clip, clips: &[Clip]) -> Self {
+    /// The auto fade `len` long for `clip`, on each edge that has no fade of its own: every other
+    /// edge, a butt splice with another clip included (the left clip fades out into the splice and
+    /// the right one fades in from it).
+    pub(crate) fn for_clip(len: Samples, clip: &Clip) -> Self {
         if len <= 0 {
             return Self::default();
         }
-        let others = || clips.iter().filter(|c| c.id != clip.id && !c.muted && c.is_audio());
-        let start = clip.fade_in.len <= 0 && !others().any(|c| c.start < clip.start && c.end() >= clip.start);
-        let end = clip.fade_out.len <= 0 && !others().any(|c| c.start <= clip.end() && c.end() > clip.end());
+        let (start, end) = (clip.fade_in.len <= 0, clip.fade_out.len <= 0);
         // (a clip shorter than both fades gets each one at most half its length)
         let half = (clip.length / 2).max(0);
         let len = if start && end { len.min(half) } else { len.min(clip.length.max(0)) };
         Self { start: if start { len } else { 0 }, end: if end { len } else { 0 } }
     }
 
-    /// The gain at `rel` samples into a clip `length` long.
+    /// The gain at `rel` samples into a clip `length` long: equal power (a quarter sine) over each
+    /// fade.
     fn gain(self, rel: Samples, length: Samples) -> f32 {
+        let ramp = |x: f32| (x.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin();
         let mut g = 1.0f32;
         if self.start > 0 && rel < self.start {
-            g *= (rel.max(0) as f32 / self.start as f32).clamp(0.0, 1.0);
+            g *= ramp(rel.max(0) as f32 / self.start as f32);
         }
         let left = length.saturating_sub(rel).saturating_sub(1);
         if self.end > 0 && left < self.end {
-            g *= (left.max(0) as f32 / self.end as f32).clamp(0.0, 1.0);
+            g *= ramp(left.max(0) as f32 / self.end as f32);
         }
         g
     }

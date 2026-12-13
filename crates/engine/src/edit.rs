@@ -1014,22 +1014,20 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
 }
 
 /// Crossfade a take punched into `punch` on `track` with the material on each side of it, `len`
-/// long at each edge; returns how many crossfades were made (0 to 2).
+/// long at each edge, linear; returns how many crossfades were made (0 to 2).
 ///
-/// At the punch-in the crossfade lies before the boundary, where the take's file holds audio from
-/// before the punch; at the punch-out it lies after the boundary, where the material that follows
-/// has audio from before its start. When that audio is missing (a take that started at the punch,
-/// say), the crossfade goes on the other side of the boundary, over the earlier clip's handle, and
-/// is shortened to what the handles hold. An edge with no audio clip beside it, a clip that is
-/// locked, stretched or already faded there, or no handle on either side gets none. Positions of
-/// the punch edges never move: the clips only overlap over the crossfade.
-pub fn punch_crossfades(s: &mut Session, track: TrackId, punch: Range, len: Samples, shape: FadeShape) -> usize {
+/// Both crossfades lie inside the punched range: over the first `len` after the punch-in, where the
+/// clip before runs on under the take (from its file's audio after its end), and over the last
+/// `len` before the punch-out, where the clip after starts under the take (from its file's audio
+/// before its start). The take keeps the punched range. A crossfade is shortened to the audio that
+/// handle holds; an edge with no audio clip beside it, a clip that is locked, stretched or already
+/// faded there, or no handle gets none.
+pub fn punch_crossfades(s: &mut Session, track: TrackId, punch: Range, len: Samples) -> usize {
     if len <= 0 || punch.is_empty() {
         return 0;
     }
     let mut made = 0;
-    // (the boundary, and whether the crossfade lies before it by preference)
-    for (at, before) in [(punch.start, true), (punch.end, false)] {
+    for at in [punch.start, punch.end] {
         let Some(t) = s.track(track) else { return made };
         let clips = t.clips();
         let audio = |c: &&Clip| c.is_audio() && !locked(c) && (c.stretch - 1.0).abs() < 1e-9;
@@ -1039,32 +1037,30 @@ pub fn punch_crossfades(s: &mut Session, track: TrackId, punch: Range, len: Samp
         if a.fade_out.len > 0 || b.fade_in.len > 0 {
             continue;
         }
-        // Audio in the later clip's file before its start, and in the earlier clip's file after its end.
-        let b_handle = b.source_offset().max(0);
-        let a_handle = material_len(s, a).map_or(0, |n| n.saturating_sub(a.source_offset()).saturating_sub(a.length).max(0));
+        // At the punch-in the earlier clip (the old material) is lengthened into the take; at the
+        // punch-out the later clip (the old material) is extended back into it.
         let room = len.min(a.length).min(b.length);
-        let (pre, n) = match (before, b_handle >= room, a_handle >= room) {
-            (true, true, _) | (false, true, false) => (true, room),
-            (false, _, true) | (true, false, true) => (false, room),
-            _ if b_handle >= a_handle => (true, b_handle),
-            _ => (false, a_handle),
+        let n = if at == punch.start {
+            room.min(material_len(s, a).map_or(0, |n| n.saturating_sub(a.source_offset()).saturating_sub(a.length).max(0)))
+        } else {
+            room.min(b.source_offset().max(0))
         };
         if n <= 0 {
             continue;
         }
-        let (a_id, b_id) = (a.id, b.id);
+        let (a_id, b_id, punch_in) = (a.id, b.id, at == punch.start);
         let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return made };
         for c in pl.clips.iter_mut() {
             if c.id == a_id {
-                if !pre {
+                if punch_in {
                     c.length = c.length.saturating_add(n);
                 }
-                c.fade_out = Fade { len: n, shape, curvature: 0.0 };
+                c.fade_out = Fade { len: n, shape: FadeShape::Linear, curvature: 0.0 };
             } else if c.id == b_id {
-                if pre {
+                if !punch_in {
                     c.trim_start_to(at.saturating_sub(n));
                 }
-                c.fade_in = Fade { len: n, shape, curvature: 0.0 };
+                c.fade_in = Fade { len: n, shape: FadeShape::Linear, curvature: 0.0 };
             }
         }
         pl.sort();

@@ -13,7 +13,7 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 }
 
 /// The longest punch crossfade the preference takes, in milliseconds.
-pub(crate) const PUNCH_CROSSFADE_MAX_MS: f64 = 100.0;
+pub(crate) const PUNCH_CROSSFADE_MAX_MS: f64 = 1000.0;
 
 impl SoundApp {
     pub fn is_playing(&self) -> bool {

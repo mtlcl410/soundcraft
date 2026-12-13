@@ -1,11 +1,11 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
-        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
-            "Fades com esta duração tocam em cada borda de clipe voltada para o silêncio; não são desenhados nem gravados nos arquivos. Salvo com a sessão; 0 os desliga."
+        "Fades this long play at every clip edge, also on both sides where two clips meet; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
+            "Fades com esta duração tocam em cada borda de clipe, também dos dois lados onde dois clipes se encontram; não são desenhados nem gravados nos arquivos. Salvo com a sessão; 0 os desliga."
         }
-        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades." => {
-            "Um punch feito com o transporte rodando recebe um crossfade desta duração com o áudio de cada lado; 0 não cria crossfades."
+        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it, just inside its start and end; 0 makes no crossfades." => {
+            "Um punch feito com o transporte rodando recebe um crossfade desta duração com o áudio de cada lado, logo dentro do seu início e do seu fim; 0 não cria crossfades."
         }
         "AAF with embedded audio" => "AAF com áudio incorporado",
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",

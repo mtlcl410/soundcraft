@@ -1,11 +1,11 @@
 /// Returns the Spanish translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
-        "Fades this long play at every clip edge that faces silence; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
-            "Fundidos de esta duración suenan en cada borde de clip que da al silencio; no se dibujan ni se escriben en los archivos. Se guarda con la sesión; 0 los desactiva."
+        "Fades this long play at every clip edge, also on both sides where two clips meet; they are not drawn or written to the files. Saved with the session; 0 turns them off." => {
+            "Fundidos de esta duración suenan en cada borde de clip, también a ambos lados donde se juntan dos clips; no se dibujan ni se escriben en los archivos. Se guarda con la sesión; 0 los desactiva."
         }
-        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it; 0 makes no crossfades." => {
-            "Un punch hecho mientras el transporte avanza se funde con el audio de cada lado durante este tiempo; 0 no crea fundidos cruzados."
+        "A punch made while the transport rolls is crossfaded this long with the audio on each side of it, just inside its start and end; 0 makes no crossfades." => {
+            "Un punch hecho mientras el transporte avanza se funde con el audio de cada lado durante este tiempo, justo dentro de su inicio y su final; 0 no crea fundidos cruzados."
         }
         "Expanded folder. Clips are shown on their tracks." => "Carpeta expandida. Los clips se muestran en sus pistas.",
         "Collapsed folder. No clips on the active playlists." => "Carpeta contraída. No hay clips en las listas de reproducción activas.",

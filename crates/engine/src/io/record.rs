@@ -112,7 +112,7 @@ fn add_recording_in(
             let placed = s.track(tid).map(|t| t.clips().iter().filter(|c| clips.contains(&c.id)).map(Clip::range).collect::<Vec<_>>());
             let take = placed.unwrap_or_default().into_iter().reduce(|a, b| Range::new(a.start.min(b.start), a.end.max(b.end)));
             if let Some(take) = take {
-                crate::edit::punch_crossfades(s, tid, take, crossfade, soundcraft_model::FadeShape::EqualPower);
+                crate::edit::punch_crossfades(s, tid, take, crossfade);
             }
         }
         out.extend(clips);
@@ -383,6 +383,9 @@ mod record_tests {
         assert_eq!(after.fade_in.len, punch.end() - after.start);
         assert_eq!(punch.fade_out.len, punch.end() - after.start);
         assert!(before.fade_out.len > 0 && after.fade_in.len > 0);
+        for f in [before.fade_out, punch.fade_in, punch.fade_out, after.fade_in] {
+            assert_eq!(f.shape, soundcraft_model::FadeShape::Linear, "punch crossfades are linear");
+        }
         // Undo takes the pass back whole, crossfades and all.
         e.execute("edit.undo", &serde_json::json!({})).unwrap();
         let clips = e.session().track(vox).unwrap().clips().to_vec();
@@ -391,11 +394,13 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// With audio of the take around the punch (a take recorded from before the punch-in), the
-    /// crossfade lies before the punch-in and after the punch-out; with no clip beside an edge, that
-    /// edge gets none; a length of 0 makes none.
+    /// The crossfades lie inside the punched range, linear: over the first `len` after the punch-in
+    /// (the clip before runs on under the take) and the last `len` before the punch-out (the clip
+    /// after starts under it), even when the take's file holds audio around the punch. The take
+    /// keeps its place; with less audio after the earlier clip's end than `len`, the crossfade is
+    /// shortened to it; with no clip beside an edge, that edge gets none; a length of 0 makes none.
     #[test]
-    fn punch_crossfades_use_the_take_audio_around_the_punch_first() {
+    fn punch_crossfades_lie_inside_the_punch_and_are_linear() {
         let mut s = Session::default();
         let t = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
         let old = add_source(&mut s, "Old", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 10_000]] }, None, FileFormat::Wav);
@@ -407,18 +412,27 @@ mod record_tests {
         pl.clips.push(Clip::audio(ids[2], "Old", old, 6_000, 6_000, 4_000));
         let punch = Range::new(4_000, 6_000);
         let mut none = s.clone();
-        assert_eq!(crate::edit::punch_crossfades(&mut none, t, punch, 0, soundcraft_model::FadeShape::EqualPower), 0);
-        assert_eq!(crate::edit::punch_crossfades(&mut s, t, punch, 300, soundcraft_model::FadeShape::EqualPower), 2);
+        assert_eq!(crate::edit::punch_crossfades(&mut none, t, punch, 0), 0);
+        let mut short = s.clone();
+        assert_eq!(crate::edit::punch_crossfades(&mut s, t, punch, 300), 2);
         let clips = s.track(t).unwrap().clips();
-        assert_eq!((clips[0].end(), clips[0].fade_out.len), (4_000, 300), "the old clip ends at the punch-in");
-        assert_eq!((clips[1].start, clips[1].fade_in.len), (3_700, 300), "the take opens before it");
-        assert_eq!((clips[1].end(), clips[1].fade_out.len), (6_300, 300), "and runs past the punch-out");
-        assert_eq!((clips[2].start, clips[2].fade_in.len), (6_000, 300), "the old clip starts at the punch-out");
+        assert_eq!((clips[0].end(), clips[0].fade_out.len), (4_300, 300), "the old clip runs 300 past the punch-in");
+        assert_eq!((clips[1].start, clips[1].end()), (4_000, 6_000), "the take keeps the punched range");
+        assert_eq!((clips[1].fade_in.len, clips[1].fade_out.len), (300, 300), "and fades in and out inside it");
+        assert_eq!((clips[2].start, clips[2].fade_in.len), (5_700, 300), "the old clip starts 300 before the punch-out");
+        for f in [clips[0].fade_out, clips[1].fade_in, clips[1].fade_out, clips[2].fade_in] {
+            assert_eq!(f.shape, soundcraft_model::FadeShape::Linear);
+        }
+        // The earlier clip ends 100 before its file does: the punch-in crossfade is 100 long.
+        short.track_mut(t).unwrap().playlist_mut().unwrap().clips[0] = Clip::audio(ids[0], "Old", old, 5_900, 0, 4_000);
+        assert_eq!(crate::edit::punch_crossfades(&mut short, t, punch, 300), 2);
+        let clips = short.track(t).unwrap().clips();
+        assert_eq!((clips[0].end(), clips[0].fade_out.len, clips[1].fade_in.len), (4_100, 100, 100));
         // A punch into empty space: nothing to crossfade with.
         s.track_mut(t).unwrap().playlist_mut().unwrap().clips.retain(|c| c.id == ids[1]);
         let clip = &mut s.track_mut(t).unwrap().playlist_mut().unwrap().clips[0];
         (clip.fade_in, clip.fade_out) = Default::default();
-        assert_eq!(crate::edit::punch_crossfades(&mut s, t, Range::new(3_700, 6_300), 300, soundcraft_model::FadeShape::EqualPower), 0);
+        assert_eq!(crate::edit::punch_crossfades(&mut s, t, punch, 300), 0);
     }
 
     #[test]
