@@ -67,6 +67,7 @@ mod instances;
 mod live_midi;
 mod meter;
 mod midi;
+pub use midi::GLOBAL_MIDI_OFFSET;
 mod offline;
 mod pan;
 mod routing;
