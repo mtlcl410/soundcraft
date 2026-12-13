@@ -33,6 +33,11 @@ impl<'a> TimeCtx<'a> {
 }
 
 /// Split `clip` at absolute position `at` (strictly inside). Returns (left, right) where right gets `new_id`.
+///
+/// A fade the split falls inside stays whole on the piece toward the middle of the clip, over the
+/// part of the fade that piece keeps: a fade-in then runs from `at` to where it ended, a fade-out
+/// from where it started to `at`, with the same shape. The piece at the clip's edge loses that
+/// fade. So the fade still ends (or starts) where it did, which lets [`heal`] give it back whole.
 pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> Option<(Clip, Clip)> {
     if at <= clip.start || at >= clip.end() {
         return None;
@@ -40,10 +45,20 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
     let mut left = clip.clone();
     let mut right = clip.clone();
     right.id = new_id;
+    let fade_in_end = clip.start.saturating_add(clip.fade_in.len);
+    let fade_out_start = clip.end().saturating_sub(clip.fade_out.len);
     left.trim_end_to(at);
     right.trim_start_to(at);
     left.fade_out = Fade::default();
     right.fade_in = Fade::default();
+    if clip.fade_in.len > 0 && at < fade_in_end {
+        left.fade_in = Fade::default();
+        right.fade_in = Fade { len: fade_in_end.saturating_sub(at).min(right.length), ..clip.fade_in };
+    }
+    if clip.fade_out.len > 0 && at > fade_out_start {
+        right.fade_out = Fade::default();
+        left.fade_out = Fade { len: at.saturating_sub(fade_out_start).min(left.length), ..clip.fade_out };
+    }
     if let (ClipContent::Midi { sequence: ls }, ClipContent::Midi { sequence: rs }) = (&mut left.content, &mut right.content) {
         let boundary = t.ticks(at) - t.ticks(clip.start);
         ls.notes.retain(|n| n.start < boundary);
@@ -122,13 +137,25 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
     let mut count = 0;
+    let fades_in = |c: &Clip| c.fade_in.len > 0 && at > c.start && at < c.start.saturating_add(c.fade_in.len);
+    let fades_out = |c: &Clip| c.fade_out.len > 0 && at < c.end() && at > c.end().saturating_sub(c.fade_out.len);
+    // Inside a crossfade each half stays a crossfade: the pieces cut off at the clips' edges, which
+    // lie inside the other clip, fade over their whole length, so the two clips never play both
+    // at full level.
+    let crossfade = pl.clips.iter().filter(|c| fades_in(c)).any(|a| pl.clips.iter().any(|b| b.id != a.id && fades_out(b)));
     for c in pl.clips.drain(..) {
         if at > c.start
             && at < c.end()
             && !(skip_locked && locked(&c))
             && let Some(id) = ids.pop()
-            && let Some((l, mut r)) = split_clip(&c, at, id, t)
+            && let Some((mut l, mut r)) = split_clip(&c, at, id, t)
         {
+            if crossfade && fades_in(&c) {
+                l.fade_in = Fade { len: l.length, ..c.fade_in };
+            }
+            if crossfade && fades_out(&c) {
+                r.fade_out = Fade { len: r.length, ..c.fade_out };
+            }
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
@@ -603,8 +630,20 @@ pub fn heal(s: &mut Session, track: TrackId, range: Range) -> usize {
                 if !prev.gain_env.is_empty() || !c.gain_env.is_empty() {
                     join_gain_env(prev, &c);
                 }
+                // A split inside a fade left it whole on one piece, ending (or starting) where it
+                // did (see `split_clip`); the edge piece has none, so the joined clip gets it back.
+                let fade_in_end = (prev.fade_in.len == 0 && c.fade_in.len > 0).then(|| c.start.saturating_add(c.fade_in.len));
+                let fade_out_start = (c.fade_out.len == 0 && prev.fade_out.len > 0).then(|| prev.end().saturating_sub(prev.fade_out.len));
+                let (fade_in, fade_out) = (c.fade_in, prev.fade_out);
                 prev.length = c.end().saturating_sub(prev.start);
                 prev.fade_out = c.fade_out;
+                if let Some(end) = fade_in_end {
+                    prev.fade_in = Fade { len: end.saturating_sub(prev.start), ..fade_in };
+                }
+                if let Some(start) = fade_out_start {
+                    prev.fade_out = Fade { len: prev.end().saturating_sub(start), ..fade_out };
+                }
+                prev.clamp_fades();
                 healed += 1;
                 continue;
             }

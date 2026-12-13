@@ -485,3 +485,83 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
+
+fn with_fades(s: &mut Session, t: TrackId, fade_in: Samples, fade_out: Samples) {
+    if let Some(c) = s.track_mut(t).and_then(|t| t.playlist_mut()).and_then(|p| p.clips.first_mut()) {
+        c.fade_in = Fade { len: fade_in, shape: FadeShape::EqualPower, curvature: 0.25 };
+        c.fade_out = Fade { len: fade_out, shape: FadeShape::SCurve, curvature: -0.5 };
+    }
+}
+
+/// Each clip's start, where its fade-in ends and where its fade-out starts (absolute).
+fn fade_spans(s: &Session, t: TrackId) -> Vec<(Samples, Option<Samples>, Option<Samples>)> {
+    let c = s.track(t).unwrap().clips();
+    c.iter()
+        .map(|c| (c.start, (c.fade_in.len > 0).then(|| c.start + c.fade_in.len), (c.fade_out.len > 0).then(|| c.end() - c.fade_out.len)))
+        .collect()
+}
+
+#[test]
+fn separate_inside_a_fade_in_leaves_the_whole_fade_on_the_inner_piece_and_heal_restores_it() {
+    // Clip 1000..5000 fading in until 2000; split at 1500, inside the fade.
+    let (mut s, t) = session_with_clip();
+    with_fades(&mut s, t, 1000, 0);
+    let before = s.track(t).unwrap().clips()[0].clone();
+    assert_eq!(separate_at(&mut s, t, 1500), 1);
+    let c = s.track(t).unwrap().clips();
+    // The outer piece has no fade; the inner piece fades in from the split to where the fade ended.
+    assert_eq!(c[0].fade_in.len, 0);
+    assert_eq!(c[1].start + c[1].fade_in.len, before.start + before.fade_in.len);
+    assert_eq!((c[1].fade_in.shape, c[1].fade_in.curvature), (before.fade_in.shape, before.fade_in.curvature));
+    assert_eq!(heal(&mut s, t, Range::new(0, 10_000)), 1);
+    assert_eq!(s.track(t).unwrap().clips()[0].fade_in, before.fade_in);
+}
+
+#[test]
+fn separate_inside_a_fade_out_leaves_the_whole_fade_on_the_inner_piece_and_heal_restores_it() {
+    // Clip 1000..5000 fading out from 4000; split at 4500, inside the fade.
+    let (mut s, t) = session_with_clip();
+    with_fades(&mut s, t, 0, 1000);
+    let before = s.track(t).unwrap().clips()[0].clone();
+    assert_eq!(separate_at(&mut s, t, 4500), 1);
+    let c = s.track(t).unwrap().clips();
+    // The inner piece fades out from where the fade started to the split; the outer piece has none.
+    assert_eq!(c[0].end() - c[0].fade_out.len, before.end() - before.fade_out.len);
+    assert_eq!(c[1].fade_out.len, 0);
+    assert_eq!((c[0].fade_out.shape, c[0].fade_out.curvature), (before.fade_out.shape, before.fade_out.curvature));
+    assert_eq!(heal(&mut s, t, Range::new(0, 10_000)), 1);
+    assert_eq!(s.track(t).unwrap().clips()[0].fade_out, before.fade_out);
+}
+
+#[test]
+fn separate_outside_the_fades_keeps_them_on_the_outer_pieces() {
+    let (mut s, t) = session_with_clip();
+    with_fades(&mut s, t, 500, 500);
+    assert_eq!(separate_at(&mut s, t, 3000), 1);
+    assert_eq!(fade_spans(&s, t), vec![(1000, Some(1500), None), (3000, None, Some(4500))]);
+    assert_eq!(heal(&mut s, t, Range::new(0, 10_000)), 1);
+    assert_eq!(fade_spans(&s, t), vec![(1000, Some(1500), Some(4500))]);
+}
+
+#[test]
+fn separate_inside_a_crossfade_gives_each_clip_its_half() {
+    // A 1000..3500 fades out from 2500, B 2500..5000 fades in until 3500: a crossfade 2500..3500.
+    let (mut s, t) = session_with_clip();
+    separate_at(&mut s, t, 3000);
+    assert_eq!(create_fades(&mut s, t, Range::new(2500, 3500), FadeShape::EqualPower), 1);
+    assert_eq!(separate_at(&mut s, t, 3000), 2);
+    let c = s.track(t).unwrap().clips();
+    // A's fade-out still starts at 2500 and now ends at the split; B's fade-in starts at the split
+    // and still ends at 3500.
+    let a_left = c.iter().find(|c| c.start == 1000).unwrap();
+    let b_right = c.iter().find(|c| c.start == 3000 && c.end() == 5000).unwrap();
+    assert_eq!((a_left.end() - a_left.fade_out.len, a_left.end()), (2500, 3000));
+    assert_eq!((b_right.start, b_right.start + b_right.fade_in.len), (3000, 3500));
+    // Each half is still a crossfade: the piece of B before the split fades in over the same span as
+    // A fades out, and the piece of A after it fades out as B fades in. No two pieces overlap at
+    // full level.
+    let b_left = c.iter().find(|c| c.start == 2500).unwrap();
+    let a_right = c.iter().find(|c| c.start == 3000 && c.end() == 3500).unwrap();
+    assert_eq!((b_left.start, b_left.fade_in.len), (2500, b_left.length));
+    assert_eq!((a_right.end(), a_right.fade_out.len), (3500, a_right.length));
+}
