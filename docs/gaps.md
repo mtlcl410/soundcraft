@@ -93,9 +93,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
   input on FreeBSD and the web. `setup.midi_input_devices` still only stores names in the session;
   the real device switches are app preferences. Setup › MIDI › MIDI Studio opens Audio MIDI Setup
-  on macOS, whose device names SoundCraft lists, as in Pro Tools (Reference Guide p.196); Windows
-  and Linux have no MIDI Studio Setup window (custom names for MIDI ports and instruments, p.201–203)
-  and the item says so; `setup.midi_studio`'s `devices` list is still only names in the session.
+  on macOS, whose device names SoundCraft lists, as in Pro Tools (Reference Guide p.196); on Windows
+  and Linux it opens SoundCraft's own MIDI Studio window (the devices by their system names, with
+  their switches); custom names for MIDI ports and instruments (p.201–203) are not there; `setup.midi_studio`'s `devices` list is still only names in the session.
 - **Impact:** you can play and record a keyboard, not drive hardware synths or sync other gear.
 - **Estimate:** ≈ 12–22 h (output tracks and thru, clock out, merge/loop takes, controller path).
 

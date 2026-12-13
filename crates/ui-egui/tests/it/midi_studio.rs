@@ -1,8 +1,12 @@
 //! Setup › MIDI › MIDI Studio opens the system's MIDI studio setup, where MIDI devices are named,
 //! as Pro Tools does on macOS (Reference Guide p.196: "In Pro Tools, choose Setup > MIDI > MIDI
-//! Studio" launches Audio MIDI Setup). Where the system has none, the item says so.
+//! Studio" launches Audio MIDI Setup). Where the system has none, SoundCraft's own MIDI Studio
+//! window opens: the devices by their system names, each with its switch.
 use egui::vec2;
-use egui_kittest::Harness;
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_playback::midi::MidiInputs;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
@@ -48,16 +52,23 @@ fn the_menu_item_opens_the_system_midi_setup() {
 }
 
 #[test]
-fn without_a_system_midi_setup_the_item_says_so() {
+fn without_a_system_midi_setup_the_item_opens_the_midi_studio_window() {
     let mut h = harness(None);
-    let before = h.state().ui.status.clone();
     menus::invoke_menu(h.state_mut(), "setup.midi_studio", PATH);
+    h.run_steps(3);
+    assert!(h.state().ui.show_midi_studio, "the item opens SoundCraft's MIDI Studio");
+    assert!(h.state().ui.status.contains("MIDI Studio opened"), "{}", h.state().ui.status);
+    // The devices by their system names, each with its switch: switching one off is kept per machine.
+    let keys = h.get_by_label("Keys");
+    assert_eq!(keys.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    keys.click();
     h.run_steps(2);
-    let status = h.state().ui.status.clone();
-    assert_ne!(status, before, "the item does not do nothing");
-    assert!(status.contains("not available"), "{status}");
-    let reply = h.state_mut().run("setup.midi_studio", json!({"open": true}));
-    assert!(reply.is_err(), "a script asking to open it is told it did not: {reply:?}");
+    assert_eq!(h.state().ui.midi_inputs_off, ["Keys"]);
+    // A script asking to open it is told what opened.
+    h.state_mut().ui.show_midi_studio = false;
+    let reply = h.state_mut().run("setup.midi_studio", json!({"open": true})).unwrap();
+    assert_eq!(reply["opened"], json!("MIDI Studio"));
+    assert!(h.state().ui.show_midi_studio);
 }
 
 #[test]

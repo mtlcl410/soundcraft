@@ -607,8 +607,18 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "MIDI Live Mode" => "Modo MIDI ao vivo",
         "MIDI Operations Window" => "Janela de operações MIDI",
         "MIDI Studio..." => "Estúdio MIDI...",
-        "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them." => {
-            "O Estúdio MIDI ainda não está disponível neste sistema: o SoundCraft lista os dispositivos MIDI pelos nomes que o sistema lhes dá."
+        "MIDI Studio" => "Estúdio MIDI",
+        "MIDI Studio opened: switch MIDI devices on or off; they are listed by the names the system gives them." => {
+            "Estúdio MIDI aberto: ative ou desative os dispositivos MIDI; eles aparecem com os nomes que o sistema lhes dá."
+        }
+        "The MIDI devices this computer has, by the names the system gives them. A device switched off is not played or recorded from, here and when it is plugged in again." => {
+            "Os dispositivos MIDI deste computador, com os nomes que o sistema lhes dá. Um dispositivo desativado não é tocado nem gravado, aqui e quando for conectado de novo."
+        }
+        "To rename a device, use Windows MIDI Settings (Windows MIDI Services); SoundCraft shows the name it gives." => {
+            "Para renomear um dispositivo, use as Configurações MIDI do Windows (Windows MIDI Services); o SoundCraft mostra o nome que elas dão."
+        }
+        "To rename a device, use the system's MIDI settings; SoundCraft shows the name they give." => {
+            "Para renomear um dispositivo, use as configurações MIDI do sistema; o SoundCraft mostra o nome que elas dão."
         }
         "{} opened: name your MIDI devices in its MIDI Studio window (Window > Show MIDI Studio). SoundCraft lists MIDI ports by the names the system reports." => {
             "{} aberto: dê nomes aos seus dispositivos MIDI na janela MIDI Studio (Window > Show MIDI Studio). O SoundCraft lista as portas MIDI pelos nomes que o sistema informa."

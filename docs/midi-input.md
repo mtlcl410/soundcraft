@@ -33,8 +33,12 @@ Devices are listed by the names the system gives them. On macOS, **Setup › MID
 opens Audio MIDI Setup: in its MIDI Studio window (**Window › Show MIDI Studio** if it is not
 showing) you can add the instruments connected to a MIDI interface and name them. SoundCraft
 lists each port by the name macOS reports for it (its display name, which reflects that setup).
-Windows and Linux have no such app, and SoundCraft has
-no MIDI Studio window of its own yet: there the menu item says so.
+Windows and Linux have no such app: there the menu item opens SoundCraft's own **MIDI Studio**
+window, which lists the MIDI devices by the names the system gives them (on Windows with Windows
+MIDI Services, the names set in its MIDI Settings), each with the switch the Playback Engine has
+and a **Test** readout of what arrives. A device switched off stays off on this computer, also when
+it is plugged in again. Instruments behind a MIDI interface and names of SoundCraft's own are not
+part of it.
 
 ## 2. Choose what a track listens to
 

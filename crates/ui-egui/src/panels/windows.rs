@@ -22,6 +22,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     workspace(app, ctx);
     configurations(app, ctx);
     playback_engine(app, ctx);
+    midi_studio(app, ctx);
     io_setup(app, ctx);
     shortcuts_window(app, ctx);
     clip_effects(app, ctx);
@@ -828,12 +829,13 @@ pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<
         return Ok(reply);
     }
     let Some(open_studio) = app.services.open_midi_studio.as_ref() else {
-        let message = crate::localization::text(
-            "MIDI Studio is not available on this system yet: SoundCraft lists MIDI devices by the names the system gives them.",
-        )
-        .to_string();
-        app.ui.status = message.clone();
-        return Err(message);
+        // No system setup to open (Windows, Linux): SoundCraft's own MIDI Studio window.
+        app.ui.show_midi_studio = true;
+        app.ui.status =
+            crate::localization::text("MIDI Studio opened: switch MIDI devices on or off; they are listed by the names the system gives them.")
+                .to_string();
+        reply["opened"] = json!("MIDI Studio");
+        return Ok(reply);
     };
     match open_studio() {
         Ok(name) => {
@@ -851,6 +853,35 @@ pub fn midi_studio_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<
         }
     }
 }
+
+/// Setup › MIDI › MIDI Studio where the system has no MIDI setup of its own to open (Windows, Linux):
+/// the MIDI devices by the names the system gives them, each with the switch the Playback Engine has
+/// (kept per machine, and in the session's list), and what arrives from it.
+fn midi_studio(app: &mut SoundApp, ctx: &egui::Context) {
+    let mut open = app.ui.show_midi_studio;
+    if !open {
+        return;
+    }
+    egui::Window::new(crate::localization::text("MIDI Studio"))
+        .id(egui::Id::unique("MIDI Studio"))
+        .open(&mut open)
+        .default_size(vec2(460.0, 280.0))
+        .show(ctx, |ui| {
+            ui.label(crate::localization::text(
+                "The MIDI devices this computer has, by the names the system gives them. A device switched off is not played or recorded from, here and when it is plugged in again.",
+            ));
+            ui.weak(crate::localization::text(MIDI_STUDIO_RENAME));
+            ui.separator();
+            midi_inputs(app, ui);
+        });
+    app.ui.show_midi_studio = open;
+}
+
+/// Where MIDI devices get their names, on the systems where SoundCraft's own MIDI Studio window opens.
+#[cfg(target_os = "windows")]
+const MIDI_STUDIO_RENAME: &str = "To rename a device, use Windows MIDI Settings (Windows MIDI Services); SoundCraft shows the name it gives.";
+#[cfg(not(target_os = "windows"))]
+const MIDI_STUDIO_RENAME: &str = "To rename a device, use the system's MIDI settings; SoundCraft shows the name they give.";
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
 fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
