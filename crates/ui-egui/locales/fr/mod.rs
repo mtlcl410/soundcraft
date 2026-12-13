@@ -931,6 +931,17 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Reconnectez-le, puis utilisez Reconnecter le périphérique audio dans Configuration › Moteur de lecture."
         }
         "Record" => "Enregistrement",
+        "Not available in Destructive Record: the transport always disarms after a pass." => {
+            "Indisponible en enregistrement destructif : le transport se désarme toujours après une passe."
+        }
+        "Record-enabled audio tracks stay record-enabled when the transport stops. Off: a stop takes them out of record enable." => {
+            "Les pistes audio armées restent armées à l’arrêt du transport. Désactivé : l’arrêt les désarme."
+        }
+        "After a record pass is stopped, the transport stays ready to record: the next Play records again. Off: it disarms." => {
+            "Après l’arrêt d’une passe d’enregistrement, le transport reste prêt à enregistrer : la lecture suivante enregistre à nouveau. Désactivé : il se désarme."
+        }
+        "Audio Track Record Lock" => "Verrouillage d’enregistrement des pistes audio",
+        "Transport Record Lock" => "Verrouillage d’enregistrement du transport",
         "Record (F12 or Cmd+Space)" => "Enregistrement (F12 ou Cmd+Espace)",
         "Record Enable" => "Armement",
         "Record enable" => "Armement",

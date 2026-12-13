@@ -107,6 +107,45 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
+    /// A Stop the user asked for, or the end of the range being played: stops the transport, then
+    /// applies the record locks (Preferences › Operation). With Audio Track Record Lock off, audio
+    /// tracks are taken out of record enable when the transport stops after running. With
+    /// Transport Record Lock on, a record pass ended this way leaves the transport in Record Ready
+    /// (`may_stay_armed`: false for a punch-out by Record), except in Destructive Record. Stops
+    /// forced by a lost device or by closing the session use [`Self::stop_play`] and keep neither.
+    pub(crate) fn stop_transport(&mut self, may_stay_armed: bool) {
+        let was_recording = self.engine.transport.recording;
+        let was_running = was_recording || self.engine.transport.playing;
+        self.stop_play();
+        if !was_running {
+            return;
+        }
+        if !self.ui.audio_track_record_lock {
+            let armed: Vec<u64> = self
+                .engine
+                .session()
+                .tracks
+                .iter()
+                .filter(|t| t.kind == soundcraft_model::TrackKind::Audio && t.mixer.record_arm)
+                .map(|t| t.id.0)
+                .collect();
+            if !armed.is_empty() {
+                let _ = self.engine.execute("mix.record_arm", &json!({"tracks": armed, "value": false}));
+            }
+        }
+        if may_stay_armed && was_recording && self.transport_record_lock_applies() {
+            // The status line keeps what the pass recorded; the flashing Record buttons show the arming.
+            self.engine.transport.record_ready = true;
+            log::info!("Record Ready on (Transport Record Lock kept the transport armed after the pass)");
+        }
+    }
+
+    /// Transport Record Lock is on and not overridden: Destructive Record always disarms the
+    /// transport after a pass, so a later Play cannot record over material by accident.
+    pub(crate) fn transport_record_lock_applies(&self) -> bool {
+        self.ui.transport_record_lock && self.engine.session().edit.record_mode != "destructive"
+    }
+
     /// Record Ready: the Record button was pressed with the transport stopped. The Record buttons
     /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again or
     /// Stop leave it (Pro Tools Reference Guide p. 788 steps 7 and 9).
@@ -494,7 +533,8 @@ impl SoundApp {
             if self.is_playing() {
                 self.finish_recording();
             } else {
-                self.stop_play();
+                // A punch-out by Record leaves the transport disarmed, whatever Transport Record Lock says.
+                self.stop_transport(false);
             }
         } else if !button || self.is_playing() {
             self.start_recording(None);
@@ -571,10 +611,10 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop | TransportRequest::Pause => self.stop_transport(true),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
-                        self.stop_play();
+                        self.stop_transport(true);
                     } else if self.record_ready() {
                         self.start_recording(None);
                     } else {
@@ -640,7 +680,7 @@ impl SoundApp {
             let main = snap.main.peak;
             feed_meter(&mut self.main_meter, main, 0.0, dt);
             if ended {
-                self.stop_play();
+                self.stop_transport(true);
             }
         } else if let Some((pos, end, looped)) = &mut self.sim {
             let sr = self.engine.session().sample_rate.as_f64();
@@ -653,7 +693,7 @@ impl SoundApp {
             let stop = end.is_some_and(|e| *pos >= e);
             self.engine.transport.position = *pos;
             if stop {
-                self.stop_play();
+                self.stop_transport(true);
             }
         }
         if !self.meters_live() {
@@ -733,6 +773,77 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// A record pass in progress on one audio and one MIDI track, both record-enabled, with the
+    /// record locks set as given (headless: the pass records nothing).
+    fn pass_with_locks(track_lock: bool, transport_lock: bool) -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "midi"})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": ["Vox", "Keys"], "value": true})).unwrap();
+        app.run("ui.audio_track_record_lock", json!({"value": track_lock})).unwrap();
+        app.run("ui.transport_record_lock", json!({"value": transport_lock})).unwrap();
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app
+    }
+
+    fn arms(app: &SoundApp) -> [bool; 2] {
+        ["Vox", "Keys"].map(|n| app.engine.session().track_by_name(n).unwrap().mixer.record_arm)
+    }
+
+    /// Audio Track Record Lock: on (the default) keeps record-enabled tracks armed after Stop; off
+    /// takes the audio tracks out of record enable, and leaves MIDI tracks as they are.
+    #[test]
+    fn audio_track_record_lock_decides_whether_audio_tracks_stay_armed_after_stop() {
+        assert!(SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default()).ui.audio_track_record_lock);
+        for (lock, expected) in [(true, [true, true]), (false, [false, true])] {
+            let mut app = pass_with_locks(lock, false);
+            app.engine.transport_requests.push(TransportRequest::Stop);
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.is_playing() && !app.engine.transport.recording);
+            assert_eq!(arms(&app), expected, "lock {lock}");
+        }
+        // Playback alone stopping counts too: the tracks are not left armed from pass to pass.
+        let mut app = pass_with_locks(false, false);
+        app.engine.transport.recording = false;
+        app.engine.transport_requests.push(TransportRequest::TogglePlay);
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(arms(&app), [false, true]);
+    }
+
+    /// Transport Record Lock: off (the default) disarms the transport after a pass; on leaves it in
+    /// Record Ready, so the next Play records again. A punch-out by Record and Destructive Record
+    /// still disarm it.
+    #[test]
+    fn transport_record_lock_keeps_the_transport_armed_after_a_stopped_pass() {
+        assert!(!SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default()).ui.transport_record_lock);
+        for lock in [false, true] {
+            let mut app = pass_with_locks(true, lock);
+            app.engine.transport_requests.push(TransportRequest::Stop);
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.record_ready(), lock, "lock {lock}");
+            assert!(!app.is_playing() && !app.engine.transport.recording);
+        }
+        // Stopping playback that recorded nothing does not arm it.
+        let mut app = pass_with_locks(true, true);
+        app.engine.transport.recording = false;
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready(), "playback only");
+        // A punch-out by Record takes the transport out of record; the later Stop keeps it out.
+        let mut app = pass_with_locks(true, true);
+        app.engine.transport.playing = false;
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready() && !app.engine.transport.recording, "punch-out by Record");
+        // Destructive Record overrides the lock.
+        let mut app = pass_with_locks(true, true);
+        app.run("options.destructive_record", json!({"value": true})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Stop);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready(), "Destructive Record");
     }
 
     /// An app with one record-enabled `kind` track and no audio engine.

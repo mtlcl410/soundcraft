@@ -83,6 +83,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.audio_track_record_lock", "Audio Track Record Lock", "", None),
+    ("ui.transport_record_lock", "Transport Record Lock", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -863,6 +865,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.audio_track_record_lock" | "ui.transport_record_lock" => {
+            let setting = if id == "ui.audio_track_record_lock" { &mut app.ui.audio_track_record_lock } else { &mut app.ui.transport_record_lock };
+            // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => *setting = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": *setting})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

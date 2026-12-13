@@ -170,10 +170,16 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    audio_track_record_lock: bool,
+    transport_record_lock: bool,
+    /// Destructive Record is the record mode: Transport Record Lock does not apply and is greyed out.
+    destructive_record: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    audio_track_record_lock_edited: bool,
+    transport_record_lock_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -184,10 +190,15 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            audio_track_record_lock: app.ui.audio_track_record_lock,
+            transport_record_lock: app.ui.transport_record_lock,
+            destructive_record: app.engine.session().edit.record_mode == "destructive",
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            audio_track_record_lock_edited: false,
+            transport_record_lock_edited: false,
         }
     }
 
@@ -205,6 +216,13 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.audio_track_record_lock_edited {
+            self.audio_track_record_lock = app.ui.audio_track_record_lock;
+        }
+        if !self.transport_record_lock_edited {
+            self.transport_record_lock = app.ui.transport_record_lock;
+        }
+        self.destructive_record = app.engine.session().edit.record_mode == "destructive";
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -213,6 +231,8 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.audio_track_record_lock_edited |= self.audio_track_record_lock != before.audio_track_record_lock;
+        self.transport_record_lock_edited |= self.transport_record_lock != before.transport_record_lock;
     }
 }
 
@@ -246,6 +266,8 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    AudioTrackRecordLock,
+    TransportRecordLock,
 }
 
 impl Control {
@@ -262,6 +284,8 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::AudioTrackRecordLock => "Audio Track Record Lock",
+            Self::TransportRecordLock => "Transport Record Lock",
         }
     }
 
@@ -370,8 +394,8 @@ const OPERATION: &[Section] = &[
             Control::Choice("Record Enable Buttons", "Latch Audio Tracks"),
             Control::Check("Enable Automation in Record"),
             Control::Check("Link Record and Play Faders"),
-            Control::Check("Audio Track Record Lock"),
-            Control::Check("Transport Record Lock"),
+            Control::AudioTrackRecordLock,
+            Control::TransportRecordLock,
             Control::Check("Disable Input Monitoring when Disarming a Stopped Track"),
             Control::Check("Mute Record-Armed Tracks While Stopped"),
             Control::Check("Enable DSP Mode for Record-Armed or Input-Monitored Tracks"),
@@ -877,6 +901,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.audio_track_record_lock", json!({"value": draft.audio_track_record_lock}));
+            let _ = app.run("ui.transport_record_lock", json!({"value": draft.transport_record_lock}));
             open = false;
             app.preferences.discard_draft();
         }
@@ -1034,6 +1060,18 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::AudioTrackRecordLock => {
+            ui.checkbox(&mut draft.audio_track_record_lock, label("Audio Track Record Lock")).on_hover_text(crate::localization::text(
+                "Record-enabled audio tracks stay record-enabled when the transport stops. Off: a stop takes them out of record enable.",
+            ));
+        }
+        Control::TransportRecordLock => {
+            ui.add_enabled(!draft.destructive_record, egui::Checkbox::new(&mut draft.transport_record_lock, label("Transport Record Lock")))
+                .on_hover_text(crate::localization::text(
+                    "After a record pass is stopped, the transport stays ready to record: the next Play records again. Off: it disarms.",
+                ))
+                .on_disabled_hover_text(crate::localization::text("Not available in Destructive Record: the transport always disarms after a pass."));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1467,6 +1505,43 @@ mod tests {
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
         }
+    }
+
+    /// Audio Track Record Lock (on by default) and Transport Record Lock (off by default) are
+    /// working checkboxes: a click applies on OK, not on Cancel, and never touches the session.
+    #[test]
+    fn record_locks_apply_on_ok_and_not_on_cancel() {
+        let get = |app: &SoundApp, label: &str| {
+            if label == "Audio Track Record Lock" { app.ui.audio_track_record_lock } else { app.ui.transport_record_lock }
+        };
+        for (label, default) in [("Audio Track Record Lock", true), ("Transport Record Lock", false)] {
+            for (button, flipped) in [("OK", true), ("Cancel", false)] {
+                let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+                harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+                harness.run_steps(4);
+                assert_eq!(get(harness.state(), label), default, "{label} default");
+                let check = harness.get_by_label(label);
+                assert!(!check.accesskit_node().is_disabled(), "{label} is not a placeholder");
+                check.click();
+                harness.run_steps(2);
+                assert_eq!(get(harness.state(), label), default, "{label} staged until {button}");
+                harness.get_by_label(button).click();
+                harness.run_steps(2);
+                assert_eq!(get(harness.state(), label), default != flipped, "{label} after {button}");
+                assert!(!harness.state().engine.is_dirty(), "a preference never modifies the session");
+            }
+        }
+    }
+
+    /// Transport Record Lock is greyed out while Destructive Record is the record mode.
+    #[test]
+    fn transport_record_lock_is_unavailable_in_destructive_record() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+        harness.state_mut().run("options.destructive_record", json!({"value": true})).unwrap();
+        harness.run_steps(4);
+        assert!(harness.get_by_label("Transport Record Lock").accesskit_node().is_disabled());
+        assert!(!harness.get_by_label("Audio Track Record Lock").accesskit_node().is_disabled());
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

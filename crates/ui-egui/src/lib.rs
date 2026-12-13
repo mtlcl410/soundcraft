@@ -151,6 +151,14 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Record-enabled audio tracks stay record-enabled when the transport stops (Preferences ›
+    /// Operation › Audio Track Record Lock). On by default; off, a stop takes them out of record
+    /// enable, so no track stays armed from pass to pass.
+    pub audio_track_record_lock: bool,
+    /// The transport stays in Record Ready after a record pass is stopped (Preferences › Operation
+    /// › Transport Record Lock), so the next Play records again. Off by default; ignored in
+    /// Destructive Record.
+    pub transport_record_lock: bool,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -230,6 +238,8 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            audio_track_record_lock: true,
+            transport_record_lock: false,
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,

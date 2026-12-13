@@ -1141,6 +1141,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Promote to Main Playlist" => "Promover à playlist principal",
         "Recall Memory Location" => "Reativar localização de memória",
         "Record" => "Gravar",
+        "Not available in Destructive Record: the transport always disarms after a pass." => {
+            "Indisponível na gravação destrutiva: o transporte sempre se desarma após uma passada."
+        }
+        "Record-enabled audio tracks stay record-enabled when the transport stops. Off: a stop takes them out of record enable." => {
+            "As faixas de áudio habilitadas para gravação continuam habilitadas quando o transporte para. Desligado: parar as desabilita."
+        }
+        "After a record pass is stopped, the transport stays ready to record: the next Play records again. Off: it disarms." => {
+            "Depois de parar uma passada de gravação, o transporte continua pronto para gravar: a próxima reprodução grava de novo. Desligado: ele se desarma."
+        }
         "Record Ready" => "Pronto para gravar",
         "Record Ready: press Play or Space to record. Record again or Stop cancels." => {
             "Pronto para gravar: pressione Reproduzir ou Espaço para gravar. Gravar de novo ou Parar cancela."

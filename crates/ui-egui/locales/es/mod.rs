@@ -1545,6 +1545,15 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Vuelve a conectarlo y usa Reconectar el dispositivo de audio en Configuración › Motor de reproducción."
         }
         "Record" => "Grabar",
+        "Not available in Destructive Record: the transport always disarms after a pass." => {
+            "La grabación destructiva no lo permite: el transporte siempre se desarma tras una pasada."
+        }
+        "Record-enabled audio tracks stay record-enabled when the transport stops. Off: a stop takes them out of record enable." => {
+            "Las pistas de audio habilitadas para grabación siguen habilitadas al detener el transporte. Desactivado: al detener se deshabilitan."
+        }
+        "After a record pass is stopped, the transport stays ready to record: the next Play records again. Off: it disarms." => {
+            "Tras detener una pasada de grabación, el transporte sigue listo para grabar: la siguiente reproducción vuelve a grabar. Desactivado: se desarma."
+        }
         "Record (F12 or Cmd+Space)" => "Grabar (F12 o Cmd+Espacio)",
         "Record Enable" => "Habilitar grabación",
         "Record enable" => "Habilitar grabación",
