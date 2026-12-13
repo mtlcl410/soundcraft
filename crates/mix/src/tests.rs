@@ -1206,6 +1206,30 @@ fn input_monitoring_replaces_clips() {
     assert!(out[0][100].abs() < 1e-6, "stopped, unmonitored: silence");
 }
 
+/// Recording with a punch range, a record-enabled track in auto input plays its clip in a block
+/// before the punch and after it, and hears its input in a block inside it; with no punch range,
+/// all through the pass.
+#[test]
+fn an_armed_track_hears_its_input_only_inside_the_punch_while_recording() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.input = Route::Hardware("In 1".into());
+    tr.mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    eng.punch = Some(Range::new(512, 1024));
+    let mut out = vec![vec![0.0; 512]; 2];
+    let (clip, input) = (0.5 * std::f32::consts::FRAC_1_SQRT_2, 0.25 * std::f32::consts::FRAC_1_SQRT_2);
+    for (pos, want, what) in [(0, clip, "pre-roll"), (512, input, "punch"), (1024, clip, "post-roll")] {
+        eng.render(&s, pos, 512, &mut out);
+        assert!((out[0][100] - want).abs() < 1e-3, "{what}: {}", out[0][100]);
+    }
+    eng.punch = None;
+    eng.render(&s, 1536, 512, &mut out);
+    assert!((out[0][100] - input).abs() < 1e-3, "no punch: input: {}", out[0][100]);
+}
+
 /// A track whose input is "no input" (`Route::None`) hears nothing, not hardware input 1.
 #[test]
 fn a_track_with_no_input_monitors_nothing() {

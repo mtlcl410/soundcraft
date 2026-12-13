@@ -760,6 +760,60 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
 }
 
+/// The level of a record-enabled mono audio track, per 1024-frame callback, while a pass records
+/// with `punch` from 0 to the end at 6144: its clip plays at 0.5 and its input at 0.25.
+fn armed_track_levels(punch: Option<Range>) -> Vec<f32> {
+    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 48_000]] })));
+    let id = s.new_clip_id();
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "clip", SourceId(1), 0, 0, 48_000));
+    tr.mixer.record_arm = true;
+    tr.mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    tr.mixer.pan = vec![-1.0];
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    tx.send(Cmd::Punch(punch)).unwrap();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: Some(6_144), looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    (0..8)
+        .map(|_| {
+            ring.push(&[0.25; 1024]);
+            st.fill(&mut out, 2);
+            out.iter().step_by(2).fold(0.0f32, |m, x| m.max(x.abs()))
+        })
+        .collect()
+}
+
+/// Recording with a punch range (pre- and post-roll around it), a record-enabled track in auto
+/// input plays its clips before the punch-in and after the punch-out and hears its input inside
+/// the punch; with no punch range (recording from an insertion point) it hears its input for the
+/// whole pass; stopped at the end it hears its input again.
+#[test]
+fn an_armed_track_plays_back_in_the_pre_and_post_roll_and_hears_its_input_inside_the_punch() {
+    let (clip, input) = (0.5f32, 0.25f32);
+    let is = |level: f32, want: f32| (level - want).abs() < 0.02;
+    let levels = armed_track_levels(Some(Range::new(2_048, 4_096)));
+    assert!(is(levels[0], clip) && is(levels[1], clip), "pre-roll plays the track: {levels:?}");
+    assert!(is(levels[2], input) && is(levels[3], input), "inside the punch: input: {levels:?}");
+    assert!(is(levels[4], clip) && is(levels[5], clip), "post-roll plays the track: {levels:?}");
+    assert!(is(levels[7], input), "stopped at the end: input: {levels:?}");
+    let levels = armed_track_levels(None);
+    assert!(levels.iter().all(|l| is(*l, input)), "no punch: input from the start until the stop: {levels:?}");
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

@@ -136,6 +136,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The punch range of the pass ([`Player::set_punch`]).
+    Punch(Option<Range>),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -580,6 +582,13 @@ impl Player {
 
     pub fn set_recording(&self, on: bool) {
         let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// The punch range of the record pass about to start (`None`: it records all the way). While
+    /// recording, record-enabled audio tracks in auto input hear their input only inside it and
+    /// play back in the pre- and post-roll around it.
+    pub fn set_punch(&self, punch: Option<Range>) {
+        let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     /// Switch recording off at the end of record pass `pass` ([`midi::MidiFeed::end_pass`]). The

@@ -145,6 +145,8 @@ impl SoundApp {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
+            // Monitoring follows the punch range set below, if the pass has one.
+            p.set_punch(None);
             p.set_recording(true);
         }
         let already_playing = self.is_playing();
@@ -176,6 +178,11 @@ impl SoundApp {
             let from = (sel.start - pre).max(0);
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
+            // Record-enabled tracks in auto input play back in the pre- and post-roll and hear
+            // their input inside the punch.
+            if let Some(p) = &self.player {
+                p.set_punch(self.punch);
+            }
             let end = (!sel.is_empty()).then_some(sel.end + post);
             self.start_play(from, end, None);
             self.plan_recording(takes, None);

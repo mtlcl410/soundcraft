@@ -149,6 +149,9 @@ pub(crate) struct AudioState {
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
+    /// The punch range of the pass ([`Cmd::Punch`]): record-enabled tracks hear their input only
+    /// inside it while recording.
+    punch: Option<Range>,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -256,6 +259,7 @@ impl AudioState {
             device_rate,
             input: None,
             recording: false,
+            punch: None,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -303,6 +307,7 @@ impl AudioState {
                     }
                     self.forget_meters();
                 }
+                Cmd::Punch(p) => self.punch = p,
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
                     // Rounds a pass that ends here owes the take (rendered, not heard yet), and
@@ -701,6 +706,17 @@ impl AudioState {
                 n = n.min(usize::try_from(e - self.pos).unwrap_or(BLOCK));
             }
         }
+        // A block does not cross a punch edge while recording: monitoring switches exactly there.
+        if self.playing
+            && self.recording
+            && let Some(p) = self.punch
+        {
+            for edge in [p.start, p.end] {
+                if edge > self.pos {
+                    n = n.min(usize::try_from(edge - self.pos).unwrap_or(BLOCK));
+                }
+            }
+        }
         if n == 0 {
             for c in &mut self.pending {
                 c.iter_mut().for_each(|x| *x = 0.0);
@@ -718,6 +734,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;

@@ -163,6 +163,10 @@ pub struct MixEngine {
     pub monitor_only: bool,
     /// Recording: record-armed tracks hear their input (auto input).
     pub recording: bool,
+    /// The punch range of a record pass (`None`: the whole pass): while recording, record-armed
+    /// audio tracks hear their input only in a block that starts inside it, and play their clips in
+    /// the pre- and post-roll around it. The audio host starts a block at each punch edge.
+    pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -204,6 +208,7 @@ impl MixEngine {
             midi_lost: 0,
             monitor_only: false,
             recording: false,
+            punch: None,
             metronome: false,
             external: false,
             offline: false,
@@ -475,6 +480,7 @@ impl MixEngine {
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            punch: self.punch,
         }
     }
 
