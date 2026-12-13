@@ -920,6 +920,12 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
+        "Total delay" => "Retardo total",
+        "How long a monitored input takes to reach the outputs: the devices' input and output latency plus the delay compensation the mix applies for plug-ins." => {
+            "Lo que tarda una entrada monitorizada en llegar a las salidas: la latencia de entrada y salida de los dispositivos más la compensación de retardo que la mezcla aplica a los plug-ins."
+        }
+        "at least {:.1} ms ({} samples)" => "al menos {:.1} ms ({} muestras)",
+        "{} · {} + plug-ins {}" => "{} · {} + plug-ins {}",
         "Delete" => "Eliminar",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",

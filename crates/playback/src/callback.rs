@@ -719,6 +719,7 @@ impl AudioState {
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        self.shared.plugin_delay.store(self.mix.latency as u64, Ordering::Relaxed);
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();

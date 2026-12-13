@@ -156,6 +156,8 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`Player::output_latency`]).
     output_latency: latency::ReportedLatency,
+    /// The delay compensation the mix applies (samples at the session rate), as of the last block.
+    plugin_delay: std::sync::atomic::AtomicU64,
 }
 
 /// What stopped the audio output.
@@ -252,6 +254,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
+            plugin_delay: Default::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -560,6 +563,13 @@ impl Player {
 
     pub fn position(&self) -> Samples {
         self.shared.position.load(Ordering::Relaxed)
+    }
+
+    /// The delay compensation the mix applies, in samples at the session rate: the slowest
+    /// track's plug-in delay plus the slowest aux return and the master faders' inserts (0 with
+    /// delay compensation off), as of the last block rendered.
+    pub fn plugin_delay(&self) -> u64 {
+        self.shared.plugin_delay.load(Ordering::Relaxed)
     }
 
     pub fn is_playing(&self) -> bool {

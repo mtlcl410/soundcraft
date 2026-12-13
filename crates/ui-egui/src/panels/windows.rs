@@ -733,6 +733,11 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Latency"));
             ui.label(latency_line(app));
             ui.end_row();
+            ui.label(crate::localization::text("Total delay"));
+            ui.label(total_delay_line(app)).on_hover_text(crate::localization::text(
+                "How long a monitored input takes to reach the outputs: the devices' input and output latency plus the delay compensation the mix applies for plug-ins.",
+            ));
+            ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
             let note = app
@@ -855,11 +860,57 @@ fn latency_text(output: Option<(u64, f64)>, input_open: bool, input: Option<(u64
     crate::localized_format!("output {} · input {}", show(output), input)
 }
 
-/// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
+/// The delay compensation the mix applies for plug-ins, as (samples at the session rate,
+/// milliseconds); `None` with delay compensation off (each track then plays with its own plug-in
+/// delay and nothing lines them up). Read from the running mix; 0 without an audio engine.
+fn plugin_delay(app: &SoundApp) -> Option<(u64, f64)> {
+    let session = app.engine.session();
+    if !session.edit.delay_compensation {
+        return None;
+    }
+    let samples = app.player.as_ref().map_or(0, soundcraft_playback::Player::plugin_delay);
+    let rate = f64::from(session.sample_rate.hz().max(1));
+    Some((samples, samples as f64 * 1000.0 / rate))
+}
+
+/// The total delay: the parts that are known, added in milliseconds and given in samples at the
+/// session rate. `None` when no part is known; `partial` when a part is not reported or not open.
+fn total_delay(output: Option<(u64, f64)>, input: Option<(u64, f64)>, plugins: Option<(u64, f64)>, rate: u32) -> Option<(u64, f64, bool)> {
+    let parts = [output, input, plugins];
+    let ms: f64 = parts.iter().flatten().map(|(_, ms)| ms).sum();
+    let partial = output.is_none() || input.is_none();
+    parts.iter().any(Option::is_some).then(|| ((ms * f64::from(rate) / 1000.0).round() as u64, ms, partial))
+}
+
+/// The Playback Engine's total delay row.
+fn total_delay_line(app: &SoundApp) -> String {
+    let (output, input) = reported_latency(app);
+    total_delay_text(output, app.recorder.is_some(), input, plugin_delay(app), app.engine.session().sample_rate.hz())
+}
+
+/// The total delay row's text: the total, then its parts. With a part not reported or not open,
+/// the total is "at least" what the known parts add up to; with delay compensation off, the
+/// plug-in part reads "off".
+fn total_delay_text(output: Option<(u64, f64)>, input_open: bool, input: Option<(u64, f64)>, plugins: Option<(u64, f64)>, rate: u32) -> String {
+    let total = match total_delay(output, input, plugins, rate) {
+        Some((samples, ms, false)) => crate::localized_format!("{:.1} ms ({} samples)", ms, samples),
+        Some((samples, ms, true)) => crate::localized_format!("at least {:.1} ms ({} samples)", ms, samples),
+        None => crate::localization::text("not reported").to_string(),
+    };
+    let plugins =
+        plugins.map_or(crate::localization::text("off").to_string(), |(samples, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, samples));
+    crate::localized_format!("{} · {} + plug-ins {}", total, latency_text(output, input_open, input), plugins)
+}
+
+/// The reported latencies for `ui.audio_device` and `setup.playback_engine`, with the plug-in
+/// delay compensation and the total delay (`partial` when the input or output part is missing).
 fn latency_json(app: &SoundApp) -> serde_json::Value {
     let (output, input) = reported_latency(app);
+    let plugins = plugin_delay(app);
     let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
-    json!({"output": part(output), "input": part(input)})
+    let total = total_delay(output, input, plugins, app.engine.session().sample_rate.hz())
+        .map_or(serde_json::Value::Null, |(samples, ms, partial)| json!({"samples": samples, "ms": ms, "partial": partial}));
+    json!({"output": part(output), "input": part(input), "plugins": part(plugins), "total": total})
 }
 
 /// Why the open output does not run at the chosen buffer, when it does not (#1757).
@@ -1141,6 +1192,31 @@ mod latency_tests {
         // stream that could have reported anything.
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         assert_eq!(latency_line(&app), "output not reported · input not open");
+    }
+
+    /// The total delay adds the devices' latency and the plug-in delay compensation, says when a
+    /// part is missing, and reads the plug-in part as off without delay compensation.
+    #[test]
+    fn the_total_delay_adds_the_device_latency_and_the_plugin_delay() {
+        let (out, inp, pdc) = (Some((256, 5.333)), Some((302, 6.292)), Some((71, 1.479)));
+        let (samples, ms, partial) = total_delay(out, inp, pdc, 48_000).unwrap();
+        assert_eq!((samples, partial), (629, false));
+        assert!((ms - 13.104).abs() < 1e-9, "{ms}");
+        assert_eq!(
+            total_delay_text(out, true, inp, pdc, 48_000),
+            "13.1 ms (629 samples) · output 5.3 ms (256 samples) · input 6.3 ms (302 samples) + plug-ins 1.5 ms (71 samples)"
+        );
+        assert_eq!(
+            total_delay_text(out, false, None, None, 48_000),
+            "at least 5.3 ms (256 samples) · output 5.3 ms (256 samples) · input not open + plug-ins off"
+        );
+        assert_eq!(total_delay_text(None, false, None, None, 48_000), "not reported · output not reported · input not open + plug-ins off");
+        // No audio engine: the plug-in part is 0 with delay compensation on, off without it.
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert_eq!(plugin_delay(&app), Some((0, 0.0)));
+        let _ = app.engine.execute("options.delay_compensation", &json!({"value": false}));
+        assert_eq!(plugin_delay(&app), None);
+        assert_eq!(latency_json(&app)["plugins"], serde_json::Value::Null);
     }
 
     #[test]
