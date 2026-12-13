@@ -605,9 +605,11 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                 key(ui.painter(), r, &resp, if recording { Color32::from_rgb(110, 30, 30) } else { key_fill(&resp) });
-                icons::draw(ui.painter(), r.shrink(5.0), "record", t.rec);
+                let mode = soundcraft_engine::cmd::record_mode_name(&app.engine.session().edit);
+                icons::draw_record(ui.painter(), r.shrink(5.0), mode, t.rec, t.text_dark);
+                crate::widgets::describe_record_mode(&resp, mode);
                 // macOS gives Cmd+Space to Spotlight unless the user frees it, so name F12 first.
-                let resp = resp.on_hover_text(crate::localization::text("Record (F12 or Cmd+Space)"));
+                let resp = resp.on_hover_text(crate::widgets::record_mode_tip(crate::localization::text("Record (F12 or Cmd+Space)"), mode));
                 if let Some(why) = app.record_hint() {
                     // Below the whole group, so the hint covers none of its buttons.
                     let below = Rect::from_min_max(r.min, pos2(r.max.x, g.max.y));

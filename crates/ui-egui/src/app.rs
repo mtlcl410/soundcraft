@@ -117,6 +117,7 @@ impl SoundApp {
             framework_host: crate::framework::host(),
             sim: None,
             record_hint: None,
+            destructive_pass: false,
             quit_requested: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),

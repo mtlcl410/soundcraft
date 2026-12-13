@@ -63,7 +63,7 @@ mod panic_probe {
 }
 
 pub use file::bounce_job;
-pub use options::punches_audio_on_the_fly;
+pub use options::{punches_audio_on_the_fly, record_mode_name};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;

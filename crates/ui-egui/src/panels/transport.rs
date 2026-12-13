@@ -24,13 +24,13 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                     ("end", "transport.go_to_end"),
                     ("record", "transport.record"),
                 ] {
-                    let resp = crate::widgets::icon_button(
-                        ui,
-                        vec2(34.0, 26.0),
-                        icon,
-                        (cmd == "transport.play" && app.is_playing()) || (cmd == "transport.record" && app.engine.transport.recording),
-                        cmd,
-                    );
+                    let on = (cmd == "transport.play" && app.is_playing()) || (cmd == "transport.record" && app.engine.transport.recording);
+                    let resp = if cmd == "transport.record" {
+                        let mode = soundcraft_engine::cmd::record_mode_name(&app.engine.session().edit);
+                        crate::widgets::record_mode_button(ui, vec2(34.0, 26.0), mode, on, cmd)
+                    } else {
+                        crate::widgets::icon_button(ui, vec2(34.0, 26.0), icon, on, cmd)
+                    };
                     if cmd == "transport.record"
                         && let Some(why) = app.record_hint()
                     {

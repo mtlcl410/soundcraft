@@ -2034,6 +2034,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => {
             "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
         }
+        "Record mode: Normal" => "Modo de gravação: Normal",
+        "Record mode: {mode}" => "Modo de gravação: {mode}",
+        "Recorded over {count} clip(s) in place: Destructive Record can't be undone" => {
+            "Gravado por cima de {count} clipe(s) no próprio arquivo: a Gravação destrutiva não pode ser desfeita"
+        }
+        "{status}; {count} new clip(s) where there was nothing to record over" => {
+            "{status}; {count} clipe(s) novo(s) onde não havia nada por cima do que gravar"
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

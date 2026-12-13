@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
+mod destructive;
 mod import;
 mod midi;
 mod midi_take;
@@ -22,6 +23,7 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+pub use destructive::{DestructiveTake, overwrite_source, record_destructive};
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
@@ -131,6 +133,62 @@ pub(crate) fn read_file_inside(path: &Path, root: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(err)?;
     Ok(bytes)
+}
+
+/// Up to `len` bytes of the regular file at `path` from byte `offset` (fewer at its end), inside
+/// the automation read root when there is one, without reading the rest of the file.
+pub(crate) fn read_file_at(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut file = std::fs::File::open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(err)?;
+    let mut bytes = Vec::new();
+    file.take(len as u64).read_to_end(&mut bytes).map_err(err)?;
+    Ok(bytes)
+}
+
+/// The length in bytes of the regular file at `path`, inside the automation read root.
+pub(crate) fn file_len(path: &Path) -> Result<u64> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let meta = std::fs::metadata(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
+    if !meta.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    Ok(meta.len())
+}
+
+/// Overwrite `bytes` of the existing regular file at `path` from byte `offset`, in place and
+/// flushed to disk, inside the automation write root when there is one. The file is never
+/// created, truncated or grown: a write that would reach past its end is refused.
+pub(crate) fn overwrite_file_at(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > meta.len()) {
+        return Err(EngineError::Io(format!("{}: the write would reach past the end of the file", path.display())));
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(err)?;
+    file.write_all(bytes).map_err(err)?;
+    file.sync_all().map_err(err)
+}
+
+/// Remove the file at `path` (a take file nothing uses any more), inside the automation write
+/// root. A file that is already gone is not an error.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        _ => Ok(()),
+    }
 }
 
 /// [`read_file`] as UTF-8 text.

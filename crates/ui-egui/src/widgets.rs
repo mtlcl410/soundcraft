@@ -230,6 +230,53 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
+/// [`icon_button`] for Record: the record icon carries the mark of the record mode `mode` (as
+/// `soundcraft_engine::cmd::record_mode_name` names it), and the button's accessible description
+/// and tooltip name the mode.
+pub fn record_mode_button(ui: &mut Ui, size: egui::Vec2, mode: &str, on: bool, tip: &str) -> Response {
+    let t = Tokens::current();
+    let tip = crate::localization::text(tip);
+    let style = button_style(t.accent, t.text, 3);
+    let resp = IconButton::new(tip, size, &style).selected(on).single_shape_frame().show(ui, |ui, r, tint| {
+        key_light(ui.painter(), r.shrink(1.0));
+        let s = r.height().min(r.width()) * 0.78;
+        icons::draw_record(ui.painter(), Rect::from_center_size(r.center(), vec2(s, s)), mode, tint, t.button);
+    });
+    describe_record_mode(&resp, mode);
+    resp.on_hover_text(record_mode_tip(tip, mode))
+}
+
+/// The name of the record mode `mode` as its Options menu item shows it; `None` in Normal.
+fn record_mode_name(mode: &str) -> Option<&'static str> {
+    match mode {
+        "loop" => Some("Loop Record"),
+        "quickpunch" => Some("Punch Recording"),
+        "destructive" => Some("Destructive Record"),
+        "trackpunch" => Some("TrackPunch"),
+        "destructive_punch" => Some("DestructivePunch"),
+        _ => None,
+    }
+}
+
+/// What a Record button says about the record mode, translated.
+fn record_mode_text(mode: &str) -> String {
+    match record_mode_name(mode) {
+        Some(name) => crate::localized_format!("Record mode: {mode}", mode = crate::localization::text(name)),
+        None => crate::localization::text("Record mode: Normal").to_string(),
+    }
+}
+
+/// A Record button's tooltip `tip` with the record mode on a second line.
+pub(crate) fn record_mode_tip(tip: &str, mode: &str) -> String {
+    format!("{tip}\n{}", record_mode_text(mode))
+}
+
+/// Gives a Record button the record mode `mode` as its accessible description.
+pub(crate) fn describe_record_mode(resp: &Response, mode: &str) {
+    let text = record_mode_text(mode);
+    let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(text));
+}
+
 /// A compact close/delete button whose cross is painted, not typeset.
 ///
 /// U+2715 is missing from egui 0.37's bundled proportional face (and from the shared fallback set

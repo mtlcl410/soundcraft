@@ -1,0 +1,558 @@
+//! Destructive recording: a take written into the audio files already under it, in place.
+//!
+//! [`overwrite_source`] writes part of a recorded take into an existing uncompressed WAV file
+//! without changing its length, format or other chunks. [`record_destructive`] places a whole
+//! record pass that way: where an audio clip lies under the record range and its file can be
+//! written, the take replaces that part of the file (every clip that plays it now plays the new
+//! audio) and no clip, file or undo step is added; the rest of the range is placed as a normal
+//! take, as one undo step.
+
+use super::record::{Recording, decode_take};
+use super::{
+    Arc, AudioBuffer, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Result, Samples, SourceAudio, SourceId, TrackId,
+    add_source, canonical_path, file_len, overwrite_file_at, read_file_at, remove_file, stored_path,
+};
+use craft_audio::pcm_export::{PcmContainer, SampleFormat, encode};
+
+/// What [`record_destructive`] did with a record pass.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DestructiveTake {
+    /// Clips whose audio file now holds the take where they lie under the record range.
+    pub written: usize,
+    /// Clips placed as a normal take, where no clip lay under the range or its file could not be
+    /// written (one undo step, "Record").
+    pub placed: Vec<soundcraft_model::ClipId>,
+    /// Why parts of the range were placed as new clips instead, or not recorded at all.
+    pub problems: Vec<String>,
+}
+
+/// Where the sample data of an uncompressed WAV file lies, and how it is stored.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WavLayout {
+    data_off: u64,
+    frames: u64,
+    channels: usize,
+    rate: u32,
+    format: SampleFormat,
+}
+
+impl WavLayout {
+    fn frame_bytes(&self) -> u64 {
+        self.channels as u64 * self.format.bytes() as u64
+    }
+}
+
+fn le16(b: &[u8], o: usize) -> u16 {
+    b.get(o..o + 2).and_then(|s| s.try_into().ok()).map_or(0, u16::from_le_bytes)
+}
+
+fn le32(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+fn le64(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes)
+}
+
+/// The layout of the WAV (RIFF or RF64) file at `path`, read from its chunk headers. Only 16, 24
+/// and 32-bit integer and 32-bit float sample data can be written in place.
+fn wav_layout(path: &Path) -> Result<WavLayout> {
+    let bad = |why: &str| EngineError::Io(format!("{}: {why}", path.display()));
+    let len = file_len(path)?;
+    let head = read_file_at(path, 0, 12)?;
+    if head.len() < 12 || !matches!(&head[0..4], b"RIFF" | b"RF64") || &head[8..12] != b"WAVE" {
+        return Err(bad("not a WAV file"));
+    }
+    let (mut fmt, mut data, mut ds64) = (None, None, None);
+    let mut pos: u64 = 12;
+    for _ in 0..1 << 16 {
+        let Some(body) = pos.checked_add(8).filter(|b| *b <= len) else { break };
+        let hdr = read_file_at(path, pos, 8)?;
+        let (id, mut clen) = (hdr.get(0..4).unwrap_or_default(), u64::from(le32(&hdr, 4)));
+        let rest = len - body;
+        if id == b"data" {
+            if clen == 0xFFFF_FFFF {
+                clen = ds64.unwrap_or(rest);
+            }
+            clen = clen.min(rest);
+            data = Some((body, clen));
+        } else if clen > rest {
+            break;
+        } else if id == b"fmt " && clen >= 16 {
+            let b = read_file_at(path, body, 40.min(clen as usize))?;
+            let mut tag = le16(&b, 0);
+            if tag == 0xFFFE && b.len() >= 26 {
+                tag = le16(&b, 24);
+            }
+            fmt = Some((tag, le16(&b, 2), le32(&b, 4), le16(&b, 14)));
+        } else if id == b"ds64" && clen >= 16 {
+            ds64 = Some(le64(&read_file_at(path, body + 8, 8)?, 0));
+        }
+        pos = body.saturating_add(clen).saturating_add(clen & 1);
+    }
+    let (tag, channels, rate, bits) = fmt.ok_or_else(|| bad("no format chunk"))?;
+    let (data_off, data_len) = data.ok_or_else(|| bad("no audio data"))?;
+    let format = match (tag, bits) {
+        (1, 16) => SampleFormat::Int16,
+        (1, 24) => SampleFormat::Int24,
+        (1, 32) => SampleFormat::Int32,
+        (3, 32) => SampleFormat::Float32,
+        _ => return Err(bad("only 16, 24 or 32-bit integer and 32-bit float audio can be written in place")),
+    };
+    if channels == 0 || rate == 0 {
+        return Err(bad("no channels or no sample rate"));
+    }
+    let mut layout = WavLayout { data_off, frames: 0, channels: usize::from(channels), rate, format };
+    layout.frames = data_len / layout.frame_bytes();
+    Ok(layout)
+}
+
+/// One stored sample as a float, as the decoder reads it.
+fn sample(b: &[u8], format: SampleFormat) -> f32 {
+    match (format, b) {
+        (SampleFormat::Int16, &[a, b]) => f32::from(i16::from_le_bytes([a, b])) / 32_768.0,
+        (SampleFormat::Int24, &[a, b, c]) => (i32::from_le_bytes([0, a, b, c]) >> 8) as f32 / 8_388_608.0,
+        (SampleFormat::Int32, &[a, b, c, d]) => i32::from_le_bytes([a, b, c, d]) as f32 / 2_147_483_648.0,
+        (SampleFormat::Float32, &[a, b, c, d]) => f32::from_le_bytes([a, b, c, d]),
+        _ => 0.0,
+    }
+}
+
+/// `n` frames of the file from frame `at`, one vector per channel.
+fn read_frames(path: &Path, l: &WavLayout, at: u64, n: usize) -> Result<Vec<Vec<f32>>> {
+    let bytes = read_file_at(path, l.data_off + at * l.frame_bytes(), n * l.frame_bytes() as usize)?;
+    let width = l.format.bytes();
+    let mut out = vec![Vec::with_capacity(n); l.channels];
+    for (i, b) in bytes.chunks_exact(width).enumerate() {
+        out[i % l.channels].push(sample(b, l.format));
+    }
+    for ch in &mut out {
+        ch.resize(n, 0.0);
+    }
+    Ok(out)
+}
+
+/// Write `frames` (one vector per channel, all as long) into the file from frame `at`.
+fn write_frames(path: &Path, l: &WavLayout, at: u64, frames: &[Vec<f32>]) -> Result<()> {
+    let n = frames.first().map_or(0, Vec::len);
+    if frames.len() != l.channels || at.saturating_add(n as u64) > l.frames {
+        return Err(EngineError::Io(format!("{}: the take does not fit the file", path.display())));
+    }
+    let interleaved: Vec<f32> = (0..n).flat_map(|i| frames.iter().map(move |ch| ch[i])).collect();
+    let mut bytes = Vec::new();
+    encode(PcmContainer::Wav, &interleaved, l.format, &mut bytes);
+    overwrite_file_at(path, l.data_off + at * l.frame_bytes(), &bytes)
+}
+
+/// Blend `new` into `old` over its first and last `xf` frames with a linear crossfade: the first
+/// frame is still mostly the old audio, the last ones fade back to it. `xf` is at most half of
+/// `new`, so the two fades never overlap.
+fn crossfade_edges(new: &mut [Vec<f32>], head: &[Vec<f32>], tail: &[Vec<f32>], xf: usize) {
+    for ((ch, h), t) in new.iter_mut().zip(head).zip(tail) {
+        let n = ch.len();
+        for i in 0..xf.min(n / 2) {
+            let w = (i + 1) as f32 / (xf + 1) as f32;
+            ch[i] = h[i] * (1.0 - w) + ch[i] * w;
+            let j = n - 1 - i;
+            let k = t.len().saturating_sub(1 + i);
+            ch[j] = t.get(k).copied().unwrap_or(0.0) * (1.0 - w) + ch[j] * w;
+        }
+    }
+}
+
+/// Write the frames `take_range` of the take file at `take_path` into the existing WAV file at
+/// `path`, from its frame `at_frame`, in place: the file keeps its length, sample format and
+/// other chunks. The take is read at the file's sample rate (converted when it was recorded at
+/// another), and must have the file's channel count. With `crossfade_frames` above 0 the take
+/// fades in from the old audio over its first that many frames and back out over its last ones
+/// (linear; at most half the written length each). Only 16, 24 and 32-bit integer and 32-bit
+/// float WAV files can be written. What would reach past the end of the take or of the file is
+/// left out; returns how many frames were written.
+pub fn overwrite_source(path: &Path, at_frame: u64, take_path: &Path, take_range: Range, crossfade_frames: u64) -> Result<u64> {
+    let layout = wav_layout(path)?;
+    let (take, _) = decode_take(take_path, layout.rate)?;
+    if usize::from(take.num_channels()) != layout.channels {
+        return Err(EngineError::Io(format!("{}: the take has {} channel(s), the file {}", path.display(), take.num_channels(), layout.channels)));
+    }
+    if at_frame >= layout.frames {
+        return Err(EngineError::Io(format!("{}: frame {at_frame} is past the end of the file", path.display())));
+    }
+    let from = usize::try_from(take_range.start.max(0)).unwrap_or(usize::MAX).min(take.frames());
+    let to = usize::try_from(take_range.end.max(0)).unwrap_or(usize::MAX).min(take.frames());
+    let n = to.saturating_sub(from).min(usize::try_from(layout.frames - at_frame).unwrap_or(usize::MAX));
+    if n == 0 {
+        return Ok(0);
+    }
+    let mut frames: Vec<Vec<f32>> = take.channels.iter().map(|ch| ch[from..from + n].to_vec()).collect();
+    let xf = usize::try_from(crossfade_frames).unwrap_or(usize::MAX).min(n / 2);
+    if xf > 0 {
+        let head = read_frames(path, &layout, at_frame, xf)?;
+        let tail = read_frames(path, &layout, at_frame + (n - xf) as u64, xf)?;
+        crossfade_edges(&mut frames, &head, &tail, xf);
+    }
+    write_frames(path, &layout, at_frame, &frames)?;
+    Ok(n as u64)
+}
+
+/// Where a destructive write of one source goes: its decoded audio only (not written to disk
+/// yet: Save writes it), or that and its WAV file.
+enum Target {
+    Memory,
+    File(PathBuf, WavLayout),
+}
+
+/// Why the file of source `src` can't take a destructive write, or where the write goes. The file
+/// must be an uncompressed WAV at the session's sample rate with `channels` channels, inside the
+/// session's folder or one of `take_dirs` (where this pass recorded): a file kept elsewhere may
+/// belong to other projects and is never changed.
+fn target(e: &Engine, src: SourceId, channels: usize, take_dirs: &[PathBuf]) -> std::result::Result<Target, String> {
+    let s = e.session();
+    let (Some(source), Some(audio)) = (s.source(src), s.pool.get(src)) else { return Err("its audio is not loaded".into()) };
+    if usize::from(audio.buffer.num_channels()) != channels {
+        return Err("its file has another channel count than the track".into());
+    }
+    if source.unsaved {
+        return Ok(Target::Memory);
+    }
+    let session_dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+    let path = match &e.path {
+        Some(p) => stored_path(&source.path, Path::new(p))?,
+        None => PathBuf::from(&source.path),
+    };
+    let file = canonical_path(&path).map_err(|_| "its file was not found".to_string())?;
+    let inside = session_dir.iter().chain(take_dirs).filter_map(|d| canonical_path(d).ok()).any(|d| file.starts_with(d));
+    if !inside {
+        return Err("its file is kept outside the session's folder".into());
+    }
+    let layout = wav_layout(&file).map_err(|_| "its file is not an uncompressed WAV file".to_string())?;
+    if layout.rate != s.sample_rate.hz() {
+        return Err("its file is at another sample rate than the session".into());
+    }
+    if layout.channels != channels {
+        return Err("its file has another channel count than the track".into());
+    }
+    Ok(Target::File(file, layout))
+}
+
+/// One file of a take: its audio at the session's rate and the span of the take it holds.
+struct Part {
+    path: PathBuf,
+    audio: AudioBuffer,
+    resampled: bool,
+    span: Range,
+}
+
+/// `n` frames of the take from its frame `from`, one vector per channel (silence past its end).
+fn take_frames(parts: &[Part], channels: usize, from: Samples, n: usize) -> Vec<Vec<f32>> {
+    let mut out = vec![vec![0.0; n]; channels];
+    let want = Range::new(from, from.saturating_add(n as Samples));
+    for part in parts {
+        let Some(piece) = want.intersect(&part.span) else { continue };
+        for (ch, dst) in out.iter_mut().enumerate() {
+            let Some(src) = part.audio.channels.get(ch) else { continue };
+            let (a, b) = ((piece.start - part.span.start) as usize, (piece.end - part.span.start) as usize);
+            let at = (piece.start - from) as usize;
+            if let (Some(s), Some(d)) = (src.get(a..b), dst.get_mut(at..at + (b - a))) {
+                d.copy_from_slice(s);
+            }
+        }
+    }
+    out
+}
+
+/// Write `frames` into source `src` from its frame `from`: into its file first (when it has one),
+/// then into its decoded audio, in the session and its whole history.
+fn write_source(e: &mut Engine, src: SourceId, target: &Target, from: usize, mut frames: Vec<Vec<f32>>) -> Result<usize> {
+    let Some(audio) = e.session().pool.get(src).cloned() else { return Ok(0) };
+    let n = frames.first().map_or(0, Vec::len).min(audio.frames().saturating_sub(from));
+    for ch in &mut frames {
+        ch.truncate(n);
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    if let Target::File(path, layout) = target {
+        write_frames(path, layout, from as u64, &frames)?;
+    }
+    let mut buf = audio.buffer.clone();
+    for (dst, new) in buf.channels.iter_mut().zip(&frames) {
+        if let Some(d) = dst.get_mut(from..from + n) {
+            d.copy_from_slice(new);
+        }
+    }
+    e.replace_source_audio(src, Arc::new(SourceAudio::new(buf)));
+    Ok(n)
+}
+
+/// The parts of `range` that `covered` (sorted or not) leaves free.
+fn gaps(range: Range, mut covered: Vec<Range>) -> Vec<Range> {
+    covered.sort_by_key(|r| r.start);
+    let mut out = Vec::new();
+    let mut at = range.start;
+    for c in covered {
+        if c.start > at {
+            out.push(Range::new(at, c.start.min(range.end)));
+        }
+        at = at.max(c.end);
+    }
+    if at < range.end {
+        out.push(Range::new(at, range.end));
+    }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
+/// Place a record pass destructively, as [`super::place_recording`] places a normal one: within
+/// the punch range when the plan has one. On each track, every audio clip of the playlist shown
+/// that lies under the record range has that part of its file overwritten with the take (in
+/// place: no new clip, no new file, and no undo step; the change also reaches the audio of every
+/// Undo and Redo step). Where no clip lies under the range, or a clip's file can't be written
+/// (kept outside the session's folder, compressed, at another rate or channel count, or played
+/// with a speed change), the take is placed there as in normal recording, and those clips are
+/// one "Record" undo step. A take file nothing is placed from is removed.
+pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> DestructiveTake {
+    let hz = e.session().sample_rate.hz();
+    let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
+    for (tid, path) in takes {
+        match tracks.iter_mut().find(|(t, _)| *t == tid) {
+            Some((_, files)) => files.push(path),
+            None => tracks.push((tid, vec![path])),
+        }
+    }
+    let mut out = DestructiveTake::default();
+    let mut rest: Vec<(TrackId, Vec<Part>, Vec<Range>)> = Vec::new();
+    for (tid, paths) in tracks {
+        let mut parts = Vec::new();
+        let mut len: Samples = 0;
+        for path in &paths {
+            match decode_take(path, hz) {
+                Ok((audio, resampled)) => {
+                    let n = Samples::try_from(audio.frames()).unwrap_or(0);
+                    parts.push(Part { path: path.clone(), audio, resampled, span: Range::new(len, len.saturating_add(n)) });
+                    len = len.saturating_add(n);
+                }
+                Err(err) => {
+                    out.problems.push(err.to_string());
+                    break;
+                }
+            }
+        }
+        let recorded = Range::new(plan.start, plan.start.saturating_add(len));
+        let range = match plan.punch {
+            Some(p) => recorded.intersect(&p),
+            None => Some(recorded).filter(|r| !r.is_empty()),
+        };
+        let Some((range, channels, under)) = range.and_then(|range| {
+            let t = e.session().track(tid)?;
+            let under: Vec<_> = t
+                .clips()
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), c.source()?, c.source_offset(), c.start, c.range().intersect(&range)?, c.stretch)))
+                .collect();
+            Some((range, t.channels(), under))
+        }) else {
+            remove_parts(&paths);
+            continue;
+        };
+        let take_dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        let mut covered = Vec::new();
+        for (name, src, offset, clip_start, piece, stretch) in under {
+            let why = if stretch == 1.0 { target(e, src, channels, &take_dirs).err() } else { Some("it plays with a speed change".into()) };
+            if let Some(why) = why {
+                out.problems.push(format!("{name}: not overwritten ({why}); the take was placed over it as a new clip"));
+                continue;
+            }
+            let Ok(t) = target(e, src, channels, &take_dirs) else { continue };
+            let n = usize::try_from(piece.len()).unwrap_or(0);
+            let frames = take_frames(&parts, channels, piece.start - plan.start, n);
+            let from = usize::try_from(offset.saturating_add(piece.start - clip_start).max(0)).unwrap_or(0);
+            match write_source(e, src, &t, from, frames) {
+                Ok(written) if written > 0 => {
+                    covered.push(Range::new(piece.start, piece.start.saturating_add(written as Samples)));
+                    out.written += 1;
+                }
+                Ok(_) => {}
+                Err(err) => out.problems.push(format!("{name}: not overwritten ({err}); the take was placed over it as a new clip")),
+            }
+        }
+        let free = gaps(range, covered);
+        if free.is_empty() {
+            remove_parts(&paths);
+        } else {
+            rest.push((tid, parts, free));
+        }
+    }
+    // What could not be written in place is recorded as usual: new clips from the take files,
+    // one undo step for the whole pass.
+    let before = e.session_arc();
+    for (tid, parts, free) in rest {
+        for part in parts {
+            let pieces: Vec<Range> = free.iter().filter_map(|g| Range::new(g.start - plan.start, g.end - plan.start).intersect(&part.span)).collect();
+            if pieces.is_empty() {
+                remove_parts(std::slice::from_ref(&part.path));
+                continue;
+            }
+            let name = part.path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_string();
+            let s = e.session_mut();
+            let src = add_source(s, &name, part.audio, Some(&part.path.to_string_lossy()), FileFormat::Wav);
+            if let Some(x) = s.sources.last_mut() {
+                x.unsaved = part.resampled;
+            }
+            for piece in pieces {
+                let cid = s.new_clip_id();
+                let clip = Clip::audio(cid, name.as_str(), src, piece.start - part.span.start, plan.start + piece.start, piece.len());
+                crate::edit::place_clip(s, tid, clip);
+                out.placed.push(cid);
+            }
+        }
+    }
+    if !out.placed.is_empty() {
+        e.push_undo("Record", before);
+    }
+    out
+}
+
+/// Remove take files nothing was placed from; one that can't be removed is only logged.
+fn remove_parts(paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(err) = remove_file(path) {
+            log::warn!("destructive record: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("soundcraft-destructive-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Audio Files")).unwrap();
+        d
+    }
+
+    /// A mono 48 kHz WAV of `frames` frames at `value`, in `format`.
+    fn write_wav(path: &Path, frames: usize, value: f32, format: SampleFormat) {
+        let bytes = craft_audio::pcm_export::write_wav(&vec![value; frames], 1, 48_000, format).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn read(path: &Path) -> Vec<f32> {
+        let (_, buf) = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap();
+        buf.channels[0].clone()
+    }
+
+    #[test]
+    fn a_take_overwrites_the_file_in_place_and_keeps_its_length_and_format() {
+        let d = dir("overwrite");
+        let (file, take) = (d.join("Audio Files/Base.wav"), d.join("Audio Files/Take.wav"));
+        for format in [SampleFormat::Int16, SampleFormat::Int24, SampleFormat::Float32] {
+            write_wav(&file, 1_000, 0.0, format);
+            write_wav(&take, 500, 0.5, SampleFormat::Float32);
+            let size = std::fs::metadata(&file).unwrap().len();
+            assert_eq!(overwrite_source(&file, 300, &take, Range::new(100, 300), 0).unwrap(), 200);
+            let after = read(&file);
+            assert_eq!(after.len(), 1_000, "{format:?}");
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), size, "{format:?}: the file keeps its size");
+            assert!(after[300..500].iter().all(|s| (s - 0.5).abs() < 1e-3), "{format:?}: the take is in the range");
+            assert!(after[..300].iter().chain(&after[500..]).all(|s| *s == 0.0), "{format:?}: nothing around it changed");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_crossfade_blends_the_edges_and_never_reaches_past_the_file() {
+        let d = dir("crossfade");
+        let (file, take) = (d.join("Audio Files/Base.wav"), d.join("Audio Files/Take.wav"));
+        write_wav(&file, 1_000, 0.0, SampleFormat::Float32);
+        write_wav(&take, 2_000, 1.0, SampleFormat::Float32);
+        // Past the file's end: only what fits is written.
+        assert_eq!(overwrite_source(&file, 800, &take, Range::new(0, 2_000), 50).unwrap(), 200);
+        let after = read(&file);
+        assert_eq!(after.len(), 1_000);
+        assert!(after[800] > 0.0 && after[800] < 0.1, "the first frame is still mostly the old audio: {}", after[800]);
+        assert!(after[800..850].windows(2).all(|w| w[1] > w[0]), "it fades in");
+        assert!(after[850..950].iter().all(|s| *s == 1.0), "the take in full between the fades");
+        assert!(after[950..1_000].windows(2).all(|w| w[1] < w[0]), "and fades back out");
+        assert!(after[..800].iter().all(|s| *s == 0.0));
+        // A take with another channel count, or a start past the end, is refused.
+        std::fs::write(&take, craft_audio::pcm_export::write_wav(&[0.5; 20], 2, 48_000, SampleFormat::Float32).unwrap()).unwrap();
+        assert!(overwrite_source(&file, 0, &take, Range::new(0, 10), 0).is_err());
+        assert!(overwrite_source(&file, 1_000, &take, Range::new(0, 10), 0).is_err());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn armed_track(e: &mut Engine) -> TrackId {
+        let id = e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        TrackId(id)
+    }
+
+    #[test]
+    fn a_destructive_pass_rewrites_the_file_under_it_and_adds_no_clip_file_or_undo_step() {
+        let d = dir("pass");
+        let session = d.join("Song.scraft");
+        let (base, take) = (d.join("Audio Files/Base.wav"), d.join("Audio Files/Vox_02.wav"));
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        write_wav(&base, 2_000, 0.0, SampleFormat::Int24);
+        super::super::add_recording(&mut e, 1_000, vec![(vox, base.clone())], None);
+        e.execute("session.save_as", &json!({"path": session.to_string_lossy()})).unwrap();
+        let (clips, sources, undo) = (e.session().track(vox).unwrap().clips().len(), e.session().sources.len(), e.undo_history().len());
+
+        write_wav(&take, 600, 0.5, SampleFormat::Float32);
+        let plan = Recording { start: 1_400, pass: None, punch: Some(Range::new(1_500, 1_800)), rate: 48_000, takes: Vec::new() };
+        let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
+        assert_eq!((done.written, done.placed.len()), (1, 0), "{:?}", done.problems);
+        let s = e.session();
+        assert_eq!((s.track(vox).unwrap().clips().len(), s.sources.len(), e.undo_history().len()), (clips, sources, undo));
+        assert!(!take.exists(), "the take file is gone");
+        let on_disk = read(&base);
+        assert!(on_disk[500..800].iter().all(|v| (v - 0.5).abs() < 1e-3), "the punch range of the file holds the take");
+        assert!(on_disk[..500].iter().chain(&on_disk[800..]).all(|v| *v == 0.0), "the rest of the file is as it was");
+        let src = s.track(vox).unwrap().clips()[0].source().unwrap();
+        let audio = &s.pool.get(src).unwrap().buffer.channels[0];
+        assert!((audio[600] - 0.5).abs() < 1e-3 && audio[400] == 0.0, "the session plays the new audio");
+        assert!(!e.is_dirty(), "the file is already written: nothing is left to save");
+        // Undo goes back past the pass's clip edits only: the overwritten audio stays.
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        let audio = &e.session().pool.get(src).unwrap().buffer.channels[0];
+        assert!((audio[600] - 0.5).abs() < 1e-3, "no history step brings the old audio back");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn where_nothing_can_be_overwritten_the_take_is_placed_as_a_normal_take() {
+        let d = dir("fallback");
+        let take = d.join("Audio Files/Vox_01.wav");
+        let outside = dir("fallback-outside").join("Audio Files/Elsewhere.wav");
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        // A clip whose file is kept outside the session's folder from 0 to 500; nothing after.
+        write_wav(&outside, 500, 0.0, SampleFormat::Int16);
+        super::super::add_recording(&mut e, 0, vec![(vox, outside.clone())], None);
+        let undo = e.undo_history().len();
+        write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
+        assert_eq!(done.written, 0);
+        assert_eq!(done.placed.len(), 1, "one new clip over the whole range");
+        assert_eq!(done.problems.len(), 1, "the clip that was kept is named: {:?}", done.problems);
+        assert!(read(&outside).iter().all(|v| *v == 0.0), "a file outside the session's folder is never changed");
+        assert!(take.exists(), "the take file is kept: a clip plays it");
+        assert_eq!(e.undo_history().len(), undo + 1, "the new clip is one undo step");
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(outside.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn free_parts_of_a_range_are_what_the_written_pieces_leave() {
+        let r = Range::new(0, 100);
+        assert_eq!(gaps(r, vec![]), vec![r]);
+        assert_eq!(gaps(r, vec![Range::new(60, 80), Range::new(10, 30)]), vec![Range::new(0, 10), Range::new(30, 60), Range::new(80, 100)]);
+        assert!(gaps(r, vec![Range::new(-5, 50), Range::new(40, 120)]).is_empty());
+    }
+}
