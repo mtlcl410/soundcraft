@@ -33,13 +33,18 @@ pub struct QuantizeOptions {
     /// Notes closer than this fraction of half a grid step to their target are left alone
     /// (0 = none excluded).
     pub exclude_within: f32,
-    /// Also quantize note ends to the grid.
+    /// Also quantize note ends to the grid. An end that would land on or before its start's grid
+    /// line goes to the next line, so a quantized note lasts at least one grid step.
     pub quantize_ends: bool,
     /// Keep each note's length when its start moves (otherwise the end stays put). Ignored when
     /// `quantize_ends` is set.
     pub preserve_duration: bool,
     /// Random offset after quantizing, 0..=1 fraction of half a grid step.
     pub random: f32,
+    /// Where tick 0 of the notes lies on the grid, in ticks: grid lines fall on multiples of
+    /// `grid_ticks` counted from `-origin`. For a clip, its start tick in the session, so the notes go
+    /// to the session's beats and bars rather than to a grid counted from the clip start.
+    pub origin: i64,
 }
 
 impl Default for QuantizeOptions {
@@ -53,6 +58,7 @@ impl Default for QuantizeOptions {
             quantize_ends: false,
             preserve_duration: true,
             random: 0.0,
+            origin: 0,
         }
     }
 }
@@ -93,10 +99,13 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
     let half = grid as f64 / 2.0;
     let mut rng = XorShift::new(seed);
 
+    let origin = opts.origin;
+    // The grid line nearest to a note tick, back in note ticks.
+    let line = |t: i64| nearest_line(t.saturating_add(origin), grid, swing).saturating_sub(origin);
     for n in notes.iter_mut() {
         let old_start = n.start;
         let old_end = n.end();
-        let target = nearest_line(old_start, grid, swing);
+        let target = line(old_start);
         let d = target.saturating_sub(old_start);
         let dist = d.unsigned_abs() as f64;
         if include < 1.0 && dist > include * half {
@@ -111,7 +120,10 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
         }
         n.start = new_start;
         n.length = if opts.quantize_ends {
-            let end_target = nearest_line(old_end, grid, swing);
+            let mut end_target = line(old_end);
+            if end_target <= target {
+                end_target = line(target.saturating_add(grid));
+            }
             let new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength));
             new_end.saturating_sub(new_start)
         } else if opts.preserve_duration {

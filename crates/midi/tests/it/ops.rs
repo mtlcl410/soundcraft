@@ -61,10 +61,18 @@ fn quantize_ends_and_duration() {
     quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, preserve_duration: false, ..Default::default() });
     assert_eq!((notes[0].start, notes[0].length), (0, 230));
 
-    // Ends quantized onto the start line still keep a length of at least 1.
+    // An end quantized onto the start line goes to the next line: one grid step, never zero.
     let mut notes = vec![n(60, 10, 5)];
     quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, quantize_ends: true, ..Default::default() });
-    assert_eq!(notes[0].length, 1);
+    assert_eq!((notes[0].start, notes[0].length), (0, 240));
+}
+
+#[test]
+fn quantize_counts_the_grid_from_the_origin() {
+    // Tick 0 of the notes lies 60 ticks after a grid line: lines at -60, 180, 420 in note ticks.
+    let mut notes = vec![n(60, 100, 50), n(62, 400, 50)];
+    quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, origin: 60, ..Default::default() });
+    assert_eq!(starts(&notes), vec![180, 420]);
 }
 
 #[test]

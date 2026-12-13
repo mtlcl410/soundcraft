@@ -1,5 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
-use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param};
+use super::{
+    CommandSpec, always, bad, bool_or, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param,
+};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -30,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?}",
+            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, ends?: false, clips?}",
             has_selection,
             quantize
         ),
@@ -263,9 +265,31 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         grid_ticks: grid_ticks(p),
         strength: (f32_or(p, "strength", 100.0) / 100.0).clamp(0.0, 1.0),
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
+        quantize_ends: bool_or(p, "ends", false),
         ..QuantizeOptions::default()
     };
-    midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
+    let ids = clip_ids_param(e, p);
+    let s = e.session_mut();
+    let (tempo, sr) = (s.tempo.clone(), s.sample_rate);
+    let mut n = 0;
+    for id in ids {
+        if let Some(c) = s.find_clip_mut(id) {
+            // The grid is the session's: notes are counted from the clip start, so the clip's own
+            // start tick places them on it.
+            let origin = tempo.samples_to_ticks(c.start, sr);
+            if let ClipContent::Midi { sequence } = &mut c.content {
+                let floors: Vec<i64> = sequence.notes.iter().map(|x| x.start.min(0)).collect();
+                soundcraft_midi::ops::quantize(&mut sequence.notes, &QuantizeOptions { origin, ..opts });
+                // A note whose nearest line lies before the clip start stays at the start, inside the clip.
+                for (note, floor) in sequence.notes.iter_mut().zip(floors) {
+                    note.start = note.start.max(floor);
+                }
+                sequence.sort();
+                n += sequence.notes.len();
+            }
+        }
+    }
+    Ok(json!({"notes": n}))
 }
 
 fn velocity(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -817,5 +841,50 @@ mod tests {
         let numbers = [marker(&e, &top).number, marker(&e, &next).number, marker(&e, &again).number];
         assert_eq!(numbers[0], u32::MAX);
         assert!(numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[0] != numbers[2], "{numbers:?}");
+    }
+
+    fn notes_of(e: &crate::Engine, id: u64) -> Vec<(i64, i64, u8)> {
+        let (_, c) = e.session().find_clip(soundcraft_model::ClipId(id)).unwrap();
+        let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { panic!("not MIDI") };
+        sequence.notes.iter().map(|n| (n.start, n.length, n.pitch)).collect()
+    }
+
+    /// An instrument track with an empty MIDI clip from `start` to 4 s; returns the engine and the clip.
+    fn midi_clip_at(start: i64) -> (crate::Engine, u64) {
+        use soundcraft_model::{ChannelFormat, Session, TrackKind};
+        let mut s = Session::default();
+        let k = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        s.edit.selected_tracks = vec![k];
+        let mut e = crate::Engine::new(s);
+        e.execute("midi.new_clip", &json!({"tracks": [k.0], "start": start, "end": 192_000})).unwrap();
+        let cid = e.session().track(k).unwrap().clips()[0].id.0;
+        (e, cid)
+    }
+
+    /// A clip that starts off the beat: Quantize puts its notes on the session's beats, not on a
+    /// grid counted from the clip start. A note that would land before the clip start stays at it.
+    #[test]
+    fn quantize_counts_the_grid_from_the_session_start_not_the_clip_start() {
+        // 6000 samples at 48 kHz and 120 bpm is a sixteenth (240 ticks) after the first beat.
+        let (mut e, cid) = midi_clip_at(6_000);
+        for (st, pitch) in [(60, 59), (500, 60), (1000, 62), (1700, 64)] {
+            e.execute("event.midi_note", &json!({"clip": cid, "pitch": pitch, "start_ticks": st, "length_ticks": 100})).unwrap();
+        }
+        e.execute("event.quantize", &json!({"clips": [cid], "grid": "1/4"})).unwrap();
+        // Session ticks 300, 740, 1240 and 1940 go to the beats at 0 (before the clip, so held at
+        // its start), 960, 960 and 1920: clip ticks 0, 720, 720 and 1680. The two notes that meet
+        // on one tick are both kept.
+        assert_eq!(notes_of(&e, cid), vec![(0, 100, 59), (720, 100, 60), (720, 100, 62), (1680, 100, 64)]);
+    }
+
+    /// Quantizing note ends never leaves a note shorter than one grid step when its end lands on its
+    /// start's grid line.
+    #[test]
+    fn quantize_with_ends_keeps_a_grid_step_for_a_short_note() {
+        let (mut e, cid) = midi_clip_at(0);
+        e.execute("event.midi_note", &json!({"clip": cid, "pitch": 60, "start_ticks": 980, "length_ticks": 200})).unwrap();
+        e.execute("event.midi_note", &json!({"clip": cid, "pitch": 62, "start_ticks": 1900, "length_ticks": 1500})).unwrap();
+        e.execute("event.quantize", &json!({"clips": [cid], "grid": "1/4", "ends": true})).unwrap();
+        assert_eq!(notes_of(&e, cid), vec![(960, 960, 60), (1920, 1920, 62)]);
     }
 }
