@@ -409,13 +409,14 @@ impl SoundApp {
         }
     }
 
-    /// Play from the selection, honouring loop playback and selection end.
+    /// Play from the selection, honouring loop playback and selection end. A selection too short
+    /// to loop plays once, like any selection with Loop Playback off.
     pub fn play_from_selection(&mut self) {
         let s = self.engine.session();
         let sel = s.edit.selection;
         let preroll = if s.edit.pre_post_roll { s.edit.pre_roll } else { 0 };
         let postroll = if s.edit.pre_post_roll { s.edit.post_roll } else { 0 };
-        if s.edit.loop_playback && !sel.is_empty() {
+        if s.edit.loop_playback && soundcraft_playback::loops(sel) {
             self.start_play(sel.start, None, Some(sel));
         } else if !sel.is_empty() {
             self.start_play((sel.start - preroll).max(0), Some(sel.end + postroll), None);

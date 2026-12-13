@@ -92,6 +92,32 @@ fn play_from_while_looping_drops_the_selection_loop() {
     assert_eq!(app.engine.transport.position, 480_000 + 24_000);
 }
 
+/// A selection too short to loop (64 samples or less) plays once and stops at its end, instead
+/// of looping on the spot or playing on past it.
+#[test]
+fn a_selection_too_short_to_loop_plays_once_and_stops() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 144_000, "end": 144_064})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing(), "playback starts");
+    assert_eq!(app.engine.transport.position, 144_000);
+    assert_eq!(app.play_loop, None, "nothing loops");
+    for _ in 0..3 {
+        app.handle_transport(0.25);
+    }
+    assert!(!app.is_playing(), "stopped at the selection end");
+    // One sample longer loops as before.
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 144_000, "end": 144_065})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.25);
+    assert!(app.is_playing());
+    assert_eq!(app.play_loop, Some(soundcraft_time::Range::new(144_000, 144_065)));
+}
+
 #[test]
 fn record_with_nothing_armed_says_what_to_do() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
