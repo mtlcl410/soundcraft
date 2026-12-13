@@ -2174,8 +2174,8 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
 /// Pro Tools Reference Guide p.1504, "Low Latency Monitoring During Recording" (#1754): a track
 /// that is record-enabled, TrackInput-enabled or punched in has its delay compensation suspended
 /// automatically, with no option, so a latent plugin on *another* track does not delay what the
-/// performer hears. Options › Low Latency Monitoring (p.785) is the hardware-mixer feature and
-/// changes nothing here. Without delay compensation nothing waits anyway.
+/// performer hears. Low Latency Monitoring changes nothing here: the monitored track has no
+/// insert of its own to play past. Without delay compensation nothing waits anyway.
 #[test]
 fn a_monitored_input_is_kept_out_of_delay_compensation_without_any_option() {
     let monitored_delay = |low_latency: bool| {
@@ -2253,4 +2253,114 @@ fn playback_still_waits_for_a_latent_track_while_an_input_is_monitored() {
     assert!(lat > 0, "test needs a latent plugin");
     assert_eq!(left, Some(1000 + lat), "the played track waits for the latent track");
     assert_eq!(right, Some(2 * 512 + 100), "the monitored input does not");
+}
+
+/// Render `blocks` blocks of 512 with a monitored mono input on `In 1`; `impulse(b)` places one
+/// sample of 0.5 in block `b` at the offset it returns, and `option(b)` sets Low Latency
+/// Monitoring for that block. Returns the left output.
+fn render_monitored(s: &mut Session, blocks: i64, impulse: impl Fn(i64) -> Option<usize>, option: impl Fn(i64) -> bool) -> (Vec<f32>, MixEngine) {
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut left = Vec::new();
+    for b in 0..blocks {
+        s.edit.set_flag("options.low_latency_monitoring", option(b));
+        let mut input = vec![0.0f32; 512];
+        if let Some(at) = impulse(b) {
+            input[at] = 0.5;
+        }
+        eng.input = vec![input];
+        eng.monitor_only = true;
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        eng.render(s, b * 512, 512, &mut out);
+        left.extend_from_slice(&out[0]);
+    }
+    (left, eng)
+}
+
+fn monitored_track(s: &mut Session) -> TrackId {
+    let mon = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let t = s.track_mut(mon).unwrap();
+    t.mixer.input = Route::Hardware("In 1".into());
+    t.mixer.input_monitor = true;
+    mon
+}
+
+/// With Low Latency Monitoring on, a monitored input is heard past the inserts on its own track
+/// that delay audio (a lookahead limiter), and the mix no longer waits for them; inserts without
+/// delay keep running. Off, the limiter delays it by its lookahead, as before.
+#[test]
+fn low_latency_monitoring_plays_the_input_past_its_own_delaying_inserts() {
+    for pdc in [true, false] {
+        let heard = |low_latency: bool| {
+            let mut s = Session::default();
+            s.edit.delay_compensation = pdc;
+            s.edit.click = false;
+            let mon = monitored_track(&mut s);
+            let t = s.track_mut(mon).unwrap();
+            t.mixer.inserts[0] = Some(Insert::new("invert"));
+            t.mixer.inserts[1] = Some(Insert::new("maximizer"));
+            let (left, eng) = render_monitored(&mut s, 8, |b| (b == 2).then_some(100), |_| low_latency);
+            let at = left.iter().position(|x| x.abs() > 0.05).expect("the impulse comes through");
+            if low_latency {
+                assert!(left[at] < 0.0, "the polarity inverter (no delay) still runs");
+            }
+            (at as i64 - (2 * 512 + 100), eng.latency)
+        };
+        let (late, latency_off) = heard(false);
+        assert!(late > 0, "the limiter's lookahead delays the monitored input (pdc {pdc})");
+        assert_eq!(heard(true), (0, 0), "heard at once, and nothing waits for the limiter (pdc {pdc}; off: {late}, {latency_off})");
+    }
+}
+
+/// An insert left out while the input played past it starts afresh when it runs again: what it
+/// held from before does not come out late.
+#[test]
+fn an_insert_left_out_by_low_latency_monitoring_starts_afresh() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let mon = monitored_track(&mut s);
+    s.track_mut(mon).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    // The impulse near the end of block 2 is still inside the limiter's lookahead when the
+    // option goes on for blocks 3 and 4; it goes off again at block 5.
+    let (left, _) = render_monitored(&mut s, 8, |b| (b == 2).then_some(500), |b| (3..5).contains(&b));
+    let after = left.get(3 * 512..).unwrap_or(&[]);
+    assert!(
+        after.iter().all(|x| x.abs() < 1e-6),
+        "nothing from block 2 comes out after the option was on: {:?}",
+        after.iter().position(|x| x.abs() >= 1e-6)
+    );
+}
+
+/// On the main path, a monitored input is also played past the master fader's inserts that
+/// delay audio, and still passes the master fader's level. Clip playback keeps the master's
+/// inserts; the option off changes nothing.
+#[test]
+fn low_latency_monitoring_plays_a_main_path_input_past_the_master_faders_delaying_inserts() {
+    let heard = |low_latency: bool, master_db: f32| {
+        let mut s = Session::default();
+        s.edit.delay_compensation = true;
+        s.edit.click = false;
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        let m = s.track_mut(master).unwrap();
+        m.mixer.inserts[0] = Some(Insert::new("maximizer"));
+        m.mixer.volume_db = master_db;
+        monitored_track(&mut s);
+        let (left, _) = render_monitored(&mut s, 8, |b| (b == 2).then_some(100), |_| low_latency);
+        let at = left.iter().position(|x| x.abs() > 0.01).expect("the impulse comes through");
+        (at as i64 - (2 * 512 + 100), left.iter().fold(0.0f32, |p, x| p.max(x.abs())))
+    };
+    let (late, _) = heard(false, 0.0);
+    assert!(late > 0, "the master's limiter delays the monitored input");
+    let (now, peak) = heard(true, 0.0);
+    assert_eq!(now, 0, "heard at once past the master's limiter (off: {late})");
+    let (_, quieter) = heard(true, -6.0206);
+    assert!((quieter / peak - 0.5).abs() < 0.01, "the master fader still sets its level: {peak} -> {quieter}");
+    // No master insert delays audio: the monitored input goes through the master as usual.
+    let mut s = Session::default();
+    s.edit.click = false;
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("eq_1band"));
+    monitored_track(&mut s);
+    let (left, eng) = render_monitored(&mut s, 4, |b| (b == 1).then_some(10), |_| true);
+    assert_eq!(left.iter().position(|x| x.abs() > 0.01), Some(512 + 10));
+    assert!(!eng.direct_main);
 }

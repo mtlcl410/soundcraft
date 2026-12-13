@@ -73,7 +73,7 @@ mod routing;
 mod strip;
 mod threads;
 
-use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
+use automation::{apply_gain, copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
@@ -116,6 +116,10 @@ pub struct MixEngine {
     strips: HashMap<TrackId, Strip>,
     busses: HashMap<BusId, BusBuf>,
     main: Vec<Vec<f32>>,
+    /// Monitored inputs that Low Latency Monitoring plays past the master faders' inserts, when
+    /// those delay audio (`direct_main`): joined to the main mix after them.
+    main_direct: Vec<Vec<f32>>,
+    direct_main: bool,
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
     pub main_meter: StripMeter,
@@ -175,6 +179,8 @@ impl MixEngine {
             strips: HashMap::new(),
             busses: HashMap::new(),
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
+            main_direct: vec![vec![0.0; max_block]; MAIN_CHANNELS],
+            direct_main: false,
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
             main_meter: StripMeter::default(),
@@ -294,6 +300,7 @@ impl MixEngine {
         self.main_fmt = s.main_format();
         if self.main.len() != main_ch {
             self.main = vec![vec![0.0; mb]; main_ch];
+            self.main_direct = vec![vec![0.0; mb]; main_ch];
         }
         let mut cx =
             SlotCtx { sr: self.sample_rate, mb, external: self.external, offline: self.offline, adopt: &mut self.adopt, retired: &mut self.retired };
@@ -452,7 +459,7 @@ impl MixEngine {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
         }
-        for c in &mut self.main {
+        for c in self.main.iter_mut().chain(self.main_direct.iter_mut()) {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
     }
@@ -470,15 +477,17 @@ impl MixEngine {
         }
         // The master faders' inserts delay the whole main mix, so their latency is part of the
         // mix's too (the faders run one after the other: it adds up).
-        let mut lmax_m = 0usize;
-        if pdc {
-            for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
-                if let Some(st) = self.strips.get_mut(&t.id) {
-                    note_insert_latency(t, st, pos);
-                    lmax_m = lmax_m.saturating_add(st.latency);
-                }
+        let mut master_latency = 0usize;
+        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                note_insert_latency(t, st, pos);
+                master_latency = master_latency.saturating_add(st.latency);
             }
         }
+        let lmax_m = if pdc { master_latency } else { 0 };
+        // Low Latency Monitoring plays monitored inputs on the main path past the master faders'
+        // inserts when those delay audio, with or without delay compensation.
+        self.direct_main = master_latency > 0;
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         let lmax_a =
             if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
@@ -557,7 +566,8 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         // Master faders process the main mix.
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
-        for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+        let last = s.tracks.iter().rposition(|t| t.kind == TrackKind::Master && !t.inactive && self.strips.contains_key(&t.id));
+        for (index, t) in s.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
                     if let (Some(d), Some(sr)) = (dst.get_mut(..frames), src.get(..frames)) {
@@ -576,6 +586,17 @@ impl MixEngine {
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
                         }
+                    }
+                }
+                // Monitored inputs played past the inserts (Low Latency Monitoring) still pass
+                // every master fader's level: they join the last one before its fader.
+                if self.direct_main {
+                    if Some(index) == last {
+                        for (d, x) in strip.buf.iter_mut().zip(self.main_direct.iter()) {
+                            d.iter_mut().zip(x.iter()).take(frames).for_each(|(d, x)| *d += *x);
+                        }
+                    } else {
+                        apply_gain(&[volume_level(t)], pos, frames, f32::INFINITY, &mut self.main_direct);
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.
@@ -675,6 +696,7 @@ impl MixEngine {
             _ => &strip.buf,
         };
         let (dst, dst_fmt) = match &t.mixer.output {
+            Route::Main if strip.low_latency && self.direct_main => (&mut self.main_direct, self.main_fmt),
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
                 Some(d) => (&mut d.buf, d.fmt),

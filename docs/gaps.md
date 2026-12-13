@@ -56,7 +56,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   automatically, as Pro Tools suspends it on record-enabled and TrackInput tracks (Reference Guide
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
-  Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) is still a stored flag.
+  Options › Low Latency Monitoring (all systems) plays a monitored input past every insert that
+  delays audio, on its own track and, on the main path, on the master faders (their levels still
+  apply); the mix no longer waits for those inserts, which start afresh when monitoring ends.
+  Inserts without delay, sends and bus routing are kept.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

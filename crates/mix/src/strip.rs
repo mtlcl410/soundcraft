@@ -29,6 +29,9 @@ pub(crate) struct PluginSlot {
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
     pub(crate) failed: bool,
+    /// Left out while Low Latency Monitoring plays the track's input past it (it delays audio):
+    /// it starts afresh when it comes back, so it does not replay audio from before.
+    pub(crate) held: bool,
 }
 
 pub(crate) struct Strip {
@@ -36,6 +39,9 @@ pub(crate) struct Strip {
     /// This block plays the track's live audio input (input monitoring, or record-enabled while
     /// stopped or recording): it is kept out of delay compensation (Pro Tools p.1504).
     pub(crate) monitoring: bool,
+    /// Low Latency Monitoring is on and this block plays the live input: inserts that delay
+    /// audio are left out, and on a main path the master faders' delaying inserts too.
+    pub(crate) low_latency: bool,
     /// Pre-fader copy for pre-fader sends.
     pub(crate) pre: Vec<Vec<f32>>,
     pub(crate) scratch: Vec<f32>,
@@ -157,6 +163,7 @@ impl Strip {
     pub(crate) fn new() -> Self {
         Strip {
             monitoring: false,
+            low_latency: false,
             buf: Vec::new(),
             pre: Vec::new(),
             scratch: Vec::new(),
@@ -222,7 +229,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, held: false })
     }
 }
 
@@ -405,17 +412,28 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
     }
 }
 
-/// Run the active inserts in order; records their latency and the first gain reduction.
+/// Run the active inserts in order; records their latency and the first gain reduction. With
+/// Low Latency Monitoring on a monitored input (`strip.low_latency`), an insert that delays audio
+/// is left out (held) and adds no latency; it starts afresh when it runs again.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
     let mut latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
+    let low_latency = strip.low_latency;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
+        if low_latency && slot.plugin.latency() > 0 {
+            slot.held = true;
+            continue;
+        }
+        if slot.held {
+            slot.held = false;
+            slot.plugin.reset();
+        }
         slot.plugin.set_transport(transport);
         slot.plugin.process(&mut strip.buf, frames);
         if contain_failure(slot, &mut strip.buf, frames) {
@@ -483,6 +501,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     strip.monitoring = t.kind == TrackKind::Audio
         && !live.input.is_empty()
         && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording)));
+    strip.low_latency = strip.monitoring && s.edit.flag(LOW_LATENCY_MONITORING);
     match t.kind {
         TrackKind::Audio if strip.monitoring => {
             monitor_input(t, strip, live, frames);
@@ -542,6 +561,9 @@ pub(crate) fn strip_channels(t: &Track, main_ch: usize) -> usize {
 pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
     if t.format.channels().min(MAX_CHANNELS) == n { t.format } else { ChannelFormat::for_channels(n) }
 }
+
+/// The option that plays monitored inputs past every insert that delays audio.
+pub(crate) const LOW_LATENCY_MONITORING: &str = "options.low_latency_monitoring";
 
 /// Record insert latency without processing audio, so this block can compensate for it.
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
@@ -646,7 +668,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false }, sets)
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, held: false }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
