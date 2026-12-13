@@ -339,6 +339,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Don't Save" => "不保存",
         "Double Edit" => "双倍编辑",
         "Double-click to import audio/MIDI at the insertion point or open a session." => "双击可在插入点导入音频/MIDI，或打开会话。",
+        "Manual tempo: {bpm}" => "手动速度：{bpm}",
+        "The Conductor is off: the tempo map is locked" => "指挥已关闭：速度图已锁定",
         "Conductor" => "指挥",
         "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field" => "亮起：回放跟随速度标尺。熄灭：手动速度，在速度栏中设置",
         "Drag to change the tempo (Shift: fine steps), or click to type it" => "拖动可更改速度（Shift：微调步长），或单击输入数值",

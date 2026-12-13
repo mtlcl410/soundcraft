@@ -3,8 +3,8 @@
 //! offsets and real-time properties, chord extraction, Beat Detective, Identify Beat and
 //! Retrospective Record.
 use super::{
-    CommandSpec, always, bad, bool_or, clip_ids_param, f32_or, f64_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param,
-    str_param, track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, clip_ids_param, conductor_on, conductor_on_with_range, f32_or, f64_or, has_range, has_selection, has_tracks,
+    i64_or, position_param, range_param, require_conductor, str_param, track_param, tracks_param, tracks_required,
 };
 
 use super::more_util::{store_value, track_key, values_with_prefix};
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event", "Time Operations"],
             None,
             "{to: position} — moves the song start; tick-based clips and later tempo/meter events move with it",
-            always,
+            conductor_on,
             move_song_start
         ),
         cmd!(
@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event", "Tempo Operations"],
             None,
             "{start?, end?, start_bpm?, end_bpm, resolution?: '1/8'|ticks}",
-            always,
+            conductor_on,
             |e, p| tempo_curve(e, p, Curve::Linear, "event.tempo_linear")
         ),
         cmd!(
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event", "Tempo Operations"],
             None,
             "{start?, end?, start_bpm?, end_bpm, curvature?: -1..1 (0.5), resolution?}",
-            always,
+            conductor_on,
             |e, p| tempo_curve(e, p, Curve::Parabolic, "event.tempo_parabolic")
         ),
         cmd!(
@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event", "Tempo Operations"],
             None,
             "{start?, end?, start_bpm?, end_bpm, resolution?}",
-            always,
+            conductor_on,
             |e, p| tempo_curve(e, p, Curve::Sigmoid, "event.tempo_s_curve")
         ),
         cmd!(
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event", "Tempo Operations"],
             None,
             "{start?, end?, factor? | length?: new length} — scales the tempo inside the selection so it lasts `factor` times as long",
-            always,
+            conductor_on,
             tempo_stretch
         ),
         cmd!(
@@ -141,7 +141,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Event"],
             Some("Cmd+I"),
             "{start?, end?, bars?: 1, beats?: 0} — sets the tempo so the selection lasts that many bars",
-            has_range,
+            conductor_on_with_range,
             identify_beat
         ),
         cmd!(
@@ -188,6 +188,7 @@ fn note_ticks(v: Option<&Value>, default: i64) -> i64 {
 }
 
 fn move_song_start(e: &mut Engine, p: &Value) -> Result<Value> {
+    require_conductor(e, "event.move_song_start")?;
     let id = "event.move_song_start";
     let to = position_param(e, id, p, "to")?.ok_or_else(|| bad(id, "`to` required"))?.max(0);
     let s = e.session_mut();
@@ -238,6 +239,7 @@ fn selection_ticks(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64, i64)>
 }
 
 fn tempo_curve(e: &mut Engine, p: &Value, curve: Curve, id: &str) -> Result<Value> {
+    require_conductor(e, id)?;
     let (_, t0, t1) = selection_ticks(e, p, id)?;
     let res = note_ticks(p.get("resolution"), TICKS_PER_QUARTER / 2);
     if (t1 - t0) / res > MAX_TEMPO_EVENTS {
@@ -273,6 +275,7 @@ fn tempo_curve(e: &mut Engine, p: &Value, curve: Curve, id: &str) -> Result<Valu
 }
 
 fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
+    require_conductor(e, "event.tempo_stretch")?;
     let id = "event.tempo_stretch";
     // Here `length` is the new length of the selection, not part of the range.
     let mut range_params = p.clone();
@@ -678,6 +681,9 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.len() > e.session().sample_rate.samples(20.0 * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
+    if bool_or(p, "set_tempo", false) {
+        require_conductor(e, id)?;
+    }
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     let s = e.session();
     let sr = s.sample_rate;
@@ -730,6 +736,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
+    require_conductor(e, "event.identify_beat")?;
     let id = "event.identify_beat";
     let (r, t0, _) = selection_ticks(e, p, id)?;
     let s = e.session();

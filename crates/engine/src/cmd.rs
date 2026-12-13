@@ -194,6 +194,22 @@ pub fn always(_: &Engine) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Tempo map edits: locked while the Conductor is off (the session runs at the manual tempo).
+pub fn conductor_on(e: &Engine) -> std::result::Result<(), String> {
+    if soundcraft_mix::conductor(e.session()) { Ok(()) } else { Err("the Conductor is off: the tempo map is locked".into()) }
+}
+
+/// Refuses tempo map edit `id` while the Conductor is off. Each tempo command calls it as well
+/// as declaring [`conductor_on`], because a call that names its targets skips the enablement.
+pub fn require_conductor(e: &Engine, id: &str) -> Result<()> {
+    conductor_on(e).map_err(|why| EngineError::Disabled(id.to_string(), why))
+}
+
+/// A tempo map edit that also needs a range selection.
+pub fn conductor_on_with_range(e: &Engine) -> std::result::Result<(), String> {
+    conductor_on(e).and_then(|()| has_range(e))
+}
+
 pub fn has_tracks(e: &Engine) -> std::result::Result<(), String> {
     if e.session().tracks.is_empty() { Err("the session has no tracks".into()) } else { Ok(()) }
 }

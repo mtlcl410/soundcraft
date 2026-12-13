@@ -1,5 +1,8 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
-use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param};
+use super::{
+    CommandSpec, always, bad, clip_ids_param, conductor_on, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param,
+    require_conductor, str_param,
+};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -9,20 +12,22 @@ use soundcraft_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("event.tempo", "Tempo Change", [], None, "{bpm, at?: position (default session start)}", always, tempo),
-        cmd!("event.tempo_remove", "Remove Tempo Change", [], None, "{at}", always, |e, p| {
+        cmd!("event.tempo", "Tempo Change", [], None, "{bpm, at?: position (default session start)}", conductor_on, tempo),
+        cmd!("event.tempo_remove", "Remove Tempo Change", [], None, "{at}", conductor_on, |e, p| {
+            require_conductor(e, "event.tempo_remove")?;
             let at = position_param(e, "event.tempo_remove", p, "at")?.unwrap_or(0);
             let s = e.session_mut();
             let tick = s.tempo.samples_to_ticks(at, s.sample_rate);
             Ok(json!({"removed": s.tempo.remove_tempo(tick)}))
         }),
         cmd!("event.meter", "Change Meter...", ["Event", "Time Operations"], None, "{numerator, denominator, at?: position}", always, meter),
-        cmd!("event.tempo_scale", "Scale...", ["Event", "Tempo Operations"], None, "{factor}", always, |e, p| {
+        cmd!("event.tempo_scale", "Scale...", ["Event", "Tempo Operations"], None, "{factor}", conductor_on, |e, p| {
+            require_conductor(e, "event.tempo_scale")?;
             let f = f64_or(p, "factor", 1.0);
             e.session_mut().tempo.scale_tempos(f).map_err(|err| bad("event.tempo_scale", err.to_string()))?;
             Ok(json!({}))
         }),
-        cmd!("event.tempo_constant", "Constant...", ["Event", "Tempo Operations"], None, "{bpm, start?, end?}", always, tempo_constant),
+        cmd!("event.tempo_constant", "Constant...", ["Event", "Tempo Operations"], None, "{bpm, start?, end?}", conductor_on, tempo_constant),
         cmd!("event.insert_time", "Insert Time...", ["Event", "Time Operations"], None, "{start?, length | end}", has_tracks, insert_time),
         cmd!("event.cut_time", "Cut Time...", ["Event", "Time Operations"], None, "{start?, end?}", has_tracks, cut_time),
         cmd!(
@@ -110,6 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
+    require_conductor(e, "event.tempo")?;
     let bpm = f64_or(p, "bpm", f64::NAN);
     let at = position_param(e, "event.tempo", p, "at")?.or(position_param(e, "event.tempo", p, "start")?).unwrap_or(0);
     let s = e.session_mut();
@@ -120,6 +126,7 @@ fn tempo(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn tempo_constant(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.tempo_constant";
+    require_conductor(e, id)?;
     let r = range_param(e, id, p)?;
     let s = e.session();
     let (t0, t1) = (s.tempo.samples_to_ticks(r.start, s.sample_rate), s.tempo.samples_to_ticks(r.end, s.sample_rate));

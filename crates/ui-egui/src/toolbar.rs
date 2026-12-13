@@ -724,10 +724,10 @@ pub(crate) fn tempo_drag(value: &mut f64, command: bool) -> egui::DragValue<'_> 
 }
 
 /// Sets the tempo a tempo field shows: the manual tempo while the Conductor is off, else the
-/// tempo event in effect at the play position (one undo step per drag).
+/// tempo event in effect at the play position (either way one undo step per drag).
 pub(crate) fn set_shown_tempo(app: &mut SoundApp, value: f64) {
     if !soundcraft_mix::conductor(app.engine.session()) {
-        let _ = app.run("options.manual_tempo", json!({"bpm": value}));
+        let _ = app.engine.execute_merged("options.manual_tempo", &json!({"bpm": value}), "toolbar_tempo");
         return;
     }
     let s = app.engine.session();

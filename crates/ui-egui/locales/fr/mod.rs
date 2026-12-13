@@ -340,6 +340,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Double-cliquez pour importer de l'audio/MIDI au point d'insertion ou ouvrir une session."
         }
+        "Manual tempo: {bpm}" => "Tempo manuel : {bpm}",
+        "The Conductor is off: the tempo map is locked" => "Le conducteur est désactivé : la carte de tempo est verrouillée",
         "Conductor" => "Conducteur",
         "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field" => {
             "Allumé : la lecture suit la règle de tempo. Éteint : tempo manuel, réglé dans le champ de tempo"

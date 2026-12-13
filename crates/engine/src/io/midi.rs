@@ -65,7 +65,9 @@ pub fn import_midi_bytes(e: &mut Engine, bytes: &[u8], at: Samples, tempo_map: b
     let s = e.session();
     let mut tempo = s.tempo.clone();
     if tempo_map {
-        for (tick, bpm) in &smf.tempos {
+        // While the Conductor is off the tempo map is locked: only the file's meters are taken.
+        let tempos: &[(i64, f64)] = if soundcraft_mix::conductor(s) { &smf.tempos } else { &[] };
+        for (tick, bpm) in tempos {
             if tempo.tempo_at_tick(*tick) == *bpm {
                 continue;
             }

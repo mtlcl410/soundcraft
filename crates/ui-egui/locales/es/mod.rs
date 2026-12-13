@@ -950,6 +950,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Haz doble clic para importar audio/MIDI en el punto de inserción o abrir una sesión."
         }
+        "Manual tempo: {bpm}" => "Tempo manual: {bpm}",
+        "The Conductor is off: the tempo map is locked" => "El Conductor está desactivado: el mapa de tempo está bloqueado",
         "Conductor" => "Director",
         "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field" => {
             "Encendido: la reproducción sigue la regla de tempo. Apagado: tempo manual, ajustado en el campo de tempo"

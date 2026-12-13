@@ -1,5 +1,6 @@
-//! The Transport window's Conductor button switches playback between the tempo map and the
-//! manual tempo, and the tempo fields show and set the manual tempo while it is off.
+//! The Transport window's Conductor button switches the session between the tempo map and the
+//! manual tempo; while it is off the tempo fields show and set the manual tempo, the Bars|Beats
+//! positions follow it and the tempo map is locked.
 
 use egui::vec2;
 use egui_kittest::Harness;
@@ -41,8 +42,18 @@ fn the_conductor_button_switches_to_the_manual_tempo_and_the_fields_follow() {
     let shown = tempo_texts(&h);
     assert!(shown.len() >= 2, "the toolbar's and the Transport window's tempo fields: {shown:?}");
     assert!(shown.iter().all(|t| t.starts_with("90")), "both show the manual tempo: {shown:?}");
-    assert_eq!(h.state().engine.session().tempo.tempo_at_tick(0), 120.0, "the tempo map is kept");
+    // The Bars|Beats ruler, grid and counters read the session's live map, which now holds the
+    // manual tempo: one bar of 4/4 at 120 bpm (96000 samples) is three beats at 90.
+    let bars =
+        |h: &Harness<'_, SoundApp>| h.state().engine.session().format_position(96_000, soundcraft_time::TimeFormat::BarsBeats).replace(' ', "");
+    assert!(bars(&h).starts_with("1|4"), "{}", bars(&h));
+    // Typing in a tempo field sets the manual tempo; the tempo map is not edited.
+    h.state_mut().run("options.manual_tempo", json!({"bpm": 60.0})).unwrap();
+    h.run_steps(3);
+    assert!(bars(&h).starts_with("1|3"), "{}", bars(&h));
+    assert!(h.state_mut().run("event.tempo", json!({"bpm": 100.0, "at": 48_000})).is_err(), "the tempo map is locked");
     h.get_by_label("Conductor").click();
     h.run_steps(3);
     assert!(tempo_texts(&h).iter().all(|t| t.starts_with("120")), "on again: the tempo map");
+    assert!(bars(&h).starts_with("2|1"), "{}", bars(&h));
 }

@@ -69,29 +69,30 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.post_roll = v;
             Ok(json!({"post_roll": v}))
         }),
-        cmd!(noundo "options.conductor", "Conductor", [], None, "{value?: bool} — on: playback follows the tempo map; off: the manual tempo", always, |e, p| {
-            let s = e.session_mut();
-            let on = match p.get("value") {
-                None | Some(Value::Null) => !soundcraft_mix::conductor(s),
-                Some(v) => v.as_bool().ok_or_else(|| bad("options.conductor", "value must be true or false"))?,
-            };
-            if on {
-                s.edit.flags.remove(soundcraft_mix::MANUAL_TEMPO_FLAG);
-            } else {
-                // The manual tempo starts at the tempo the map has at the session start.
-                let bpm = soundcraft_mix::manual_tempo_bpm(s);
-                s.edit.flags.insert(soundcraft_mix::MANUAL_TEMPO_FLAG.into());
-                s.edit.values.insert(soundcraft_mix::MANUAL_TEMPO_BPM.into(), bpm);
+        cmd!(
+            "options.conductor",
+            "Conductor",
+            [],
+            None,
+            "{value?: bool} — on: the session follows the tempo map; off: the manual tempo (tempo map edits locked)",
+            always,
+            |e, p| {
+                let on = match p.get("value") {
+                    None | Some(Value::Null) => !soundcraft_mix::conductor(e.session()),
+                    Some(v) => v.as_bool().ok_or_else(|| bad("options.conductor", "value must be true or false"))?,
+                };
+                let s = e.session_mut();
+                soundcraft_mix::set_conductor(s, on);
+                Ok(json!({"value": on, "bpm": soundcraft_mix::manual_tempo_bpm(s)}))
             }
-            Ok(json!({"value": on, "bpm": soundcraft_mix::manual_tempo_bpm(s)}))
-        }),
-        cmd!(noundo "options.manual_tempo", "Manual Tempo", [], None, "{bpm: 5..1000}", always, |e, p| {
+        ),
+        cmd!("options.manual_tempo", "Manual Tempo", [], None, "{bpm: 5..1000}", always, |e, p| {
             let bpm = p
                 .get("bpm")
                 .and_then(Value::as_f64)
                 .filter(|b| soundcraft_mix::MANUAL_TEMPO_RANGE.contains(b))
                 .ok_or_else(|| bad("options.manual_tempo", "bpm must be a number from 5 to 1000"))?;
-            e.session_mut().edit.values.insert(soundcraft_mix::MANUAL_TEMPO_BPM.into(), bpm);
+            soundcraft_mix::set_manual_tempo(e.session_mut(), bpm);
             Ok(json!({"bpm": bpm}))
         }),
         cmd!(
@@ -106,6 +107,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.preferences", "Preferences...", ["Setup"], None, "{}", always, |e, _| Ok(json!({"edit": e.session().edit.clone()}))),
         cmd!(noundo "setup.reset_edit_state", "Reset Edit Settings", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
+            // The tempo map's set-aside changes live in the edit state: put them back first.
+            soundcraft_mix::set_conductor(s, true);
             let keep = (s.edit.selection, s.edit.selected_tracks.clone());
             s.edit = EditState::default();
             s.edit.selection = keep.0;
@@ -157,26 +160,62 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use serde_json::json;
 
-    /// The Conductor is on by default (playback follows the tempo map). Switching it off keeps the
-    /// tempo at the session start as the manual tempo; the manual tempo can be set, within the
-    /// tempo map's range, and is saved with the session.
+    /// The Conductor is on by default (the session follows its tempo map). Switching it off runs
+    /// the session at the manual tempo, which starts at the tempo at the session start and can be
+    /// set within the tempo map's range; all of it is saved with the session, and switching on
+    /// again brings the tempo map back unchanged. Each switch is one undo step.
     #[test]
     fn conductor_switches_between_the_tempo_map_and_the_manual_tempo() {
         let mut e = crate::demo::demo_engine();
+        e.execute("event.tempo", &json!({"bpm": 60.0, "at": 96_000})).unwrap();
+        let map = e.session().tempo.clone();
         assert!(soundcraft_mix::conductor(e.session()));
-        let start = e.session().tempo.tempo_at_tick(0);
+        let start = map.tempo_at_tick(0);
         let r = e.execute("options.conductor", &json!({})).unwrap();
         assert_eq!(r, json!({"value": false, "bpm": start}));
         e.execute("options.manual_tempo", &json!({"bpm": 90.5})).unwrap();
-        assert_eq!(soundcraft_mix::conducted(e.session()).unwrap().tempo.tempo_at_tick(10_000), 90.5);
+        assert_eq!(e.session().tempo.tempo_at_tick(1_000_000), 90.5);
         assert!(e.execute("options.manual_tempo", &json!({"bpm": 2000})).is_err());
         assert!(e.execute("options.manual_tempo", &json!({})).is_err());
         let back = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
         assert!(!soundcraft_mix::conductor(&back), "saved with the session");
         assert_eq!(soundcraft_mix::manual_tempo_bpm(&back), 90.5);
         e.execute("options.conductor", &json!({"value": true})).unwrap();
-        assert!(soundcraft_mix::conducted(e.session()).is_none());
+        assert_eq!(e.session().tempo, map, "the tempo map comes back unchanged");
+        e.run("edit.undo").unwrap();
+        assert!(!soundcraft_mix::conductor(e.session()), "undo switches it off again");
+        e.run("edit.redo").unwrap();
         e.execute("options.conductor", &json!({"value": false})).unwrap();
         assert_eq!(soundcraft_mix::manual_tempo_bpm(e.session()), 90.5, "the manual tempo is kept");
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        assert_eq!(e.session().tempo, map, "resetting the edit settings keeps the tempo map");
+    }
+
+    /// While the Conductor is off, the tempo map cannot be edited: every tempo command is refused
+    /// and changes nothing. Meters can still be changed.
+    #[test]
+    fn tempo_map_edits_are_locked_while_the_conductor_is_off() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("options.conductor", &json!({"value": false})).unwrap();
+        e.execute("edit.select", &json!({"start": 0, "end": 96_000})).unwrap();
+        let before = e.session().tempo.clone();
+        for (id, p) in [
+            ("event.tempo", json!({"bpm": 100.0, "at": 48_000})),
+            ("event.tempo_remove", json!({"at": 0})),
+            ("event.tempo_scale", json!({"factor": 2.0})),
+            ("event.tempo_constant", json!({"bpm": 100.0})),
+            ("event.tempo_linear", json!({"start_bpm": 100.0, "end_bpm": 140.0})),
+            ("event.tempo_parabolic", json!({"start_bpm": 100.0, "end_bpm": 140.0})),
+            ("event.tempo_s_curve", json!({"start_bpm": 100.0, "end_bpm": 140.0})),
+            ("event.tempo_stretch", json!({"factor": 2.0})),
+            ("event.identify_beat", json!({"bars": 1})),
+            ("event.move_song_start", json!({"to": 48_000})),
+        ] {
+            assert!(e.execute(id, &p).is_err(), "{id} must be refused");
+            assert_eq!(e.session().tempo, before, "{id} changed the map");
+        }
+        e.execute("event.meter", &json!({"numerator": 3, "denominator": 4})).unwrap();
+        e.execute("options.conductor", &json!({"value": true})).unwrap();
+        e.execute("event.tempo", &json!({"bpm": 100.0, "at": 48_000})).unwrap();
     }
 }

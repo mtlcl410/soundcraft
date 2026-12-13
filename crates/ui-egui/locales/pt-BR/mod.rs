@@ -115,6 +115,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Clique duas vezes para importar áudio/MIDI no ponto de inserção ou abrir uma sessão."
         }
+        "Manual tempo: {bpm}" => "Andamento manual: {bpm}",
+        "The Conductor is off: the tempo map is locked" => "O Regente está desligado: o mapa de andamento está bloqueado",
         "Conductor" => "Regente",
         "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field" => {
             "Aceso: a reprodução segue a régua de andamento. Apagado: andamento manual, definido no campo de andamento"

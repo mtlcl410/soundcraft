@@ -81,7 +81,10 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
-pub use conductor::{MANUAL_TEMPO_BPM, MANUAL_TEMPO_FLAG, MANUAL_TEMPO_RANGE, conducted, conductor, manual_tempo_bpm};
+pub use conductor::{
+    MANUAL_TEMPO_BPM, MANUAL_TEMPO_FLAG, MANUAL_TEMPO_RANGE, SET_ASIDE_TEMPO_PREFIX, conductor, manual_tempo_bpm, set_aside_tempos, set_conductor,
+    set_manual_tempo,
+};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;

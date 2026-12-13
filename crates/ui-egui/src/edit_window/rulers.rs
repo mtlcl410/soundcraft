@@ -53,7 +53,9 @@ fn tempo_editor(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     painter.text(pos2(tl.min.x + 4.0, row.min.y + 8.0), Align2::LEFT_CENTER, format!("{hi:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
     painter.text(pos2(tl.min.x + 4.0, row.max.y - 8.0), Align2::LEFT_CENTER, format!("{lo:.0}"), regular(9.0), Color32::from_rgb(120, 160, 130));
     let resp = ui.interact(row, ui.scope_id().with("tempo_editor"), Sense::click());
+    // While the Conductor is off the tempo map is locked: clicks add or remove nothing.
     if resp.clicked()
+        && soundcraft_mix::conductor(s)
         && let Some(p) = resp.interact_pointer_pos()
     {
         let at = snap(s, sample_at(s, tl, p.x).max(0));
@@ -161,30 +163,44 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             "tempo" => {
                 painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.tempo_ruler);
                 let tresp = ui.interact(row, ui.scope_id().with("tempo_ruler"), Sense::click());
-                if tresp.double_clicked()
-                    && let Some(p) = tresp.interact_pointer_pos()
-                {
-                    let at = snap(&s, sample_at(&s, tl, p.x).max(0));
-                    let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, sr));
-                    app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
-                }
-                let mut last_label = f32::MIN;
-                for ev in s.tempo.tempos() {
-                    let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
-                    painter.add(Shape::convex_polygon(
-                        vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
-                        Color32::from_rgb(220, 60, 50),
-                        Stroke::NONE,
-                    ));
-                    if x - last_label > 46.0 {
-                        last_label = x;
-                        painter.text(
-                            pos2(x + 10.0, row.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{}", (ev.bpm * 100.0).round() / 100.0),
-                            bold(11.0),
-                            Color32::from_rgb(230, 240, 230),
-                        );
+                if !soundcraft_mix::conductor(&s) {
+                    // Conductor off: the session runs at the manual tempo and the tempo map is
+                    // locked, so the ruler names the manual tempo and adds nothing.
+                    let bpm = (soundcraft_mix::manual_tempo_bpm(&s) * 100.0).round() / 100.0;
+                    painter.text(
+                        pos2(row.min.x + 8.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        crate::localized_format!("Manual tempo: {bpm}", bpm = bpm),
+                        bold(11.0),
+                        Color32::from_rgb(230, 240, 230),
+                    );
+                    tresp.on_hover_text(crate::localization::text("The Conductor is off: the tempo map is locked"));
+                } else {
+                    if tresp.double_clicked()
+                        && let Some(p) = tresp.interact_pointer_pos()
+                    {
+                        let at = snap(&s, sample_at(&s, tl, p.x).max(0));
+                        let bpm = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(at, sr));
+                        app.dialogs.set(crate::dialogs::Dialog::TempoChange { at, bpm });
+                    }
+                    let mut last_label = f32::MIN;
+                    for ev in s.tempo.tempos() {
+                        let x = x_of(&s, tl, s.tempo.tick_to_samples(ev.tick, sr));
+                        painter.add(Shape::convex_polygon(
+                            vec![pos2(x, row.min.y + 3.0), pos2(x + 7.0, row.center().y), pos2(x, row.max.y - 3.0)],
+                            Color32::from_rgb(220, 60, 50),
+                            Stroke::NONE,
+                        ));
+                        if x - last_label > 46.0 {
+                            last_label = x;
+                            painter.text(
+                                pos2(x + 10.0, row.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("{}", (ev.bpm * 100.0).round() / 100.0),
+                                bold(11.0),
+                                Color32::from_rgb(230, 240, 230),
+                            );
+                        }
                     }
                 }
             }
