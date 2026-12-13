@@ -2873,6 +2873,26 @@ fn a_shuffle_extension_draws_the_trimmed_clip_over_its_neighbour() {
 }
 
 #[test]
+fn a_slip_extension_draws_the_trimmed_clip_over_its_neighbour() {
+    let (mut h, a, b) = trim_harness("slip", 96_000);
+    let s = h.state().engine.session_arc();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.end()) - 2.0, row(&h, 0).center().y);
+    hold_drag(&mut h, from, from + vec2(60.0, 0.0));
+    let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
+    assert!(preview.end() > old_b.start, "Slip lets the end run over B");
+    let body = |x: f32| clip_bodies(&h, x).first().map(|(i, _)| *i).unwrap();
+    assert!(body(clip_x(&h, old_a.start)) > body(clip_x(&h, old_b.start)), "A is painted after B, over it");
+    h.drop_at(from + vec2(60.0, 0.0));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).unwrap().1, &preview, "A keeps the previewed edges");
+    let b_now = s.find_clip(b).unwrap().1;
+    assert_eq!(b_now.start, preview.end(), "B now starts where A ends");
+    assert_eq!(b_now.end(), old_b.end(), "B keeps its end");
+}
+
+#[test]
 fn outside_shuffle_a_trim_keeps_the_lanes_stacking() {
     // A overlaps B's start; trimming A's start in Slip leaves B drawn over A, as after release.
     let (mut h, a, b) = trim_harness("slip", 112_000);

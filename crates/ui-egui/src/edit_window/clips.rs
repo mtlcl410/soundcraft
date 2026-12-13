@@ -139,8 +139,9 @@ pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gestu
 }
 
 /// The clip of `track` a trim drag is changing, as the release would leave it, and whether it is
-/// drawn over its neighbours: only in Shuffle, where an extended edge runs over the clips the
-/// release will push along. Elsewhere the lane keeps its usual stacking.
+/// drawn over its neighbours: when an edge is extended, since the release pushes along (Shuffle)
+/// or shortens (the other modes) the clips it runs over. A trim inward keeps the lane's usual
+/// stacking.
 pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> Option<(Clip, bool)> {
     let (Some(Gesture::TrimStart { clip, track: on, .. }) | Some(Gesture::TrimEnd { clip, track: on, .. })) = &app.gesture else {
         return None;
@@ -151,8 +152,7 @@ pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> O
     let original = track.clips().iter().find(|c| c.id == *clip)?;
     let preview = trim_drag_preview(s, original, app.gesture.as_ref())?;
     let grows = preview.start < original.start || preview.end() > original.end();
-    let on_top = grows && s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
-    Some((preview, on_top))
+    Some((preview, grows))
 }
 
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.

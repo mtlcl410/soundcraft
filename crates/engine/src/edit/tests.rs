@@ -277,17 +277,20 @@ fn shuffling_onto_an_empty_track_starts_it_at_zero() {
 }
 
 #[test]
-fn shuffle_trims_move_later_clips_and_slip_trims_stop_at_neighbours() {
+fn shuffle_trims_move_later_clips_and_slip_trims_shorten_neighbours() {
     let (mut s, t, [a, b, c]) = three_clips();
     trim_clip(&mut s, b, None, Some(2500), true);
     trim_clip(&mut s, b, Some(1500), None, true);
     assert_eq!(clips(&s, t), vec![(0, 1000, 0), (1000, 1000, 1500), (4000, 1000, 3000)]);
     let (mut s, t, _) = three_clips();
+    // A's end runs into B, which then starts at 2500 playing the same file samples there.
     trim_clip(&mut s, a, None, Some(2500), false);
+    assert_eq!(clips(&s, t), vec![(0, 2500, 0), (2500, 500, 2500), (5000, 1000, 3000)]);
+    // C's start covers what is left of B, which goes, and runs into A, which now ends at 2000.
     trim_clip(&mut s, c, Some(2000), None, false);
-    assert_eq!(clips(&s, t), vec![(0, 1000, 0), (1000, 2000, 1000), (3000, 3000, 1000)]);
+    assert_eq!(clips(&s, t), vec![(0, 2000, 0), (2000, 4000, 0)]);
     trim_clip(&mut s, c, None, Some(99_999), false);
-    assert_eq!(clips(&s, t)[2], (3000, 9000, 1000));
+    assert_eq!(clips(&s, t)[1], (2000, 10_000, 0));
 }
 
 #[test]
@@ -455,8 +458,8 @@ fn trimmed_clip_stops_where_trim_clip_does_and_changes_nothing() {
         trim_clip(&mut applied, a, start, end, false);
         assert_eq!(applied.find_clip(a).map(|(_, c)| c), Some(&preview), "the session holds what the preview showed");
     };
-    // Past the neighbour at 8000, and before the file's first sample.
-    check(&s, None, Some(99_999), (1000, 8000, 1000));
+    // Over the neighbour at 8000 (which the trim removes) to the file's end, and before the file's first sample.
+    check(&s, None, Some(99_999), (1000, 10_000, 1000));
     check(&s, Some(-99_999), None, (0, 5000, 0));
     // Inside the file and clear of neighbours, the edge lands where it was dragged.
     check(&s, Some(1500), Some(4500), (1500, 4500, 1500));

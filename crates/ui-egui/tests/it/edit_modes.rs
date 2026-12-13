@@ -185,12 +185,17 @@ fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its
 }
 
 #[test]
-fn slip_trims_stop_at_the_next_clip() {
+fn slip_trims_run_over_the_next_clip_and_shorten_it() {
     let (mut app, ctx, t, ids) = app("slip", "trim", &[(0, SEC), (2 * SEC, SEC)]);
     drag(&ctx, &mut app, t, SEC * 3 / 4, 4 * SEC);
     let s = app.engine.session();
-    assert_eq!(s.find_clip(ids[0]).unwrap().1.end(), 2 * SEC);
-    assert_eq!(starts(&app, &ids), vec![0, 2 * SEC]);
+    let end = s.find_clip(ids[0]).unwrap().1.end();
+    assert!(end > 2 * SEC, "the end ran over the next clip");
+    // The next clip starts where the trimmed one now ends, or is gone when it was covered whole.
+    match s.find_clip(ids[1]) {
+        Some((_, b)) => assert_eq!(b.start, end),
+        None => assert!(end >= 3 * SEC),
+    }
 }
 
 #[test]

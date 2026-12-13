@@ -896,18 +896,46 @@ pub fn grid_delta(s: &Session, clip: &Clip, raw: Samples, relative: bool, moving
 
 /// Trim a clip's edges to `start` and/or `end` like the Trim tool, never past its file. In
 /// Shuffle mode the start stays put (the material slides under it) and later clips follow the
-/// change, up to a locked clip; otherwise a trim stops at the neighbouring clips.
+/// change, up to a locked clip. Otherwise an edge dragged over a neighbouring clip shortens that
+/// clip, or removes it when it ends up covered whole (see [`cover_neighbours`]); only a time- or
+/// edit-locked neighbour stops the trim.
 pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
     let (track, old_start, old_end) = s.find_clip(id).map(|(t, c)| (t, c.start, c.end()))?;
     let c = trimmed_clip(s, id, start, end, shuffle)?;
+    let tempo = s.tempo.clone();
+    let tc = TimeCtx { tempo: &tempo, sr: s.sample_rate };
     let pl = s.track_mut(track).and_then(|t| t.playlist_mut())?;
     *pl.clip_mut(id)? = c.clone();
-    pl.sort();
     if shuffle {
+        pl.sort();
         let moved = ripple(s, track, old_start.saturating_add(1), c.end().saturating_sub(old_end));
         follow_automation(s, track, old_end, moved);
+    } else {
+        cover_neighbours(&mut pl.clips, &c, (old_start, old_end), tc);
+        pl.sort();
     }
     Some(c)
+}
+
+/// The neighbours of `c`, trimmed from `old` (its start and end before the trim) to its new
+/// edges, that it now covers lose what it covers: a later clip starting inside the newly covered
+/// span starts at `c`'s new end, an earlier clip reaching into it ends at `c`'s new start, and a
+/// clip inside it goes. A crossfade partner is treated the same way, so its overlap with `c` goes
+/// with it. Time- and edit-locked clips are left alone ([`trimmed_clip`] stops at them).
+fn cover_neighbours(clips: &mut Vec<Clip>, c: &Clip, (old_start, old_end): (Samples, Samples), tc: TimeCtx<'_>) {
+    let (start, end) = (c.start, c.end());
+    let later = |n: &Clip| end > old_end && n.start > old_start && n.start < end;
+    let earlier = |n: &Clip| start < old_start && n.start < old_start && n.end() > start;
+    clips.retain(|n| n.id == c.id || locked(n) || !((later(n) && n.end() <= end) || (earlier(n) && n.start >= start)));
+    for n in clips.iter_mut().filter(|n| n.id != c.id && !locked(n)) {
+        if later(n) {
+            let old = n.start;
+            n.trim_start_to(end);
+            rebase_midi_start(n, old, tc);
+        } else if earlier(n) {
+            n.trim_end_to(start);
+        }
+    }
 }
 
 /// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
@@ -920,7 +948,8 @@ pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option
         lo = old.start.saturating_sub(room);
         hi = old.end().saturating_add(room);
     } else {
-        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id);
+        // Unlocked neighbours give way (see `cover_neighbours`); a locked one stops the edge.
+        let others = s.track(track).map(|t| t.clips()).unwrap_or_default().iter().filter(|c| c.id != id && locked(c));
         if let Some(prev) = others.clone().filter(|c| c.start < old.start).map(Clip::end).max() {
             lo = lo.max(prev.min(old.start));
         }
