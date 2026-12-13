@@ -395,6 +395,8 @@ impl Bounce {
         normalize: bool,
         fold_stereo: bool,
     ) -> Result<Bounce> {
+        // With the Conductor off, the bounce plays at the manual tempo, as playback does.
+        let s = soundcraft_mix::conducted(&s).map(Arc::new).unwrap_or(s);
         if r.len() > s.sample_rate.samples(MAX_BOUNCE_SECS) {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
         }

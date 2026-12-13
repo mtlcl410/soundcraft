@@ -648,7 +648,7 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         let s = app.engine.session();
         let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
         let m = s.tempo.meter_at_tick(tick);
-        (s.tempo.tempo_at_tick(tick), format!("{}/{}", m.numerator, m.denominator), s.edit.countoff, s.edit.click, s.edit.countoff_bars)
+        (shown_tempo(s, tick), format!("{}/{}", m.numerator, m.denominator), s.edit.countoff, s.edit.click, s.edit.countoff_bars)
     };
     let (r, _) = ui.allocate_exact_size(vec2(150.0, 64.0), Sense::hover());
     ui.painter().rect(r, CornerRadius::same(4), t.counter_bg, Stroke::new(1.0, t.counter_border), StrokeKind::Inside);
@@ -700,20 +700,41 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
     }
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, t.counter_border);
     let mut value = bpm;
-    let resp = c
-        .add_sized(rect.size(), egui::DragValue::new(&mut value).speed(0.1).range(5.0..=1000.0).fixed_decimals(4))
-        .accessible_name(crate::localization::text("Tempo (BPM)"));
+    let command = c.input(|i| i.modifiers.command);
+    let resp = c.add_sized(rect.size(), tempo_drag(&mut value, command)).accessible_name(crate::localization::text("Tempo (BPM)"));
     if resp.changed() {
-        let s = app.engine.session();
-        let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
-        let event = s.tempo.tempos().iter().rev().find(|e| e.tick <= tick).map_or(0, |e| e.tick);
-        let at = s.tempo.tick_to_samples(event, s.sample_rate);
-        let _ = app.engine.execute_merged("event.tempo", &json!({"bpm": value, "at": at}), "toolbar_tempo");
+        set_shown_tempo(app, value);
     }
     if resp.drag_stopped() || resp.lost_focus() {
         app.engine.end_merge();
     }
     resp.on_hover_text(crate::localization::text("Drag to change the tempo (Shift: fine steps), or click to type it"));
+}
+
+/// The tempo the tempo fields show at `tick`: the manual tempo while the Conductor is off, else
+/// the tempo map's.
+pub(crate) fn shown_tempo(s: &Session, tick: i64) -> f64 {
+    if soundcraft_mix::conductor(s) { s.tempo.tempo_at_tick(tick) } else { soundcraft_mix::manual_tempo_bpm(s) }
+}
+
+/// A tempo field's drag value: 0.1 bpm per point, 0.01 with Command (Control off macOS) held for
+/// fine steps; Shift gives fine steps too.
+pub(crate) fn tempo_drag(value: &mut f64, command: bool) -> egui::DragValue<'_> {
+    egui::DragValue::new(value).range(5.0..=1000.0).fixed_decimals(4).speed(if command { 0.01 } else { 0.1 })
+}
+
+/// Sets the tempo a tempo field shows: the manual tempo while the Conductor is off, else the
+/// tempo event in effect at the play position (one undo step per drag).
+pub(crate) fn set_shown_tempo(app: &mut SoundApp, value: f64) {
+    if !soundcraft_mix::conductor(app.engine.session()) {
+        let _ = app.run("options.manual_tempo", json!({"bpm": value}));
+        return;
+    }
+    let s = app.engine.session();
+    let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
+    let event = s.tempo.tempos().iter().rev().find(|e| e.tick <= tick).map_or(0, |e| e.tick);
+    let at = s.tempo.tick_to_samples(event, s.sample_rate);
+    let _ = app.engine.execute_merged("event.tempo", &json!({"bpm": value, "at": at}), "toolbar_tempo");
 }
 
 /// Draws the compact stereo main-output meter.

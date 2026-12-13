@@ -77,9 +77,10 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             }
             if flags.contains("view.transport.midi_controls") || expanded {
-                let (click, countoff, merge, loop_rec, prepost) = {
-                    let e = &app.engine.session().edit;
-                    (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
+                let (click, countoff, merge, loop_rec, prepost, conductor) = {
+                    let s = app.engine.session();
+                    let e = &s.edit;
+                    (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll, soundcraft_mix::conductor(s))
                 };
                 ui.horizontal(|ui| {
                     for (label, on, cmd) in [
@@ -93,15 +94,34 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                             let _ = app.run(cmd, json!({}));
                         }
                     }
+                    // Lit: playback follows the tempo map. Unlit: the manual tempo.
+                    let resp = ui.selectable_label(conductor, crate::localization::text("Conductor")).on_hover_text(crate::localization::text(
+                        "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field",
+                    ));
+                    if resp.clicked() {
+                        let _ = app.run("options.conductor", json!({}));
+                    }
                 });
-                let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
-                let bpm = app.engine.session().tempo.tempo_at_tick(tick);
-                let m = app.engine.session().tempo.meter_at_tick(tick);
-                ui.label(
-                    egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
-                        .font(mono(12.0))
-                        .color(t.counter_text),
-                );
+                let (bpm, m) = {
+                    let s = app.engine.session();
+                    let tick = s.tempo.samples_to_ticks(app.position(), s.sample_rate);
+                    (crate::toolbar::shown_tempo(s, tick), s.tempo.meter_at_tick(tick))
+                };
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("♩ =").font(mono(12.0)).color(t.counter_text));
+                    let mut value = bpm;
+                    let command = ui.input(|i| i.modifiers.command);
+                    let resp = ui.add(crate::toolbar::tempo_drag(&mut value, command).custom_formatter(|v, _| format!("{v:.2}")));
+                    let resp = crate::widgets::named_text_field(resp, crate::localization::text("Tempo (BPM)"));
+                    if resp.changed() {
+                        crate::toolbar::set_shown_tempo(app, value);
+                    }
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        app.engine.end_merge();
+                    }
+                    resp.on_hover_text(crate::localization::text("Drag to change the tempo (Shift: fine steps), or click to type it"));
+                    ui.label(egui::RichText::new(format!("{}/{}", m.numerator, m.denominator)).font(mono(12.0)).color(t.counter_text));
+                });
             }
         });
     app.ui.show_transport = open;

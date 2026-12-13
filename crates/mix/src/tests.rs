@@ -2545,3 +2545,69 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// With the Conductor off, playback ignores the tempo map's changes and clicks quarter notes at
+/// the manual tempo (90 bpm: 32000 samples apart at 48 kHz) even though the map says 120 and 60;
+/// the meters stay. On, the session plays as it is.
+#[test]
+fn conductor_off_plays_the_click_at_the_manual_tempo() {
+    let mut s = Session::default();
+    s.edit.click = true;
+    s.tempo.set_tempo(4 * 960, 60.0).unwrap();
+    s.tempo.set_meter(8 * 960, 3, 4).unwrap();
+    assert!(conducted(&s).is_none(), "Conductor on by default: the tempo map plays");
+    s.edit.flags.insert(MANUAL_TEMPO_FLAG.into());
+    assert_eq!(manual_tempo_bpm(&s), 120.0, "no manual tempo yet: the tempo at the session start");
+    s.edit.values.insert(MANUAL_TEMPO_BPM.into(), 90.0);
+    let m = conducted(&s).unwrap();
+    assert_eq!(m.tempo.tempos().len(), 1);
+    assert_eq!(m.tempo.meters(), s.tempo.meters(), "the meters are kept");
+    assert_eq!(s.tempo.tempos().len(), 2, "the session's own tempo map is not touched");
+    let beat = 32_000usize;
+    let len = beat * 7;
+    let out = render_playback(&m, len, 512, false);
+    for b in 0..7usize {
+        let at = b * beat;
+        let on: f32 = out[0][at..at + 200].iter().map(|x| x.abs()).fold(0.0, f32::max);
+        let off: f32 = out[0][at + beat / 2..at + beat / 2 + 200].iter().map(|x| x.abs()).fold(0.0, f32::max);
+        assert!(on > 0.1, "beat {b} at {at} should click, peak {on}");
+        assert_eq!(off, 0.0, "between beats must stay silent");
+    }
+}
+
+/// With the Conductor off, MIDI notes play at the manual tempo: a note one quarter note into a
+/// clip starts 32000 samples in at 90 bpm, where the tempo map's 120 bpm puts it at 24000.
+#[test]
+fn conductor_off_plays_midi_at_the_manual_tempo() {
+    let mut s = synth_session(0.0);
+    let tr = s.tracks.iter_mut().find(|t| t.kind == TrackKind::Instrument).unwrap();
+    let clip = &mut tr.playlist_mut().unwrap().clips[0];
+    clip.length = 96_000;
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut clip.content {
+        sequence.notes[0].start = 960;
+    }
+    let first_sound = |s: &Session| render_playback(s, 48_000, 512, false)[0].iter().position(|x| x.abs() > 1e-4).unwrap_or(usize::MAX);
+    let mapped = first_sound(&s);
+    assert!((24_000..24_600).contains(&mapped), "tempo map: {mapped}");
+    s.edit.flags.insert(MANUAL_TEMPO_FLAG.into());
+    s.edit.values.insert(MANUAL_TEMPO_BPM.into(), 90.0);
+    let manual = first_sound(&conducted(&s).unwrap());
+    assert!((32_000..32_600).contains(&manual), "manual tempo: {manual}");
+}
+
+/// A bounce (offline render) with the Conductor off plays at the manual tempo too.
+#[test]
+fn conductor_off_reaches_offline_renders() {
+    let mut s = synth_session(0.0);
+    let tr = s.tracks.iter_mut().find(|t| t.kind == TrackKind::Instrument).unwrap();
+    let clip = &mut tr.playlist_mut().unwrap().clips[0];
+    clip.length = 96_000;
+    if let soundcraft_model::ClipContent::Midi { sequence } = &mut clip.content {
+        sequence.notes[0].start = 960;
+    }
+    s.edit.flags.insert(MANUAL_TEMPO_FLAG.into());
+    s.edit.values.insert(MANUAL_TEMPO_BPM.into(), 90.0);
+    let out = render_range(&s, Range::new(0, 48_000), 512);
+    let first = out[0].iter().position(|x| x.abs() > 1e-4).unwrap_or(usize::MAX);
+    assert!((32_000..32_600).contains(&first), "{first}");
+}

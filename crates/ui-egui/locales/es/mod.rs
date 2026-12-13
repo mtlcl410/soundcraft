@@ -950,6 +950,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Double-click to import audio/MIDI at the insertion point or open a session." => {
             "Haz doble clic para importar audio/MIDI en el punto de inserción o abrir una sesión."
         }
+        "Conductor" => "Director",
+        "Lit: playback follows the tempo ruler. Unlit: Manual Tempo, set in the tempo field" => {
+            "Encendido: la reproducción sigue la regla de tempo. Apagado: tempo manual, ajustado en el campo de tempo"
+        }
         "Drag to change the tempo (Shift: fine steps), or click to type it" => {
             "Arrastra para cambiar el tempo (Mayús: pasos finos) o haz clic para escribirlo"
         }

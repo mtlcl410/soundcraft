@@ -469,6 +469,8 @@ impl Player {
     /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
     /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>) {
+        // With the Conductor off, the audio thread gets the session at the manual tempo.
+        let s = soundcraft_mix::conducted(&s).map(Arc::new).unwrap_or(s);
         let (instances, gone) = {
             let mut side = self.side();
             (side.prepare(&s), side.gone_tracks(&s))
