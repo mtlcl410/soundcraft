@@ -780,6 +780,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Punch Recording" => "穿插录音",
         "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection." => "穿插录音已关闭：播放中按录音不会穿插录入音频轨道。请打开“选项 › 穿插录音”，或从选区开始录音。",
         "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => "穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。",
+        "Punched out: {n} punch(es) in this pass, placed at Stop" => "已穿插结束：本遍共 {n} 次穿插，停止时放置",
         "Quad" => "四声道",
         "Quantize" => "量化",
         "Quantize strength" => "量化强度",

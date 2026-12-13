@@ -28,7 +28,7 @@ pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
-pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub use record::{Recording, Take, add_recording, live_span, place_recording, place_recording_in_pass, take_file_samples, take_part};
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
@@ -981,6 +981,12 @@ static DELIVER: std::sync::OnceLock<DeliverHook> = std::sync::OnceLock::new();
 /// Install the delivery hook (once, at start-up of the web app).
 pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
+}
+
+/// Deletes a take file the recording made and nothing refers to (a punch pass without a punch,
+/// say). Best effort: a file already gone, or one that can't be removed, is left as it is.
+pub(crate) fn remove_unused_take(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.

@@ -130,20 +130,27 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     let len = soundcraft_time::to_samples(take.first().map_or(0, Vec::len) as f64 * block_len);
     let sel = s.edit.selection;
     let (start, pass) = if s.edit.loop_record && !sel.is_empty() { (sel.start, Some(sel.len())) } else { (app.record_start, None) };
-    let Some((origin, span)) = soundcraft_engine::io::live_span(start, pass, app.punch, len) else { return };
-    let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
+    // A punch pass records in the background: only its punches are drawn, as they will be placed.
+    let ranges: Vec<Option<Range>> = match app.live_punches() {
+        Some(punches) => punches.into_iter().map(Some).collect(),
+        None => vec![app.punch],
+    };
     let t = Tokens::current();
     let (body, _, wave) = clip_colors([t.rec.r(), t.rec.g(), t.rec.b()], false);
-    painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
-    if track.view != "blocks" {
-        crate::waveform::draw_live(
-            crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl },
-            origin as f64,
-            block_len,
-            &take,
-            r,
-            wave,
-        );
+    for range in ranges {
+        let Some((origin, span)) = soundcraft_engine::io::live_span(start, pass, range, len) else { continue };
+        let r = Rect::from_min_max(pos2(x_of(s, tl, span.start), lane.min.y + 1.0), pos2(x_of(s, tl, span.end), lane.max.y - 1.0));
+        painter.rect(r, CornerRadius::same(2), body, Stroke::new(1.0, Color32::from_rgb(10, 10, 10)), StrokeKind::Inside);
+        if track.view != "blocks" {
+            crate::waveform::draw_live(
+                crate::waveform::Canvas { painter: &painter.with_clip_rect(r.intersect(lane)), s, tl },
+                origin as f64,
+                block_len,
+                &take,
+                r,
+                wave,
+            );
+        }
     }
 }
 

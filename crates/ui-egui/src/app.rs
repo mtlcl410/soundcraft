@@ -14,6 +14,7 @@ mod files;
 mod input;
 mod midi;
 mod playback;
+pub(crate) use playback::PunchPass;
 mod plugins;
 
 #[cfg(test)]
@@ -40,6 +41,7 @@ impl SoundApp {
             recorder: None,
             record_start: 0,
             punch: None,
+            punch_pass: None,
             recorder_failed: false,
             midi_inputs: None,
             midi_scan_at: 0.0,

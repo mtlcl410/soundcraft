@@ -22,6 +22,20 @@ const PUNCH_RECORDING_OFF: &str =
 const PUNCH_RECORDING_MIDI_ONLY: &str =
     "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.";
 
+/// A record pass with Options › Punch Recording on. The take files record from the start of the
+/// pass to Stop; each punch in and out only marks a range of them, and at Stop every punch becomes
+/// a clip cut from those files, all in one undo step.
+#[derive(Debug, Default)]
+pub(crate) struct PunchPass {
+    /// The punches made so far, as timeline ranges, in order.
+    pub(crate) punches: Vec<Range>,
+    /// Where the punch under way started.
+    pub(crate) open: Option<Samples>,
+    /// The undo history's serial right after this pass last placed clips: a later part of the
+    /// pass joins that step while nothing else has changed the history since.
+    joined: Option<u64>,
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -57,6 +71,57 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
         self.edit_layout.last_scroll = self.engine.session().edit.zoom.scroll;
         self.edit_layout.last_follow_to = None;
+        self.begin_punch_pass(from);
+    }
+
+    /// Starts a punch pass when playback starts from `from` with Options › Punch Recording on: the
+    /// record-enabled audio tracks record from here on in the background, so a punch made later
+    /// cuts its clip from this pass's file. Without an input to record from, the first punch arms
+    /// it instead. A loop played round has no single timeline position per sample of the file,
+    /// so it is not recorded in the background.
+    fn begin_punch_pass(&mut self, from: Samples) {
+        let quickpunch = self.engine.session().edit.quickpunch;
+        if !quickpunch || self.engine.transport.recording || self.take_plan.is_some() || self.punch_pass.is_some() || self.play_loop.is_some() {
+            return;
+        }
+        self.punch_pass = Some(PunchPass::default());
+        self.engine.transport.punch_pass = true;
+        let audio = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        if !audio {
+            return;
+        }
+        self.ensure_input();
+        if let Ok(takes) = self.arm_recorder() {
+            self.lost_shown = 0;
+            self.record_start = from;
+            self.punch = None;
+            self.plan_recording(takes, None);
+        }
+    }
+
+    /// The ranges of a punch pass's files that will be placed, as far as it went: its punches and
+    /// the one under way (to the end of the punch range, if any). `None` outside a punch pass.
+    pub(crate) fn live_punches(&self) -> Option<Vec<Range>> {
+        let pass = self.punch_pass.as_ref()?;
+        let open = pass.open.map(|from| Range::new(from, Samples::MAX));
+        let limit = |r: Range| match self.punch {
+            Some(p) => p.intersect(&r),
+            None => Some(r),
+        };
+        Some(pass.punches.iter().copied().chain(open).filter_map(limit).collect())
+    }
+
+    /// Whether a part of the punch pass placed now joins the undo step the pass made already.
+    fn joins_punch_pass(&self) -> bool {
+        self.punch_pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial())
+    }
+
+    /// Notes that the punch pass placed clips: what it places next joins this step.
+    fn punch_pass_placed(&mut self, placed: bool) {
+        let serial = self.engine.history_serial();
+        if let Some(p) = self.punch_pass.as_mut().filter(|_| placed) {
+            p.joined = Some(serial);
+        }
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -65,7 +130,7 @@ impl SoundApp {
             p.set_speed(1.0);
             p.stop();
         }
-        if self.engine.transport.recording {
+        if self.engine.transport.recording || self.punch_pass.is_some() {
             self.finish_recording();
         }
         self.sim = None;
@@ -130,6 +195,11 @@ impl SoundApp {
             return;
         }
         let audio_tracks = audio_tracks && !skipped_audio;
+        // A punch pass whose files already record: a punch only marks where it starts.
+        if self.is_playing() && self.punch_pass.is_some() && self.take_plan.is_some() {
+            self.punch_in();
+            return;
+        }
         if midi_tracks && self.midi_pass_pending() {
             self.ui.status = crate::localization::text(
                 "Cannot record: the audio engine has not finished the previous record pass yet (is the audio device running?)",
@@ -168,9 +238,13 @@ impl SoundApp {
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         if already_playing {
-            // Punch in on the fly at the current playhead.
+            // Punch in on the fly at the current playhead. In a punch pass, the files record on
+            // from here to Stop, and later punches mark ranges of them.
             self.record_start = self.position();
             self.punch = None;
+            if let Some(p) = &mut self.punch_pass {
+                p.open = Some(self.record_start);
+            }
             self.plan_recording(takes, None);
             if skipped_audio {
                 self.ui.status = crate::localization::text(PUNCH_RECORDING_MIDI_ONLY).into();
@@ -193,6 +267,12 @@ impl SoundApp {
             let from = (sel.start - pre).max(0);
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
+            // With Punch Recording on, a pass started in record is a punch pass punched in from
+            // its start (the punch range, when there is one, still bounds what is kept).
+            if e.quickpunch {
+                self.punch_pass = Some(PunchPass { open: Some(if sel.is_empty() { from } else { sel.start }), ..PunchPass::default() });
+                self.engine.transport.punch_pass = true;
+            }
             let end = (!sel.is_empty()).then_some(sel.end + post);
             self.start_play(from, end, None);
             self.plan_recording(takes, None);
@@ -203,7 +283,8 @@ impl SoundApp {
     /// autosave that plan with the session.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
-        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes });
+        let punches = self.punch_pass.as_ref().map(|p| p.punches.clone());
+        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes, punches });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -260,11 +341,74 @@ impl SoundApp {
         Ok(dir)
     }
 
-    /// Ends recording, clears the punch state and places the recorded takes
-    /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
+    /// Punches in on a punch pass whose files already record: the tracks switch to their input
+    /// and the punch starts here. Nothing is armed again.
+    fn punch_in(&mut self) {
+        self.begin_midi_take();
+        if let Some(p) = &self.player {
+            p.set_recording(true);
+        }
+        self.engine.transport.recording = true;
+        let at = self.position();
+        if let Some(p) = &mut self.punch_pass {
+            p.open = Some(at);
+        }
+    }
+
+    /// Punches out of a punch pass while it plays on: the punch under way ends here and its MIDI
+    /// is placed (joining the pass's undo step); the audio files record on until Stop, which
+    /// places a clip for every punch.
+    fn punch_out(&mut self) {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
+        if let Some(p) = &self.player {
+            match midi_pass {
+                Some(pass) => p.end_recording(pass),
+                None => p.set_recording(false),
+            }
+        }
+        let midi_confirmed = self.await_midi_capture(midi_pass);
+        let engine_at = self.player.as_ref().map(|p| p.position());
+        let at = super::midi::pass_stop(engine_at, self.engine.transport.position);
+        let Some(from) = self.punch_pass.as_mut().and_then(|p| p.open.take()) else { return };
+        let punch = Range::new(from, at.max(from));
+        if let Some(p) = &mut self.punch_pass {
+            p.punches.push(punch);
+        }
+        let punches = self.punch_pass.as_ref().map(|p| p.punches.clone());
+        if let Some(plan) = &mut self.take_plan {
+            plan.punches = punches;
+            if let Some(root) = self.autosave_dir.clone() {
+                self.queue_autosave(root);
+            }
+        }
+        let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
+        let limit = self.punch.and_then(|p| p.intersect(&punch)).unwrap_or(punch);
+        let (midi_range, midi_kind) = super::midi::midi_take_span(None, Some(limit), from, at, self.midi_pass_stopped_at(midi_pass));
+        let joins = self.joins_punch_pass();
+        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, joins, midi_confirmed, midi_kind);
+        self.punch_pass_placed(midi_clips > 0);
+        let n = self.punch_pass.as_ref().map_or(0, |p| p.punches.len());
+        self.ui.status = crate::localized_format!("Punched out: {n} punch(es) in this pass, placed at Stop", n = n);
+        if let Some(p) = midi_problem {
+            self.ui.status = format!("{} ({p})", self.ui.status);
+        }
+    }
+
+    /// Ends recording, clears the punch state and places the recorded takes
+    /// (from the recorder or the take plan when the recorder is already gone). A punch pass ends
+    /// here too: the punch under way closes at the stop, and each punch of the pass becomes a clip.
+    fn finish_recording(&mut self) {
+        let was_recording = std::mem::replace(&mut self.engine.transport.recording, false);
+        let mut pass = self.punch_pass.take();
+        self.engine.transport.punch_pass = false;
+        if !was_recording && self.take_plan.is_none() {
+            // A punch pass with nothing recording in the background, stopped between punches:
+            // whatever its punches recorded is placed already.
+            return;
+        }
+        // Stopped between two punches: no MIDI pass is under way, so there is no MIDI to place.
+        let midi_pass = if was_recording { self.end_midi_pass() } else { None };
         if let Some(p) = &self.player {
             match midi_pass {
                 Some(pass) => p.end_recording(pass),
@@ -290,14 +434,26 @@ impl SoundApp {
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
         let tracks = takes.len().max(1);
-        let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
+        let mut plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
             punch: self.punch,
             rate: 0,
             takes: Vec::new(),
+            punches: None,
         });
-        let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        // The punch under way ends at the stop; the MIDI of the pass covers that punch only.
+        let open = pass.as_mut().and_then(|p| p.open.take());
+        let midi_from = open.unwrap_or(self.record_start);
+        if let Some(p) = &mut pass {
+            if let Some(from) = open {
+                p.punches.push(Range::new(from, stopped_at.max(from)));
+            }
+            plan.punches = Some(p.punches.clone());
+        }
+        let joins = pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial());
+        let ids = soundcraft_engine::io::place_recording_in_pass(&mut self.engine, &plan, takes, joins);
+        let punches = plan.punches.as_ref().map(Vec::len);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -307,14 +463,27 @@ impl SoundApp {
             Some(len) => Some(Range::new(plan.start, plan.start.saturating_add(len))),
             None => self.play_loop,
         };
+        let midi_punch = match (open, plan.punch) {
+            (Some(from), Some(limit)) => limit.intersect(&Range::new(from, stopped_at.max(from))).or(Some(limit)),
+            (Some(from), None) => Some(Range::new(from, stopped_at.max(from))),
+            (None, limit) => limit,
+        };
         // A loop pass stopped somewhere inside the loop: where, the audio engine said with its
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
-        let (midi_range, midi_kind) =
-            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
-        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
-        self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
+        let (midi_clips, midi_problem) = if was_recording {
+            let (midi_range, midi_kind) =
+                super::midi::midi_take_span(midi_loop, midi_punch, midi_from, stopped_at, self.midi_pass_stopped_at(midi_pass));
+            self.finish_midi_take(midi_range, joins || !ids.is_empty(), midi_confirmed, midi_kind)
+        } else {
+            (0, None)
+        };
+        // A punch pass played through without a punch: nothing to say, nothing is left behind.
+        let unpunched = punches == Some(0) && midi_clips == 0;
+        self.ui.status = if unpunched {
+            std::mem::take(&mut self.ui.status)
+        } else if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
@@ -440,6 +609,71 @@ impl SoundApp {
         }
     }
 
+    /// Play on from `at` (from where playback is, or a start when stopped).
+    fn play_from_request(&mut self, at: Samples) {
+        let new_pass = self.is_playing() && self.punch_pass.is_some();
+        if new_pass {
+            self.finish_recording();
+        }
+        if self.is_playing() {
+            // Playing on from `at` drops the end and loop of the earlier selection.
+            if let Some(p) = &self.player {
+                p.play(at, None, None);
+            }
+            if let Some(sim) = &mut self.sim {
+                *sim = (at, None, None);
+            }
+            self.play_loop = None;
+            self.last_write_at = i64::MIN;
+            self.engine.transport.position = at;
+            if new_pass {
+                self.begin_punch_pass(at);
+            }
+        } else {
+            self.start_play(at, None, None);
+        }
+    }
+
+    /// The Record button: punch in or out while playing, stop when recording without playing,
+    /// otherwise start recording.
+    fn record_request(&mut self) {
+        if self.engine.transport.recording {
+            // Punching out ends the take; while playing, the transport keeps
+            // running, like QuickPunch. `finish_recording` places the take
+            // without touching playback.
+            if self.is_playing() {
+                // In a punch pass the files record on: only the punch ends.
+                if self.punch_pass.is_some() { self.punch_out() } else { self.finish_recording() }
+            } else {
+                self.stop_play();
+            }
+        } else {
+            self.start_recording();
+        }
+    }
+
+    /// Move the playhead to `at`, while playing too.
+    fn locate_request(&mut self, at: Samples) {
+        // A punch pass maps its files onto the timeline from where it started: a
+        // locate while it plays ends it (placing its punches) and starts the next.
+        let new_pass = self.is_playing() && self.punch_pass.is_some();
+        if new_pass {
+            self.finish_recording();
+        }
+        if self.is_playing() {
+            if let Some(p) = &self.player {
+                p.locate(at);
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        self.engine.transport.position = at;
+        if new_pass {
+            self.begin_punch_pass(at);
+        }
+    }
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -458,6 +692,7 @@ impl SoundApp {
                     self.recorder = None;
                     self.recorder_failed = false;
                     self.punch = None;
+                    self.punch_pass = None;
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
@@ -471,22 +706,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayFrom(at) => {
-                    if self.is_playing() {
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            p.play(at, None, None);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            *sim = (at, None, None);
-                        }
-                        self.play_loop = None;
-                        self.last_write_at = i64::MIN;
-                        self.engine.transport.position = at;
-                    } else {
-                        self.start_play(at, None, None);
-                    }
-                }
+                TransportRequest::PlayFrom(at) => self.play_from_request(at),
                 TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
@@ -495,32 +715,8 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::Record => {
-                    if self.engine.transport.recording {
-                        // Punching out ends the take; while playing, the transport keeps
-                        // running, like QuickPunch. `finish_recording` places the take
-                        // without touching playback.
-                        if self.is_playing() {
-                            self.finish_recording();
-                        } else {
-                            self.stop_play();
-                        }
-                    } else {
-                        self.start_recording();
-                    }
-                }
-                TransportRequest::Locate(at) => {
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
-                    }
-                    self.engine.transport.position = at;
-                }
+                TransportRequest::Record => self.record_request(),
+                TransportRequest::Locate(at) => self.locate_request(at),
                 TransportRequest::PlaySelection => {
                     let sel = self.engine.session().edit.selection;
                     self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
@@ -629,6 +825,7 @@ mod tests {
             punch: app.punch,
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            punches: None,
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -735,5 +932,91 @@ mod tests {
         assert!(app.engine.transport.recording);
         assert!(app.take_plan.as_ref().is_some_and(|p| p.takes.is_empty()), "no audio take is armed");
         assert!(app.ui.status.contains("only the MIDI tracks"), "{}", app.ui.status);
+    }
+
+    /// A session with one record-enabled mono track, Punch Recording on, playing from 0 with its
+    /// take file recording in the background (a written file stands in for the recorder, which a
+    /// headless app has none of). Returns the app, the track and the take file.
+    fn punch_pass_playing(name: &str) -> (SoundApp, TrackId, std::path::PathBuf) {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+        app.run("options.quickpunch", json!({"value": true})).unwrap();
+        let take = std::env::temp_dir().join(format!("soundcraft-{name}-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 240_000]] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.start_play(0, None, None);
+        assert!(app.punch_pass.is_some(), "playing with Punch Recording on starts a punch pass");
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            punches: Some(Vec::new()),
+        });
+        (app, track, take)
+    }
+
+    /// Presses Record with the playhead at `at`.
+    fn record_at(app: &mut SoundApp, at: Samples) {
+        app.engine.transport.position = at;
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+    }
+
+    /// With Punch Recording on, a pass records one file per track from play start to Stop; two
+    /// punches during it become two clips cut from that file at the punches (so they can be trimmed
+    /// open into what was recorded around them), and one Undo takes both away.
+    #[test]
+    fn a_punch_pass_places_a_clip_per_punch_from_one_file_and_undoes_in_one_step() {
+        let (mut app, track, take) = punch_pass_playing("punch-pass");
+        let punches = [Range::new(48_000, 96_000), Range::new(144_000, 192_000)];
+        for p in punches {
+            record_at(&mut app, p.start);
+            assert!(app.engine.transport.recording, "punched in at {}", p.start);
+            record_at(&mut app, p.end);
+            assert!(!app.engine.transport.recording && app.is_playing(), "punched out at {}, playing on", p.end);
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "the punches are placed at Stop");
+            assert!(app.engine.blocked_while_recording("session.open"), "the pass's file still records between punches");
+        }
+        let history = app.engine.undo_history().len();
+        app.engine.transport.position = 230_000;
+        app.stop_play();
+        assert!(!app.engine.transport.punch_pass, "Stop ends the pass");
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(clips.len(), punches.len(), "one clip per punch");
+        for (clip, p) in clips.iter().zip(punches) {
+            assert_eq!((clip.start, clip.end()), (p.start, p.end), "{}", clip.name);
+            assert_eq!(clip.source_offset(), p.start, "{} points into the pass file at its punch", clip.name);
+            assert_eq!(clip.source(), clips[0].source(), "one file for the pass");
+        }
+        assert_eq!(app.engine.undo_history().len(), history + 1, "one undo step for the pass");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "one Undo removes every punch");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// Stopping while punched in ends the last punch at the stop; a pass played through without a
+    /// punch places nothing and leaves no file behind.
+    #[test]
+    fn a_punch_pass_ends_its_last_punch_at_stop_and_one_without_punches_leaves_no_file() {
+        let (mut app, track, take) = punch_pass_playing("punch-pass-stop");
+        record_at(&mut app, 48_000);
+        app.engine.transport.position = 120_000;
+        app.stop_play();
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), vec![(48_000, 120_000)]);
+        let _ = std::fs::remove_file(&take);
+
+        let (mut app, track, take) = punch_pass_playing("punch-pass-none");
+        let status = app.ui.status.clone();
+        app.engine.transport.position = 120_000;
+        app.stop_play();
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
+        assert!(!take.exists(), "a pass without a punch leaves no file");
+        assert_eq!(app.ui.status, status, "playing through says nothing");
     }
 }

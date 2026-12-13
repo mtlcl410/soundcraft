@@ -2034,6 +2034,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too." => {
             "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
         }
+        "Punched out: {n} punch(es) in this pass, placed at Stop" => "Punch encerrado: {n} punch(es) nesta passagem, colocados ao parar",
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

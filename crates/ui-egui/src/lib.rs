@@ -316,6 +316,9 @@ pub struct SoundApp {
     record_start: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
+    /// The punch pass under way with Options › Punch Recording on: its take files record from the
+    /// start of playback to Stop, and each punch only marks a range of them.
+    punch_pass: Option<app::PunchPass>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,

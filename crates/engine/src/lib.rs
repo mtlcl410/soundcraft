@@ -106,6 +106,9 @@ pub struct TransportStatus {
     pub playing: bool,
     pub recording: bool,
     pub position: Samples,
+    /// A punch pass is under way (Options › Punch Recording): its take files record between the
+    /// punches too, while `recording` is off.
+    pub punch_pass: bool,
 }
 
 /// Clipboard contents: per-track clip copies relative to the copied range start.
@@ -205,6 +208,9 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// Counts the changes of the undo history (a step made, undone, redone or the history
+    /// cleared), so a caller can tell nothing changed it since it last looked.
+    history_serial: u64,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -241,6 +247,7 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            history_serial: 0,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -309,6 +316,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        self.history_serial = self.history_serial.wrapping_add(1);
         self.last_selection = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
@@ -345,6 +353,11 @@ impl Engine {
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|h| h.label.as_str())
     }
+    /// Changes whenever the undo history does (a step made, undone, redone or the history
+    /// cleared): while it reads the same, the last step is still the one it was.
+    pub fn history_serial(&self) -> u64 {
+        self.history_serial
+    }
     pub fn undo_history(&self) -> Vec<String> {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
@@ -362,6 +375,7 @@ impl Engine {
     /// Restore the previous document while retaining current edit mode and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
+        self.history_serial = self.history_serial.wrapping_add(1);
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
@@ -374,6 +388,7 @@ impl Engine {
     /// Restore the next document while retaining current edit mode and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
+        self.history_serial = self.history_serial.wrapping_add(1);
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
@@ -422,6 +437,7 @@ impl Engine {
             return;
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
+        self.history_serial = self.history_serial.wrapping_add(1);
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -432,7 +448,8 @@ impl Engine {
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
     /// session or quit under it.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        self.transport.recording && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit")
+        (self.transport.recording || self.transport.punch_pass)
+            && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit")
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
