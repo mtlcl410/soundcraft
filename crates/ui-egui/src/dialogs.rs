@@ -1019,11 +1019,11 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
     app.run(cmd, params)
 }
 
-/// Cancel/OK row; returns true when OK was pressed (or Enter).
 /// The labels of the MIDI Input Filter's message kinds, in the order of
 /// [`soundcraft_engine::io::MIDI_FILTER_KINDS`].
-const MIDI_FILTER_LABELS: [&str; 8] =
-    ["Notes", "Pitch Bend", "Mono Aftertouch", "Poly Aftertouch", "Program Changes", "All Controllers", "System Exclusive", "Realtime Events"];
+/// Controllers have no check of their own: the eight controller rows choose them.
+const MIDI_FILTER_LABELS: [&str; 7] =
+    ["Notes", "Pitch Bend", "Mono Aftertouch", "Poly Aftertouch", "Program Changes", "System Exclusive", "Realtime Events"];
 
 /// The MIDI Input Filter dialog's controls: what to record, the message kinds, and the controller rows.
 fn midi_input_filter_ui(ui: &mut egui::Ui, f: &mut soundcraft_engine::io::MidiInputFilter) {
@@ -1090,6 +1090,7 @@ fn midi_input_filter_params(f: &soundcraft_engine::io::MidiInputFilter) -> Value
     json!({"mode": f.mode.id(), "kinds": kinds, "controllers": f.controllers})
 }
 
+/// Cancel/OK row; returns true when OK was pressed (or Enter).
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }

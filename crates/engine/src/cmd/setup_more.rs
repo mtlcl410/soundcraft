@@ -119,7 +119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "MIDI Input Filter...",
             ["Setup", "MIDI"],
             None,
-            "{mode?: all|only|except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], controllers?: [up to 8 controller numbers 0..=127 or null], filter?: [kinds], allow?: [kinds]} — what record passes keep: everything (all), only the checked kinds and controllers (only), or everything except them (except). `kinds` replaces the checked kinds (cc: every controller); `controllers` replaces the 8 controller rows. `filter` keeps kinds out of recordings and `allow` lets them in, whatever the mode. Playing through tracks is not filtered. Replies {mode, kinds, controllers, filtered}",
+            "{mode?: all|only|except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|sysex|realtime], controllers?: [up to 8 controller numbers 0..=127 or null], filter?: [kinds], allow?: [kinds]} — what record passes keep: everything (all), only the checked kinds and controllers (only), or everything except them (except). `kinds` replaces the checked kinds; `controllers` replaces the 8 controller rows, which alone choose controllers (there is no kind for every controller). `filter` keeps kinds out of recordings and `allow` lets them in, whatever the mode. Playing through tracks is not filtered. Replies {mode, kinds, controllers, filtered}",
             always,
             midi_filter
         ),
@@ -458,9 +458,17 @@ fn kinds(p: &Value, key: &str) -> Vec<&'static str> {
         .unwrap_or_default()
 }
 
+/// Whether the filter's `key` list names `cc`: controllers are chosen by the controller rows.
+fn names_every_controller(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(Value::as_array).is_some_and(|a| a.iter().any(|k| k.as_str() == Some("cc")))
+}
+
 fn midi_filter(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.midi_input_filter";
     let mut f = MidiInputFilter::of(e.session());
+    if ["kinds", "filter", "allow"].iter().any(|k| names_every_controller(p, k)) {
+        return Err(bad(id, "there is no kind for every controller: choose controllers with `controllers`"));
+    }
     if let Some(m) = p.get("mode").filter(|m| !m.is_null()) {
         f.mode = m.as_str().and_then(MidiFilterMode::parse).ok_or_else(|| bad(id, "`mode` is all, only or except"))?;
     }

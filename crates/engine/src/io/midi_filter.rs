@@ -9,15 +9,17 @@
 //!   messages, or everything except them. A session saved before there were modes has none; it
 //!   reads as "except" when a kind is checked (what the checked kinds meant then) and as "all"
 //!   otherwise.
-//! - `midi.filter.<kind>` (flags): the checked message kinds ([`MIDI_FILTER_KINDS`]). `cc` stands
-//!   for every controller.
+//! - `midi.filter.<kind>` (flags): the checked message kinds ([`MIDI_FILTER_KINDS`]).
 //! - `midi.filter.cc.<1..=8>` (values): up to eight controller rows, each a controller number
-//!   (0–127). A controller in one of the rows counts as checked whether or not `cc` is.
+//!   (0–127). Controllers are chosen by these rows only: there is no check for every controller,
+//!   so a controller counts as checked exactly when its number is in a row. (A `midi.filter.cc`
+//!   flag that an older build could store is not read.)
 
 use soundcraft_model::{EditState, Session};
 
 /// The message kinds the filter tells apart, as commands and the session name them.
-pub const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
+/// Controllers are not among them: the controller rows choose those.
+pub const MIDI_FILTER_KINDS: [&str; 7] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "sysex", "realtime"];
 
 /// How many controller rows the filter has.
 pub const MIDI_FILTER_CONTROLLER_ROWS: usize = 8;
@@ -67,18 +69,19 @@ pub fn kind_index(kind: &str) -> Option<usize> {
     MIDI_FILTER_KINDS.iter().position(|k| *k == kind)
 }
 
-/// The kind of a MIDI message by its status byte (see [`MIDI_FILTER_KINDS`]).
-pub fn message_kind(status: u8) -> usize {
-    match status & 0xF0 {
+/// The kind of a MIDI message by its status byte (see [`MIDI_FILTER_KINDS`]); `None` for a
+/// controller, which the controller rows decide.
+pub fn message_kind(status: u8) -> Option<usize> {
+    Some(match status & 0xF0 {
         0x80 | 0x90 => 0,
         0xE0 => 1,
         0xD0 => 2,
         0xA0 => 3,
         0xC0 => 4,
-        0xB0 => 5,
-        _ if status == 0xF0 || status == 0xF7 => 6,
-        _ => 7,
-    }
+        0xB0 => return None,
+        _ if status == 0xF0 || status == 0xF7 => 5,
+        _ => 6,
+    })
 }
 
 fn kind_key(kind: &str) -> String {
@@ -132,11 +135,11 @@ impl MidiInputFilter {
     }
 
     pub fn checked(&self, kind: usize) -> bool {
-        kind < 8 && self.kinds & (1 << kind) != 0
+        kind < MIDI_FILTER_KINDS.len() && self.kinds & (1 << kind) != 0
     }
 
     pub fn set_checked(&mut self, kind: usize, on: bool) {
-        if kind < 8 {
+        if kind < MIDI_FILTER_KINDS.len() {
             if on {
                 self.kinds |= 1 << kind;
             } else {
@@ -146,10 +149,12 @@ impl MidiInputFilter {
     }
 
     /// Whether the message with `status` and first data byte `data1` is one of the checked ones.
-    /// A controller is when every controller is checked or its number is in a row.
+    /// A controller is when its number is in a row.
     fn matches(&self, status: u8, data1: u8) -> bool {
-        let kind = message_kind(status);
-        self.checked(kind) || (kind == 5 && self.controllers.contains(&Some(data1 & 0x7F)))
+        match message_kind(status) {
+            Some(kind) => self.checked(kind),
+            None => self.controllers.contains(&Some(data1 & 0x7F)),
+        }
     }
 
     /// Whether a record pass keeps the message with `status` and first data byte `data1`.
@@ -161,16 +166,15 @@ impl MidiInputFilter {
         }
     }
 
-    /// The kinds a record pass keeps out entirely, for the command's reply. A kind that the
-    /// controller rows let through in part (controllers) is not listed.
+    /// The kinds a record pass keeps out entirely, for the command's reply (controllers, which
+    /// the rows decide one by one, are not listed).
     pub fn filtered(&self) -> Vec<&'static str> {
-        let partly = |kind: usize| kind == 5 && self.controllers.iter().any(Option::is_some);
         MIDI_FILTER_KINDS
             .iter()
             .enumerate()
             .filter(|(i, _)| match self.mode {
                 MidiFilterMode::All => false,
-                MidiFilterMode::Only => !self.checked(*i) && !partly(*i),
+                MidiFilterMode::Only => !self.checked(*i),
                 MidiFilterMode::AllExcept => self.checked(*i),
             })
             .map(|(_, k)| *k)
@@ -194,8 +198,21 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_master_controller_check_the_rows_decide() {
+        assert!(kind_index("cc").is_none(), "controllers are chosen by the rows only");
+        // All Except with row 64: only the sustain pedal is kept out.
+        let f = filter(MidiFilterMode::AllExcept, &[], &[64]);
+        assert!(!f.records(0xB0, 64) && !f.records(0xB7, 64));
+        assert!(f.records(0xB0, 1) && f.records(0xB0, 7) && f.records(0x90, 60) && f.records(0xE0, 0));
+        // Only with row 1 and notes unchecked: only the mod wheel is recorded.
+        let f = filter(MidiFilterMode::Only, &[], &[1]);
+        assert!(f.records(0xB0, 1) && f.records(0xB3, 1));
+        assert!(!f.records(0xB0, 64) && !f.records(0x90, 60) && !f.records(0x80, 60) && !f.records(0xE0, 0));
+    }
+
+    #[test]
     fn all_records_everything_whatever_is_checked() {
-        let f = filter(MidiFilterMode::All, &["notes", "cc"], &[1]);
+        let f = filter(MidiFilterMode::All, &["notes"], &[1]);
         assert!(f.records(0x90, 60) && f.records(0xB0, 1) && f.records(0xE0, 0));
         assert!(f.filtered().is_empty());
     }
@@ -216,8 +233,6 @@ mod tests {
         assert!(!f.records(0xE0, 0) && !f.records(0xB0, 1) && !f.records(0xB5, 11));
         assert!(f.records(0x90, 60) && f.records(0xB0, 64) && f.records(0xC0, 3));
         assert_eq!(f.filtered(), ["pitch_bend"]);
-        let every = filter(MidiFilterMode::AllExcept, &["cc"], &[]);
-        assert!(!every.records(0xB0, 64) && !every.records(0xB0, 7), "cc stands for every controller");
     }
 
     #[test]

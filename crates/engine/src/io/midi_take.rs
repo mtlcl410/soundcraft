@@ -377,7 +377,7 @@ mod tests {
         // One undo step for the pass; the input filter keeps kinds out.
         e.run("edit.undo").unwrap();
         assert_eq!(e.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>(), 0);
-        e.execute("setup.midi_input_filter", &json!({"filter": ["pitch_bend", "cc"]})).unwrap();
+        e.execute("setup.midi_input_filter", &json!({"filter": ["pitch_bend"], "controllers": [64]})).unwrap();
         add_midi_recording(&mut e, range, &events, &devices, false);
         assert!(sequence(&e, all, range).ctrls.is_empty());
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
@@ -432,6 +432,10 @@ mod tests {
         e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "program"]})).unwrap();
         let r = e.execute("setup.midi_input_filter", &json!({"filter": ["program"], "allow": ["pitch_bend"]})).unwrap();
         assert_eq!(r["kinds"], json!(["notes", "pitch_bend"]));
+        // Controllers are chosen by the rows: there is no kind for every controller.
+        for key in ["kinds", "filter", "allow"] {
+            assert!(e.execute("setup.midi_input_filter", &json!({key: ["cc"]})).is_err(), "{key}: cc is refused");
+        }
     }
 
     #[test]
@@ -780,10 +784,13 @@ mod tests {
         ];
         let range = Range::new(0, 48_000);
         // What is left of (notes, poly pressure, controllers, programs, channel pressure, bends).
+        // `filter` keeps whole kinds out; controllers are kept out by row (here the mod wheel).
         let kept = |filter: &[&str]| {
             let mut e = Engine::default();
             let t = armed(&mut e, "Keys", "none");
-            e.execute("setup.midi_input_filter", &json!({"filter": filter})).unwrap();
+            let rows: Vec<u8> = filter.contains(&"cc").then_some(1).into_iter().collect();
+            let kinds: Vec<&str> = filter.iter().copied().filter(|k| *k != "cc").collect();
+            e.execute("setup.midi_input_filter", &json!({"mode": "except", "kinds": kinds, "controllers": rows})).unwrap();
             if add_midi_recording(&mut e, range, &events, &[], false).clips.is_empty() {
                 return [0; 6];
             }

@@ -60,3 +60,26 @@ fn the_dialog_opens_with_the_stored_filter_and_cancel_keeps_it() {
     let r = stored(&mut h);
     assert_eq!((r["mode"].clone(), r["kinds"].clone(), r["controllers"][1].clone()), (json!("except"), json!(["pitch_bend"]), json!(64)));
 }
+
+#[test]
+fn the_dialog_has_no_master_controller_check_only_the_rows() {
+    let mut h = filter_dialog(SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default()));
+    h.get_by_label("All Except").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("All Controllers").is_none(), "controllers are chosen by the eight rows");
+    assert!(h.query_by_label("Controller row 8").is_some());
+    // All Except with row 64: only the sustain pedal is kept out.
+    h.get_by_label("Controller row 1").click();
+    h.run_steps(2);
+    h.get_by_label("Controller row 1 controller number").click();
+    h.run_steps(2);
+    h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.event(egui::Event::Text("64".into()));
+    h.run_steps(1);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    let r = stored(&mut h);
+    assert_eq!((r["mode"].clone(), r["kinds"].clone(), r["controllers"][0].clone()), (json!("except"), json!([]), json!(64)));
+}

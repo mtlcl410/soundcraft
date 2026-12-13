@@ -95,9 +95,10 @@ order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** decides what a pass records: **All** messages, **Only** the
 checked ones, or **All Except** the checked ones. The checks are the message kinds (notes, pitch
-bend, mono and poly aftertouch, program changes, all controllers, system exclusive, realtime events)
-and up to eight controller rows, each a controller number (for example 64, the sustain pedal), so
-one controller can be kept or left out without the others. The filter is saved with the session and
+bend, mono and poly aftertouch, program changes, system exclusive, realtime events) and eight
+controller rows, each a check and a controller number (for example 64, the sustain pedal).
+Controllers are chosen by the rows only: All Except with row 64 keeps just the sustain pedal out,
+and Only with row 1 (notes unchecked) records just the mod wheel. The filter is saved with the session and
 acts on recordings only: what the keyboard plays through the tracks is not filtered. System
 messages are not recorded into clips yet, whatever the filter says.
 
