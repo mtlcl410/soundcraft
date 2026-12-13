@@ -81,8 +81,9 @@ otherwise the track was not sounding it (taking a track out of record ends the n
 does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it
 back within one screen refresh does not end its notes: the audio engine never heard the track out of record. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
 every part covers the loop, so the parts of one track are one clip with what each part recorded. Changing a recording track's MIDI input during the pass
-ends its take at that moment (the transport plays on); it records again once taken out of record
-and put back. Audio tracks keep their record enable and input until the pass stops: the R button
+does not end its take: the track stays in record and the same take goes on through the new input,
+so what is played on the new input from then on is recorded and what is played on the old one is
+not. A key held through the old input ends at the change unless the new input takes it too. Audio tracks keep their record enable and input until the pass stops: the R button
 and the input selector refuse the change. A track that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range.

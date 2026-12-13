@@ -427,8 +427,8 @@ pub struct SoundApp {
     /// The MIDI input each record-enabled track had when the current pass started, for the
     /// tracks that record it from the start to the end.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
-    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
-    /// out of record, or given another input.
+    /// The MIDI takes of the current pass that start, end or change input during it: a track put
+    /// in or taken out of record, or given another input.
     midi_take_changes: app::MidiTakeChanges,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,

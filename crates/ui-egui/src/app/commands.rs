@@ -42,7 +42,8 @@ impl SoundApp {
                 }
                 if self.engine.transport.recording && !id.starts_with("transport.") {
                     // A track put in or out of record (or given another input) during a pass:
-                    // its MIDI take starts or ends now, not at the next frame.
+                    // its MIDI take starts, ends or goes on through the new input now, not at
+                    // the next frame.
                     self.follow_midi_record_changes(false);
                 }
                 Ok(v)
