@@ -249,6 +249,8 @@ pub(crate) struct Block {
     pub(crate) pos: Samples,
     pub(crate) frames: usize,
     pub(crate) any_solo: bool,
+    /// The transport fade-in under way: where playback started and the fade's length.
+    pub(crate) fade: Option<(Samples, Samples)>,
 }
 
 fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
@@ -305,6 +307,28 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             }
         }
     }
+}
+
+/// The transport fade-in: clip audio rises linearly from silence at the play start to full level
+/// once the fade's length has passed. Live input is never faded.
+fn apply_transport_fade(strip: &mut Strip, blk: Block) {
+    let Some((from, len)) = blk.fade else { return };
+    if len <= 0 {
+        return;
+    }
+    for c in strip.buf.iter_mut() {
+        for (i, x) in c.iter_mut().take(blk.frames).enumerate() {
+            *x *= transport_fade_gain(blk.pos.saturating_add(i as i64), from, len);
+        }
+    }
+}
+
+/// The transport fade-in's gain at `at` for a fade of `len` samples starting at `from`.
+pub(crate) fn transport_fade_gain(at: Samples, from: Samples, len: Samples) -> f32 {
+    if len <= 0 || at >= from.saturating_add(len) {
+        return 1.0;
+    }
+    (at.saturating_sub(from).max(0) as f64 / len as f64) as f32
 }
 
 /// An aux or folder reads the bus its input is routed from.
@@ -495,7 +519,7 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
-    let Block { pos, frames, any_solo } = blk;
+    let Block { pos, frames, any_solo, .. } = blk;
     zero_buf(&mut strip.buf, frames);
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
@@ -507,7 +531,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
-        TrackKind::Audio => render_audio_clips(s, t, strip, blk),
+        TrackKind::Audio => {
+            render_audio_clips(s, t, strip, blk);
+            apply_transport_fade(strip, blk);
+        }
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
         }

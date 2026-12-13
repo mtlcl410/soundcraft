@@ -69,6 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.post_roll = v;
             Ok(json!({"post_roll": v}))
         }),
+        cmd!(noundo "options.transport_fade_in", "Transport Fade-in", [], None, "{value?: bool, seconds?: 0..4} — toggles when neither is given", always, transport_fade_in),
         cmd!(
             "setup.session",
             "Session",
@@ -88,6 +89,40 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({}))
         }),
     ]
+}
+
+/// The transport fade-in: `value` switches it on or off, `seconds` sets its length (0 to 4 s).
+/// With neither, it toggles.
+fn transport_fade_in(e: &mut Engine, p: &Value) -> Result<Value> {
+    use soundcraft_mix::{TRANSPORT_FADE_IN_FLAG, TRANSPORT_FADE_IN_MAX_SECONDS, TRANSPORT_FADE_IN_SECONDS, transport_fade_in_seconds};
+    let seconds = match p.get("seconds") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|s| s.is_finite() && (0.0..=TRANSPORT_FADE_IN_MAX_SECONDS).contains(s))
+                .ok_or_else(|| bad("options.transport_fade_in", "seconds must be a number from 0 to 4"))?,
+        ),
+    };
+    let value = match p.get("value") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad("options.transport_fade_in", "value must be true or false"))?),
+    };
+    let s = e.session_mut();
+    let on = s.edit.flags.contains(TRANSPORT_FADE_IN_FLAG);
+    let on = match (value, seconds) {
+        (Some(v), _) => v,
+        (None, Some(_)) => on,
+        (None, None) => !on,
+    };
+    if on {
+        s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    } else {
+        s.edit.flags.remove(TRANSPORT_FADE_IN_FLAG);
+    }
+    if let Some(sec) = seconds {
+        s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), sec);
+    }
+    Ok(json!({"value": on, "seconds": transport_fade_in_seconds(s)}))
 }
 
 fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
@@ -126,4 +161,30 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         s.name = n.to_string();
     }
     Ok(json!({"frame_rate": s.frame_rate.label(), "bit_depth": s.bit_depth, "sample_rate": s.sample_rate.hz()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use soundcraft_mix::transport_fade_in;
+
+    /// The transport fade-in is off with no length by default, so playback is unchanged; its
+    /// command sets the length, switches it on and off, and refuses a length past 4 s.
+    #[test]
+    fn transport_fade_in_sets_its_flag_and_length() {
+        let mut e = crate::demo::demo_engine();
+        assert_eq!(transport_fade_in(e.session()), 0, "off by default");
+        let r = e.execute("options.transport_fade_in", &json!({"seconds": 0.5})).unwrap();
+        assert_eq!(r, json!({"value": false, "seconds": 0.5}), "a length alone leaves it off");
+        assert_eq!(transport_fade_in(e.session()), 0);
+        let r = e.execute("options.transport_fade_in", &json!({})).unwrap();
+        assert_eq!(r["value"], json!(true));
+        assert_eq!(transport_fade_in(e.session()), e.session().sample_rate.samples(0.5));
+        e.execute("options.transport_fade_in", &json!({"value": false})).unwrap();
+        assert_eq!(transport_fade_in(e.session()), 0);
+        assert!(e.execute("options.transport_fade_in", &json!({"seconds": 4.5})).is_err());
+        assert!(e.execute("options.transport_fade_in", &json!({"seconds": -1})).is_err());
+        let back = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
+        assert_eq!(soundcraft_mix::transport_fade_in_seconds(&back), 0.5, "saved with the session");
+    }
 }

@@ -311,7 +311,7 @@ fn counters(app: &mut SoundApp, ui: &mut Ui) {
 
 /// A counter's time-format menu: picking a format runs `command` (`view.main_counter` or
 /// `view.sub_counter`) with it.
-fn format_menu(app: &mut SoundApp, resp: &egui::Response, current: TimeFormat, command: &str) {
+pub(crate) fn format_menu(app: &mut SoundApp, resp: &egui::Response, current: TimeFormat, command: &str) {
     egui::Popup::menu(resp).show(|ui| {
         for f in TimeFormat::ALL {
             if ui.selectable_label(current == f, crate::localization::text(f.label())).clicked() {

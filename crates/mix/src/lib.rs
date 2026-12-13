@@ -105,6 +105,24 @@ pub const MAIN_CHANNELS: usize = 2;
 /// Widest strip, bus or main mix (9.1.6 / 3rd-order Ambisonics). Wider formats are truncated.
 pub const MAX_CHANNELS: usize = 16;
 
+/// Session flag (`edit.flags`): the transport fade-in is on.
+pub const TRANSPORT_FADE_IN_FLAG: &str = "transport.fade_in";
+/// Session value (`edit.values`): the transport fade-in's length in seconds.
+pub const TRANSPORT_FADE_IN_SECONDS: &str = "transport.fade_in_seconds";
+/// Longest transport fade-in, in seconds.
+pub const TRANSPORT_FADE_IN_MAX_SECONDS: f64 = 4.0;
+
+/// The transport fade-in's length in seconds as the session stores it (0 to
+/// [`TRANSPORT_FADE_IN_MAX_SECONDS`]), whether or not it is switched on.
+pub fn transport_fade_in_seconds(s: &Session) -> f64 {
+    s.edit.values.get(TRANSPORT_FADE_IN_SECONDS).copied().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, TRANSPORT_FADE_IN_MAX_SECONDS)
+}
+
+/// The transport fade-in playback applies, in samples: zero when it is off.
+pub fn transport_fade_in(s: &Session) -> Samples {
+    if s.edit.flags.contains(TRANSPORT_FADE_IN_FLAG) { s.sample_rate.samples(transport_fade_in_seconds(s)) } else { 0 }
+}
+
 /// Number of channels of a session's main mix.
 pub fn main_channels(s: &Session) -> usize {
     s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
@@ -165,6 +183,9 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// Where the transport last started playing, while its fade-in is under way
+    /// (see [`MixEngine::start_transport_fade`]).
+    fade_from: Option<Samples>,
 }
 
 impl MixEngine {
@@ -199,7 +220,29 @@ impl MixEngine {
             adopt: HashMap::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            fade_from: None,
         }
+    }
+
+    /// The transport starts playing (or moves while playing) at `at`: clip audio fades in from
+    /// silence over the session's transport fade-in, when that is on. Live input is not faded,
+    /// so recorded audio never carries the fade. Offline renders never call this.
+    pub fn start_transport_fade(&mut self, at: Samples) {
+        self.fade_from = Some(at);
+    }
+
+    /// The fade-in under way for a block at `pos`, if any: (start, length).
+    fn transport_fade(&mut self, s: &Session, pos: Samples) -> Option<(Samples, Samples)> {
+        let from = self.fade_from?;
+        let len = transport_fade_in(s);
+        // Done, switched off, or the playback went back before its start (a loop wrap).
+        if self.monitor_only || len <= 0 || pos < from || pos >= from.saturating_add(len) {
+            if !self.monitor_only {
+                self.fade_from = None;
+            }
+            return None;
+        }
+        Some((from, len))
     }
 
     /// Realtime mode: third-party plugins are created by the host and handed over with
@@ -418,7 +461,8 @@ impl MixEngine {
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
-        let blk = Block { pos, frames, any_solo: any_solo(s) };
+        let fade = self.transport_fade(s, pos);
+        let blk = Block { pos, frames, any_solo: any_solo(s), fade };
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);

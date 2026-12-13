@@ -361,6 +361,7 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.mix.start_transport_fade(from);
                 }
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
@@ -381,6 +382,9 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    if self.playing {
+                        self.mix.start_transport_fade(at);
+                    }
                 }
             }
         }

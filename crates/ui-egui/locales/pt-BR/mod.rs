@@ -201,6 +201,23 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Playlists" => "Playlists",
         "Post-roll" => "Pós-roll",
         "Pre-fader" => "Pré-fader",
+        "{seconds:.3} s" => "{seconds:.3} s",
+        "Count Off {bars}" => "Contagem inicial {bars}",
+        "Transport window options" => "Opções da janela Transporte",
+        "Expand/Collapse" => "Expandir/recolher",
+        "Show or hide the expanded view. Command-click: MIDI controls. Control-click: counters. Option-click: counters and MIDI controls." => {
+            "Mostra ou oculta a visualização expandida. Command-clique: controles MIDI. Control-clique: contadores. Option-clique: contadores e controles MIDI."
+        }
+        "Show or hide the expanded view. Ctrl-click: MIDI controls. Alt-click: counters and MIDI controls." => {
+            "Mostra ou oculta a visualização expandida. Ctrl-clique: controles MIDI. Alt-clique: contadores e controles MIDI."
+        }
+        "Fade-in" => "Fade-in",
+        "Fade-in length" => "Duração do fade-in",
+        "Fades clip playback in from silence when the transport starts; recorded input is not faded" => {
+            "Faz o fade-in da reprodução dos clipes a partir do silêncio quando o transporte inicia; a entrada gravada não recebe o fade"
+        }
+        "“{text}” is not a position in {format}" => "“{text}” não é uma posição em {format}",
+        "“{text}” is not a fade-in length from 0 to 4 seconds" => "“{text}” não é uma duração de fade-in entre 0 e 4 segundos",
         "Pre-roll" => "Pré-roll",
         "Pre-roll flag" => "Bandeira de pré-roll",
         "Post-roll flag" => "Bandeira de pós-roll",

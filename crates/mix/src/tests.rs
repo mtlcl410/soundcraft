@@ -2484,3 +2484,90 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// Renders `frames` from `from` in 512-frame blocks on a realtime engine that started playing there.
+fn play_from(s: &Session, from: Samples, frames: usize) -> Vec<f32> {
+    let mut m = MixEngine::new(48_000.0, 512);
+    m.start_transport_fade(from);
+    let mut out = vec![vec![0.0; 512]; 2];
+    let mut left = Vec::with_capacity(frames);
+    let mut pos = from;
+    while left.len() < frames {
+        let n = 512.min(frames - left.len());
+        m.render(s, pos, n, &mut out);
+        left.extend_from_slice(&out[0][..n]);
+        pos += n as i64;
+    }
+    left
+}
+
+/// The transport fade-in raises clip audio linearly from silence at the play start: halfway
+/// through a 1 s fade the level is half the steady one, and after it the level is steady.
+#[test]
+fn transport_fade_in_ramps_clip_audio_from_the_play_start() {
+    let (mut s, _) = session_with_dc(0.5, 4 * 48_000);
+    let steady = render_range(&s, Range::new(0, 512), 512)[0][100];
+    s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 1.0);
+    let from = 12_000;
+    let out = play_from(&s, from, 2 * 48_000);
+    assert!(out[0].abs() < 1e-6, "silent at the play start: {}", out[0]);
+    assert!((out[24_000] - steady * 0.5).abs() < 1e-3, "half level halfway: {}", out[24_000]);
+    assert!((out[12_000] - steady * 0.25).abs() < 1e-3, "linear: {}", out[12_000]);
+    assert!((out[48_000] - steady).abs() < 1e-6, "full level after the fade: {}", out[48_000]);
+    assert!((out[90_000] - steady).abs() < 1e-6);
+}
+
+/// Off, or with a zero length, playback starts at full level as it always did; the length is
+/// kept at most 4 s.
+#[test]
+fn transport_fade_in_off_or_zero_leaves_playback_unchanged() {
+    let (mut s, _) = session_with_dc(0.5, 48_000);
+    let steady = render_range(&s, Range::new(0, 512), 512)[0][100];
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 1.0);
+    assert!((play_from(&s, 0, 1024)[0] - steady).abs() < 1e-6, "flag off");
+    s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 0.0);
+    assert!((play_from(&s, 0, 1024)[0] - steady).abs() < 1e-6, "zero length");
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 60.0);
+    assert_eq!(transport_fade_in(&s), 4 * 48_000);
+    // An engine that was never told the transport started (a bounce) never fades.
+    let out = render_range(&s, Range::new(0, 4800), 512);
+    assert!((out[0][0] - steady).abs() < 1e-6, "offline render");
+}
+
+/// A fade-in does not start again when a looped playback wraps back before the play start.
+#[test]
+fn transport_fade_in_does_not_restart_at_a_loop_wrap() {
+    let (mut s, _) = session_with_dc(0.5, 48_000);
+    let steady = render_range(&s, Range::new(0, 512), 512)[0][100];
+    s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 0.5);
+    let mut m = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    m.start_transport_fade(4_800);
+    m.render(&s, 4_800, 512, &mut out);
+    assert!(out[0][0].abs() < 1e-6);
+    // The loop wraps to 0, before the fade's start: full level from there on.
+    m.render(&s, 0, 512, &mut out);
+    assert!((out[0][0] - steady).abs() < 1e-6, "{}", out[0][0]);
+    m.render(&s, 5_312, 512, &mut out);
+    assert!((out[0][0] - steady).abs() < 1e-6, "the fade is over: {}", out[0][0]);
+}
+
+/// Live input monitored on an armed track is never faded, so a recording does not carry the fade.
+#[test]
+fn transport_fade_in_leaves_live_input_alone() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 1.0);
+    let mut m = MixEngine::new(48_000.0, 512);
+    m.input = vec![vec![0.5; 512]];
+    m.start_transport_fade(0);
+    let mut out = vec![vec![0.0; 512]; 2];
+    m.render(&s, 0, 512, &mut out);
+    assert!(out[0][0].abs() > 0.1, "input at full level: {}", out[0][0]);
+}

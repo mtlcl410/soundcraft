@@ -674,6 +674,17 @@
 	Plug it back in, then use Reconnect audio device in Setup › Playback Engine.	请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。
 	Post-roll	后卷
 	Post-roll flag	后卷旗标
+	{seconds:.3} s	{seconds:.3} 秒
+	Count Off {bars}	预备拍 {bars}
+	Transport window options	走带窗口选项
+	Expand/Collapse	展开/折叠
+	Show or hide the expanded view. Command-click: MIDI controls. Control-click: counters. Option-click: counters and MIDI controls.	显示或隐藏展开视图。Command-点按：MIDI 控制。Control-点按：计数器。Option-点按：计数器和 MIDI 控制。
+	Show or hide the expanded view. Ctrl-click: MIDI controls. Alt-click: counters and MIDI controls.	显示或隐藏展开视图。Ctrl-点按：MIDI 控制。Alt-点按：计数器和 MIDI 控制。
+	Fade-in	淡入
+	Fade-in length	淡入长度
+	Fades clip playback in from silence when the transport starts; recorded input is not faded	走带开始时让片段回放从静音淡入；录入的输入不会淡入
+	“{text}” is not a position in {format}	“{text}”不是{format}格式的位置
+	“{text}” is not a fade-in length from 0 to 4 seconds	“{text}”不是 0 到 4 秒之间的淡入长度
 	Pre-roll	预卷
 	Pre-roll flag	预卷旗标
 	Drag to set the length. Alt-drag sets pre- and post-roll to the same length.	拖动可设置长度。按住 Alt 拖动可让预卷和后卷长度相同。

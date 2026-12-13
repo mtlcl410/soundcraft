@@ -892,6 +892,23 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Pre-Delay" => "Pré-délai",
         "Pre-fader" => "Pré-fader",
         "Pre-Fader Metering" => "Mesure pré-fader",
+        "{seconds:.3} s" => "{seconds:.3} s",
+        "Count Off {bars}" => "Décompte {bars}",
+        "Transport window options" => "Options de la fenêtre Transport",
+        "Expand/Collapse" => "Développer/réduire",
+        "Show or hide the expanded view. Command-click: MIDI controls. Control-click: counters. Option-click: counters and MIDI controls." => {
+            "Affiche ou masque la vue développée. Cmd-clic : commandes MIDI. Ctrl-clic : compteurs. Option-clic : compteurs et commandes MIDI."
+        }
+        "Show or hide the expanded view. Ctrl-click: MIDI controls. Alt-click: counters and MIDI controls." => {
+            "Affiche ou masque la vue développée. Ctrl-clic : commandes MIDI. Alt-clic : compteurs et commandes MIDI."
+        }
+        "Fade-in" => "Fondu d’entrée",
+        "Fade-in length" => "Durée du fondu d’entrée",
+        "Fades clip playback in from silence when the transport starts; recorded input is not faded" => {
+            "Fait entrer la lecture des clips en fondu depuis le silence au démarrage du transport ; l’entrée enregistrée n’est pas affectée"
+        }
+        "“{text}” is not a position in {format}" => "“{text}” n’est pas une position en {format}",
+        "“{text}” is not a fade-in length from 0 to 4 seconds" => "“{text}” n’est pas une durée de fondu d’entrée entre 0 et 4 secondes",
         "Pre-roll" => "Pré-roll",
         "Pre-Roll Amount" => "Durée de pré-roll",
         "Pre/Post" => "Pré/Post",
