@@ -333,6 +333,39 @@ pub fn rec_toggle(ui: &mut Ui, size: egui::Vec2, on: bool, tip: &str) -> Respons
     resp.on_hover_text(tip)
 }
 
+/// The colour of a track's Record button in TrackPunch mode: none (grey) when off, steady blue
+/// when TrackPunch-enabled only, red and blue in turn (each half a second) when record-enabled
+/// too, solid red while the track records.
+pub(crate) fn trackpunch_colour(ui: &Ui, look: crate::app::TrackPunchLook) -> Option<Color32> {
+    use crate::app::TrackPunchLook;
+    let t = Tokens::current();
+    match look {
+        TrackPunchLook::Off => None,
+        TrackPunchLook::Enabled => Some(t.punch_enabled),
+        TrackPunchLook::Recording => Some(t.rec),
+        TrackPunchLook::Armed => {
+            let phase = ui.input(|i| i.time) * 2.0;
+            ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
+            Some(if (phase as i64) % 2 == 0 { t.rec } else { t.punch_enabled })
+        }
+    }
+}
+
+/// A track's Record button in TrackPunch mode: its dot in the state's [`trackpunch_colour`] (grey
+/// when off). `name` (the accessible name) says the state; `tip` is the same in every state.
+pub(crate) fn trackpunch_rec_toggle(ui: &mut Ui, size: egui::Vec2, look: crate::app::TrackPunchLook, name: &str, tip: &str) -> Response {
+    let t = Tokens::current();
+    let colour = trackpunch_colour(ui, look);
+    let style = button_style(t.rec, Color32::from_rgb(218, 112, 106), 2);
+    let resp = IconButton::new(name, size, &style).single_shape_frame().show(ui, |ui, r, _| {
+        key_light(ui.painter(), r.shrink(1.0));
+        let rad = size.y * 0.24;
+        ui.painter().circle_filled(r.center(), rad, colour.unwrap_or(t.text_dim));
+        ui.painter().circle_stroke(r.center(), rad, Stroke::new(1.0, Color32::from_black_alpha(90)));
+    });
+    resp.on_hover_text(tip)
+}
+
 /// A dropdown-looking selector box. Returns the response (caller opens a menu on click).
 pub fn selector_box(ui: &mut Ui, width: f32, height: f32, text: &str, color: Color32) -> Response {
     selector_box_with_tooltip(ui, width, height, text, color, text)

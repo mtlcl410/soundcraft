@@ -2036,6 +2036,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         }
         "Punched out: {n} punch(es) in this pass, placed at Stop" => "Punch encerrado: {n} punch(es) nesta passagem, colocados ao parar",
         "TrackPunch enabled" => "TrackPunch ativado",
+        "TrackPunch off" => "TrackPunch desativado",
+        "record-enabled and TrackPunch enabled" => "gravação e TrackPunch ativados",
+        "recording" => "gravando",
         "No tracks are record-enabled for TrackPunch" => "Nenhuma faixa está ativada para gravação no TrackPunch",
         "no audio track is enabled for TrackPunch" => "nenhuma faixa de áudio está ativada para TrackPunch",
         "Record mode: Normal" => "Modo de gravação: Normal",

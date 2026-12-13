@@ -552,7 +552,8 @@ fn live_input_states_of_restored_tracks_start_disabled() {
 }
 
 /// `mix.trackpunch` toggles audio tracks only, is live state (the session stays unmodified) and
-/// is cleared when another session is opened.
+/// is cleared when another session is opened. Enabling leaves record enable alone; disabling
+/// clears it too.
 #[test]
 fn trackpunch_enable_is_live_state_for_audio_tracks() {
     let mut e = Engine::default();
@@ -568,12 +569,13 @@ fn trackpunch_enable_is_live_state_for_audio_tracks() {
     assert_eq!(r["value"], true);
     assert_eq!(r["skipped"], json!([midi]), "a MIDI track is not punched per track");
     assert!(e.trackpunch.contains(&soundcraft_model::TrackId(ids[0])));
-    assert!(e.session().track(soundcraft_model::TrackId(ids[0])).unwrap().mixer.record_arm, "enabling record-enables the track");
+    assert!(!e.session().track(soundcraft_model::TrackId(ids[0])).unwrap().mixer.record_arm, "enabling leaves record enable off");
     assert!(!e.is_dirty(), "live state, not a change to the session");
     assert!(e.execute("mix.trackpunch", &json!({"tracks": [midi]})).is_err());
+    e.execute("mix.record_arm", &json!({"tracks": [ids[0]], "value": true})).unwrap();
     e.execute("mix.trackpunch", &json!({"tracks": [ids[0]]})).unwrap();
     assert!(e.trackpunch.is_empty(), "toggled off");
-    assert!(e.session().track(soundcraft_model::TrackId(ids[0])).unwrap().mixer.record_arm, "disabling leaves record enable as it is");
+    assert!(!e.session().track(soundcraft_model::TrackId(ids[0])).unwrap().mixer.record_arm, "disabling clears record enable too");
     e.execute("mix.trackpunch", &json!({"tracks": [ids[0]], "value": true})).unwrap();
     e.execute("session.new", &json!({})).unwrap();
     assert!(e.trackpunch.is_empty(), "another session starts with none");

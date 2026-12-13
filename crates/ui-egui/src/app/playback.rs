@@ -17,8 +17,8 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 const PUNCH_RECORDING_OFF: &str =
     "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.";
 
-/// The status line when TrackPunch is the Record mode and no audio track is enabled for it: the
-/// pass does not start.
+/// The status line when TrackPunch is the Record mode and no audio track is both record-enabled
+/// and TrackPunch-enabled: the pass does not start.
 const NO_TRACKPUNCH_TRACK: &str = "No tracks are record-enabled for TrackPunch";
 
 /// The status line when Record during playback punches in the MIDI tracks only, because no punch
@@ -39,7 +39,8 @@ pub(crate) struct PunchPass {
     /// pass joins that step while nothing else has changed the history since.
     joined: Option<u64>,
     /// TrackPunch: each recorded track's own punches and the one it has under way. A track
-    /// records while the transport is punched in and the track is record-enabled.
+    /// records while the transport is punched in and the track is record-enabled (all tracks here
+    /// are TrackPunch-enabled).
     pub(crate) tracks: Option<Vec<TrackPunches>>,
 }
 
@@ -49,6 +50,34 @@ pub(crate) struct TrackPunches {
     pub(crate) track: TrackId,
     pub(crate) punches: Vec<Range>,
     pub(crate) open: Option<Samples>,
+}
+
+/// How a track's Record button shows in TrackPunch mode. The tooltip stays the same in every
+/// state; the accessible name says which one it is ([`Self::label`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrackPunchLook {
+    /// Grey: not TrackPunch-enabled, so the track does not record.
+    Off,
+    /// Steady blue: TrackPunch-enabled only. The track does not record until it is record-enabled
+    /// too.
+    Enabled,
+    /// Blinking red and blue: record-enabled and TrackPunch-enabled; the track records as soon as
+    /// the transport records.
+    Armed,
+    /// Solid red: the track is recording.
+    Recording,
+}
+
+impl TrackPunchLook {
+    /// The state's part of the button's accessible name (source text, to translate).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Off => "TrackPunch off",
+            Self::Enabled => "TrackPunch enabled",
+            Self::Armed => "record-enabled and TrackPunch enabled",
+            Self::Recording => "recording",
+        }
+    }
 }
 
 /// Whether TrackPunch or DestructivePunch is the Record mode: tracks are punched one by one with
@@ -173,10 +202,10 @@ impl SoundApp {
         Some(punches.iter().copied().chain(open).filter_map(limit).collect())
     }
 
-    /// The Record button gesture that enables tracks for TrackPunch, in TrackPunch mode: a right
-    /// click (or Control-click on a Mac) toggles `track`; with Option/Alt it toggles every audio
-    /// track, with Option/Alt and Shift the selected tracks. Returns whether `resp` was taken:
-    /// that gesture, or a click that does nothing ([`Self::record_click_ignored`]).
+    /// The Record button clicks in TrackPunch mode. A right click (or Control-click on a Mac)
+    /// toggles `track`'s TrackPunch enable (turning it off clears record enable too); with
+    /// Option/Alt it toggles every audio track, with Option/Alt and Shift the selected tracks. A
+    /// left click goes to [`Self::trackpunch_record_click`]. Returns whether `resp` was taken.
     pub(crate) fn trackpunch_gesture(&mut self, track: TrackId, resp: &egui::Response) -> bool {
         if !trackpunch_mode(&self.engine.session().edit) {
             return false;
@@ -184,7 +213,10 @@ impl SoundApp {
         let m = resp.ctx.input(|i| i.modifiers);
         let mac = resp.ctx.os() == egui::os::OperatingSystem::Mac;
         if !(resp.secondary_clicked() || (resp.clicked() && mac && m.ctrl && !m.command)) {
-            return resp.clicked() && self.record_click_ignored(track);
+            if resp.clicked() {
+                self.trackpunch_record_click(track);
+            }
+            return resp.clicked();
         }
         let params = if m.alt && m.shift {
             json!({})
@@ -223,6 +255,46 @@ impl SoundApp {
         self.ui.status = why.clone();
         self.dialogs.open = Some(crate::dialogs::Dialog::PrepareDpe { message: why });
         true
+    }
+
+    /// How `track`'s Record button shows: `None` outside TrackPunch and DestructivePunch.
+    pub(crate) fn trackpunch_look(&self, track: TrackId) -> Option<TrackPunchLook> {
+        if !trackpunch_mode(&self.engine.session().edit) {
+            return None;
+        }
+        if !self.engine.trackpunch.contains(&track) {
+            return Some(TrackPunchLook::Off);
+        }
+        let open = self.punch_pass.as_ref().and_then(|p| p.tracks.as_ref()).is_some_and(|ts| ts.iter().any(|t| t.track == track && t.open.is_some()));
+        let armed = self.engine.session().track(track).is_some_and(|t| t.mixer.record_arm);
+        Some(if open && self.engine.transport.recording {
+            TrackPunchLook::Recording
+        } else if armed {
+            TrackPunchLook::Armed
+        } else {
+            TrackPunchLook::Enabled
+        })
+    }
+
+    /// A left click on `track`'s Record button in TrackPunch mode: from grey it sets both enables
+    /// (blinking), from blue it record-enables the track (blinking), from blinking or recording it
+    /// turns record enable off and keeps TrackPunch (blue). During a pass that punches the track
+    /// in and out; a track not enabled for TrackPunch ignores the click then.
+    pub(crate) fn trackpunch_record_click(&mut self, track: TrackId) {
+        if self.record_click_ignored(track) {
+            return;
+        }
+        let armed = self.engine.session().track(track).is_some_and(|t| t.mixer.record_arm);
+        let result = match self.trackpunch_look(track) {
+            Some(TrackPunchLook::Armed | TrackPunchLook::Recording) => self.run("mix.record_arm", json!({"track": track.0, "value": false})),
+            Some(TrackPunchLook::Enabled) => self.run("mix.record_arm", json!({"track": track.0, "value": true})),
+            _ => self
+                .run("mix.trackpunch", json!({"tracks": [track.0], "value": true}))
+                .and_then(|_| if armed { Ok(json!({})) } else { self.run("mix.record_arm", json!({"track": track.0, "value": true})) }),
+        };
+        if let Err(err) = result {
+            self.ui.status = err.to_string();
+        }
     }
 
     /// Whether a click on `track`'s Record button does nothing: during a TrackPunch pass, a track
@@ -352,13 +424,17 @@ impl SoundApp {
     }
 
     fn start_recording(&mut self) {
-        // TrackPunch records the TrackPunch-enabled tracks, record-enabled or not: each is punched
-        // in later with its own Record button.
+        // TrackPunch records the TrackPunch-enabled tracks in the background, record-enabled or
+        // not: a track records while it has both enables, so one with TrackPunch only can be
+        // punched in later with its own Record button.
         let trackpunch = trackpunch_mode(&self.engine.session().edit);
         let takers = if trackpunch { self.trackpunch_takers() } else { Vec::new() };
-        // With none enabled the pass does not start (unless MIDI tracks are ready to record).
+        // With no track that has both enables the pass does not start (unless MIDI tracks are
+        // ready to record).
         let midi_ready = soundcraft_engine::io::records_midi(&self.engine) && self.midi_connected();
-        if trackpunch && takers.is_empty() && !midi_ready && !self.engine.session().tracks.is_empty() {
+        let s = self.engine.session();
+        let ready = takers.iter().any(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm));
+        if trackpunch && !ready && !midi_ready && !s.tracks.is_empty() {
             let why = crate::localization::text(NO_TRACKPUNCH_TRACK);
             self.ui.status = why.into();
             self.record_hint = Some((self.last_frame.unwrap_or_default(), why));
@@ -1309,11 +1385,11 @@ mod tests {
         assert_eq!(app.ui.status, status, "playing through says nothing");
     }
 
-    /// TrackPunch: both tracks enabled for it (which record-enables them) record in the background
-    /// from play start and both punch in with the transport; a click on one track's Record button
-    /// then punches it out alone, and another click punches it back in. A track not enabled for
-    /// TrackPunch ignores its Record button during the pass. Stop places each track's own punches
-    /// in one step, and the enables stay for the next pass.
+    /// TrackPunch: both tracks record-enabled and TrackPunch-enabled record in the background from
+    /// play start and both punch in with the transport; a click on one track's Record button then
+    /// punches it out alone (record enable off, TrackPunch kept), and another click punches it back
+    /// in. A track not enabled for TrackPunch ignores its Record button during the pass. Stop
+    /// places each track's own punches in one step, and both enables stay for the next pass.
     #[test]
     fn trackpunch_punches_each_track_with_its_own_record_button() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -1322,8 +1398,8 @@ mod tests {
         app.run("options.trackpunch", json!({"value": true})).unwrap();
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let other = app.engine.session().tracks[2].id;
-        app.run("mix.trackpunch", json!({"tracks": [a.0, b.0]})).unwrap();
-        assert!(app.engine.session().tracks[..2].iter().all(|t| t.mixer.record_arm), "enabling record-enables");
+        app.trackpunch_record_click(a);
+        app.trackpunch_record_click(b);
         assert!(!app.record_click_ignored(other), "outside a pass every Record button works");
         let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
         let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 240_000]] };
@@ -1345,14 +1421,21 @@ mod tests {
         });
         record_at(&mut app, 24_000);
         assert!(app.engine.transport.recording, "the transport punches in");
+        assert_eq!(app.trackpunch_look(a), Some(TrackPunchLook::Recording));
         assert!(app.record_click_ignored(other), "a track not enabled for TrackPunch ignores its Record button");
+        app.engine.transport.position = 36_000;
+        app.trackpunch_record_click(other);
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.trackpunch_look(other), Some(TrackPunchLook::Off), "the click did nothing");
         assert!(!app.record_click_ignored(a));
         app.engine.transport.position = 48_000;
-        app.run("mix.record_arm", json!({"tracks": [a.0]})).unwrap();
+        app.trackpunch_record_click(a);
         app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.trackpunch_look(a), Some(TrackPunchLook::Enabled), "punched out: TrackPunch stays");
         app.engine.transport.position = 96_000;
-        app.run("mix.record_arm", json!({"tracks": [a.0]})).unwrap();
+        app.trackpunch_record_click(a);
         app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.trackpunch_look(a), Some(TrackPunchLook::Recording), "punched back in");
         let history = app.engine.undo_history().len();
         app.engine.transport.position = 144_000;
         app.stop_play();
@@ -1360,27 +1443,100 @@ mod tests {
             |t: TrackId| app.engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect::<Vec<_>>();
         assert_eq!(spans(a), vec![(24_000, 48_000, 24_000), (96_000, 144_000, 96_000)], "A punched out and back in by its own button");
         assert_eq!(spans(b), vec![(24_000, 144_000, 24_000)], "B recorded from the transport punch-in to Stop");
+        assert!(spans(other).is_empty());
         assert_eq!(app.engine.undo_history().len(), history + 1, "one undo step for the pass");
         assert_eq!(app.engine.trackpunch, vec![a, b], "the enables stay after Stop");
+        assert_eq!(app.trackpunch_look(a), Some(TrackPunchLook::Armed), "it blinks again after Stop");
         for f in &files {
             let _ = std::fs::remove_file(f);
         }
     }
 
-    /// TrackPunch with no track enabled for it, record-enabled tracks or not: Record refuses and
-    /// says so, and the transport does not start.
+    /// TrackPunch: a track that is TrackPunch-enabled but not record-enabled (steady blue) does not
+    /// record when Record+Play runs the transport in record for another track that has both.
+    #[test]
+    fn trackpunch_enabled_only_track_does_not_record() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (a, b) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        app.trackpunch_record_click(a);
+        app.run("mix.trackpunch", json!({"tracks": [b.0]})).unwrap();
+        assert_eq!(app.trackpunch_look(b), Some(TrackPunchLook::Enabled));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 240_000]] };
+        let files: Vec<_> =
+            ["tpb-a", "tpb-b"].iter().map(|n| std::env::temp_dir().join(format!("soundcraft-{n}-{}.wav", std::process::id()))).collect();
+        for f in &files {
+            std::fs::write(f, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        }
+        app.start_play(0, None, None);
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: [a, b].iter().zip(&files).map(|(t, f)| soundcraft_engine::io::Take { track: *t, path: f.clone(), channels: 1 }).collect(),
+            punches: Some(Vec::new()),
+            track_punches: Vec::new(),
+        });
+        record_at(&mut app, 0);
+        assert!(app.engine.transport.recording, "the transport records");
+        assert_eq!(app.trackpunch_look(b), Some(TrackPunchLook::Enabled), "steady blue: not recording");
+        app.engine.transport.position = 96_000;
+        app.stop_play();
+        assert_eq!(app.engine.session().track(a).unwrap().clips().len(), 1, "A records");
+        assert!(app.engine.session().track(b).unwrap().clips().is_empty(), "B, TrackPunch-enabled only, records nothing");
+        for f in &files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// TrackPunch Record button clicks while stopped. Right click: grey to blue to grey, and from
+    /// blinking (both enables) to grey, clearing both. Left click: grey to blinking (one click sets
+    /// both), blue to blinking, blinking to blue (record enable off, TrackPunch kept).
+    #[test]
+    fn trackpunch_record_button_clicks_step_through_its_states() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let t = app.engine.session().tracks[0].id;
+        assert_eq!(app.trackpunch_look(t), None, "only in TrackPunch mode");
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        let right = |app: &mut SoundApp| app.run("mix.trackpunch", json!({"tracks": [t.0]})).unwrap();
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Off));
+        right(&mut app);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Enabled), "right click: grey to blue");
+        right(&mut app);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Off), "right click: blue to grey");
+        app.trackpunch_record_click(t);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Armed), "left click: grey to blinking");
+        app.trackpunch_record_click(t);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Enabled), "left click: blinking to blue");
+        app.trackpunch_record_click(t);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Armed), "left click: blue to blinking");
+        right(&mut app);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Off), "right click: blinking to grey");
+        assert!(!app.engine.session().track(t).unwrap().mixer.record_arm && app.engine.trackpunch.is_empty(), "both cleared");
+        let labels = [TrackPunchLook::Off, TrackPunchLook::Enabled, TrackPunchLook::Armed, TrackPunchLook::Recording].map(TrackPunchLook::label);
+        assert!(labels.iter().enumerate().all(|(i, l)| !labels[..i].contains(l)), "each state has its own name: {labels:?}");
+    }
+
+    /// TrackPunch with no track both record-enabled and TrackPunch-enabled (record enable only,
+    /// TrackPunch enable only, or neither): Record refuses and says so, and the transport does not
+    /// start.
     #[test]
     fn trackpunch_without_an_enabled_track_refuses_to_record() {
-        for armed in [false, true] {
+        for (armed, punch) in [(false, false), (true, false), (false, true)] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let t = app.engine.session().tracks[0].id;
             app.run("options.trackpunch", json!({"value": true})).unwrap();
             app.run("mix.record_arm", json!({"tracks": [t.0], "value": armed})).unwrap();
+            app.run("mix.trackpunch", json!({"tracks": [t.0], "value": punch})).unwrap();
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(1.0 / 60.0);
-            assert!(!app.engine.transport.recording && !app.is_playing(), "armed {armed}: nothing starts");
-            assert_eq!(app.ui.status, NO_TRACKPUNCH_TRACK, "armed {armed}");
+            assert!(!app.engine.transport.recording && !app.is_playing(), "armed {armed}, TrackPunch {punch}: nothing starts");
+            assert_eq!(app.ui.status, NO_TRACKPUNCH_TRACK, "armed {armed}, TrackPunch {punch}");
         }
     }
 

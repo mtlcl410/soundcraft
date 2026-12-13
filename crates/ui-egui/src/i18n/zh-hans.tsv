@@ -1432,6 +1432,9 @@ automation	trim	微调
 	The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes.	轨道用 DestructivePunch 穿插录入时所需的最短文件，也是“选项 › 准备 DPE 轨道”生成的长度。
 	DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone	DestructivePunch 已将 {n} 次穿插写入轨道文件：无法撤销
 	TrackPunch enabled	已启用 TrackPunch
+	TrackPunch off	TrackPunch 未启用
+	record-enabled and TrackPunch enabled	已启用录音和 TrackPunch
+	recording	正在录音
 	No tracks are record-enabled for TrackPunch	没有轨道为 TrackPunch 启用录音
 	no audio track is enabled for TrackPunch	没有音频轨道启用 TrackPunch
 

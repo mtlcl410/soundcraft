@@ -14,7 +14,7 @@ mod files;
 mod input;
 mod midi;
 mod playback;
-pub(crate) use playback::PunchPass;
+pub(crate) use playback::{PunchPass, TrackPunchLook};
 mod plugins;
 
 #[cfg(test)]
