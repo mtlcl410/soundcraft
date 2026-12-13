@@ -17,8 +17,8 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 const PUNCH_RECORDING_OFF: &str =
     "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.";
 
-/// The status line when TrackPunch is the Record mode and no audio track is both record-enabled
-/// and TrackPunch-enabled: the pass does not start.
+/// The status line when TrackPunch is the Record mode and no audio track is TrackPunch-enabled:
+/// the pass does not start.
 const NO_TRACKPUNCH_TRACK: &str = "No tracks are record-enabled for TrackPunch";
 
 /// The status line when Record during playback punches in the MIDI tracks only, because no punch
@@ -429,12 +429,11 @@ impl SoundApp {
         // punched in later with its own Record button.
         let trackpunch = trackpunch_mode(&self.engine.session().edit);
         let takers = if trackpunch { self.trackpunch_takers() } else { Vec::new() };
-        // With no track that has both enables the pass does not start (unless MIDI tracks are
-        // ready to record).
+        // With no TrackPunch-enabled track the pass does not start (unless MIDI tracks are ready
+        // to record). With only TrackPunch-enabled tracks that are not record-enabled it rolls in
+        // record and none of them records until it is record-enabled.
         let midi_ready = soundcraft_engine::io::records_midi(&self.engine) && self.midi_connected();
-        let s = self.engine.session();
-        let ready = takers.iter().any(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm));
-        if trackpunch && !ready && !midi_ready && !s.tracks.is_empty() {
+        if trackpunch && takers.is_empty() && !midi_ready && !self.engine.session().tracks.is_empty() {
             let why = crate::localization::text(NO_TRACKPUNCH_TRACK);
             self.ui.status = why.into();
             self.record_hint = Some((self.last_frame.unwrap_or_default(), why));
@@ -1521,12 +1520,56 @@ mod tests {
         assert!(labels.iter().enumerate().all(|(i, l)| !labels[..i].contains(l)), "each state has its own name: {labels:?}");
     }
 
-    /// TrackPunch with no track both record-enabled and TrackPunch-enabled (record enable only,
-    /// TrackPunch enable only, or neither): Record refuses and says so, and the transport does not
-    /// start.
+    /// TrackPunch with only TrackPunch-enabled tracks that are not record-enabled (steady blue):
+    /// Record is not refused. From stop it goes on to arm the input (no input device here, so that
+    /// is what the status line reports); in a pass the transport rolls in record, the blue track
+    /// records nothing, and a left click on it mid-pass punches it in.
+    #[test]
+    fn trackpunch_enabled_only_tracks_roll_in_record_without_a_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let t = app.engine.session().tracks[0].id;
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        app.run("mix.trackpunch", json!({"tracks": [t.0]})).unwrap();
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Enabled));
+        record_at(&mut app, 0);
+        assert_ne!(app.ui.status, NO_TRACKPUNCH_TRACK, "not refused");
+        assert!(app.ui.status.contains("no audio input device"), "{}", app.ui.status);
+
+        let file = std::env::temp_dir().join(format!("soundcraft-tp-blue-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 240_000]] };
+        std::fs::write(&file, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        app.start_play(0, None, None);
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track: t, path: file.clone(), channels: 1 }],
+            punches: Some(Vec::new()),
+            track_punches: Vec::new(),
+        });
+        record_at(&mut app, 24_000);
+        assert!(app.engine.transport.recording && app.is_playing(), "the transport rolls in record: {}", app.ui.status);
+        assert_ne!(app.ui.status, NO_TRACKPUNCH_TRACK, "not refused");
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Enabled), "steady blue: no take");
+        app.engine.transport.position = 96_000;
+        app.trackpunch_record_click(t);
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.trackpunch_look(t), Some(TrackPunchLook::Recording), "a left click punches the blue track in");
+        app.engine.transport.position = 144_000;
+        app.stop_play();
+        let spans = app.engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+        assert_eq!(spans, vec![(96_000, 144_000)], "only from the click on");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// TrackPunch with no TrackPunch-enabled track (record-enabled tracks or not): Record refuses
+    /// and says so, and the transport does not start.
     #[test]
     fn trackpunch_without_an_enabled_track_refuses_to_record() {
-        for (armed, punch) in [(false, false), (true, false), (false, true)] {
+        for (armed, punch) in [(false, false), (true, false)] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let t = app.engine.session().tracks[0].id;
