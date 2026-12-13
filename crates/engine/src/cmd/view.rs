@@ -415,4 +415,32 @@ mod tests {
         assert_eq!(e.session().edit.grid, GridValue::default());
         assert_eq!(e.session().edit.nudge, GridValue::Timecode(TimecodeValue::Frame));
     }
+
+    /// The Grid and Nudge settings make no undo step, so Undo and Redo of an earlier edit leave
+    /// them as they are now.
+    #[test]
+    fn undo_and_redo_leave_the_grid_and_nudge_settings_alone() {
+        let mut e = Engine::default();
+        let t = e.execute("track.new", &json!({})).unwrap()["tracks"][0].clone();
+        e.execute("view.grid", &json!({"value": {"seconds": 1.0}, "lines": false})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"seconds": 0.1}})).unwrap();
+        e.execute("track.rename", &json!({"track": t, "name": "Edited"})).unwrap();
+        let settings = |e: &Engine| {
+            let ed = &e.session().edit;
+            (ed.grid, ed.grid_follow_main, ed.grid_clips_markers, ed.grid_lines, ed.nudge, ed.nudge_follow_main)
+        };
+        for round in 0..2 {
+            e.execute("view.grid", &json!({"value": {"seconds": 0.5 + f64::from(round)}, "lines": round == 0})).unwrap();
+            e.execute("view.nudge", &json!({"value": {"samples": 10 + round}})).unwrap();
+            let now = settings(&e);
+            let step = if round == 0 { e.undo() } else { e.redo() };
+            assert!(step, "round {round}: an edit to step over");
+            assert_eq!(settings(&e), now, "round {round}");
+        }
+        assert_eq!(e.session().track(soundcraft_model::TrackId(t.as_u64().unwrap())).unwrap().name, "Edited", "the edit itself was redone");
+        e.execute("view.grid", &json!({"format": "clips_markers"})).unwrap();
+        let now = settings(&e);
+        assert!(e.undo());
+        assert_eq!(settings(&e), now, "Clips/Markers stays chosen");
+    }
 }
