@@ -164,6 +164,10 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Automation is written during record passes as well as during playback (Preferences ›
+    /// Operation › Enable Automation in Record). On by default: playback passes always write, and
+    /// record passes did too before the setting existed.
+    pub automation_in_record: bool,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -248,6 +252,7 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            automation_in_record: true,
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),

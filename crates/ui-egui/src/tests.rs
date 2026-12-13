@@ -340,6 +340,45 @@ fn a_write_pass_replaces_the_automation_it_plays_over() {
     assert_eq!(lane.value_at(10 * q, 0.0), -30.0);
 }
 
+/// Enable Automation in Record: with it off, a Write-mode track writes nothing during a record
+/// pass, and writes again once the pass is punched out while playing; with it on, the record pass
+/// writes like a playback pass.
+#[test]
+fn automation_in_record_decides_whether_a_record_pass_writes() {
+    for on in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.run("ui.automation_in_record", json!({"value": on})).unwrap();
+        let q = i64::from(app.engine.session().sample_rate.hz()) / 4;
+        app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": "write"})).unwrap();
+        // A record pass in progress, the playhead moved by hand (the headless app has no input
+        // to record from and no audio engine to move it).
+        app.engine.transport.playing = true;
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 0;
+        for _ in 0..4 {
+            app.engine.transport.position += q;
+            app.write_automation();
+        }
+        let points = |app: &SoundApp| {
+            app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).map_or(0, |l| l.points.len())
+        };
+        let during_pass = points(&app);
+        assert_eq!(during_pass > 0, on, "points written during the record pass with the setting {on}");
+        // Punched out, still playing: a playback pass writes whatever the setting.
+        app.engine.transport.recording = false;
+        let resumed_at = app.engine.transport.position;
+        for _ in 0..4 {
+            app.engine.transport.position += q;
+            app.write_automation();
+        }
+        let lane = app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap();
+        assert!(lane.points.iter().any(|p| p.at >= resumed_at && p.at > 2 * q), "playback after the punch-out writes ({on})");
+        if !on {
+            assert!(lane.points.iter().all(|p| p.at >= resumed_at), "nothing from the record pass");
+        }
+    }
+}
+
 /// Automation pass writes and the fader ride driving them collapse into one undo step.
 #[test]
 fn a_pass_and_the_fader_ride_driving_it_are_one_undo_step() {

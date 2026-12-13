@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.automation_in_record", "Enable Automation in Record", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -920,6 +921,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.automation_in_record" => {
+            // No `value` reads the setting back; a `value` that is not a boolean is an error.
+            match p.get("value") {
+                None => {}
+                Some(Value::Bool(value)) => app.ui.automation_in_record = *value,
+                Some(other) => return Some(Err(format!("`value` must be true or false, not {other}"))),
+            }
+            json!({"value": app.ui.automation_in_record})
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {

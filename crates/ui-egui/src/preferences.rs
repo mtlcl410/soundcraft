@@ -178,10 +178,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    automation_in_record: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    automation_in_record_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +194,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            automation_in_record: app.ui.automation_in_record,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            automation_in_record_edited: false,
         }
     }
 
@@ -213,6 +217,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.automation_in_record_edited {
+            self.automation_in_record = app.ui.automation_in_record;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +228,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.automation_in_record_edited |= self.automation_in_record != before.automation_in_record;
     }
 }
 
@@ -254,6 +262,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    AutomationInRecord,
 }
 
 impl Control {
@@ -270,6 +279,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::AutomationInRecord => "Enable Automation in Record",
         }
     }
 
@@ -376,7 +386,7 @@ const OPERATION: &[Section] = &[
         title: "Record",
         controls: &[
             Control::Choice("Record Enable Buttons", "Latch Audio Tracks"),
-            Control::Check("Enable Automation in Record"),
+            Control::AutomationInRecord,
             Control::Check("Link Record and Play Faders"),
             Control::Check("Audio Track Record Lock"),
             Control::Check("Transport Record Lock"),
@@ -904,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.automation_in_record", json!({"value": draft.automation_in_record}));
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1169,11 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::AutomationInRecord => {
+            ui.checkbox(&mut draft.automation_in_record, label("Enable Automation in Record")).on_hover_text(crate::localization::text(
+                "Tracks in an automation write mode also write automation during record passes. Off: only during playback.",
+            ));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1603,6 +1619,36 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// Enable Automation in Record is a working checkbox, on by default: a click applies on OK,
+    /// not on Cancel, never touches the session, and the window opens again showing it as it is.
+    #[test]
+    fn enable_automation_in_record_applies_on_ok_and_not_on_cancel() {
+        const LABEL: &str = "Enable Automation in Record";
+        for (button, expected) in [("OK", false), ("Cancel", true)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            harness.run_steps(4);
+            assert!(harness.state().ui.automation_in_record, "on by default");
+            let check = harness.get_by_label(LABEL);
+            assert!(!check.accesskit_node().is_disabled(), "the checkbox is not a placeholder");
+            check.click();
+            harness.run_steps(2);
+            assert!(harness.state().ui.automation_in_record, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.automation_in_record, expected, "after {button}");
+            assert!(!harness.state().engine.is_dirty(), "a preference never modifies the session");
+            harness.state_mut().ui.show_preferences = true;
+            harness.run_steps(4);
+            let toggled = harness.get_by_label(LABEL).accesskit_node().toggled();
+            assert_eq!(
+                toggled,
+                Some(if expected { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }),
+                "reopened after {button}"
+            );
         }
     }
 

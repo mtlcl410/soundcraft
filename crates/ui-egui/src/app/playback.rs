@@ -319,11 +319,21 @@ impl SoundApp {
     /// for Touch/Latch tracks whose fader is (or, for Latch, was) being moved. Send levels follow the
     /// same rules, per send, from its slot or its floating send window. Each point replaces the
     /// automation since the previous one, and Stop writes a last point. A pass and whatever is
-    /// dragged during it, its fader included, are one undo step.
+    /// dragged during it, its fader included, are one undo step. During a record pass this only
+    /// happens with Preferences › Operation › Enable Automation in Record on.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         const PASS: &str = "automation_pass";
         let playing = self.is_playing();
+        if playing && self.engine.transport.recording && !self.ui.automation_in_record {
+            // Enable Automation in Record is off: a record pass writes no automation. What it
+            // plays back is unchanged; writing goes on once the pass ends (a punch-out while playing).
+            self.engine.hold_merge(None);
+            self.touched.clear();
+            self.touched_sends.clear();
+            self.last_write_at = i64::MIN;
+            return;
+        }
         let may_write =
             playing && self.engine.session().tracks.iter().any(|t| matches!(t.mixer.automation_mode, M::Write | M::Touch | M::Latch | M::TouchLatch));
         self.engine.hold_merge(may_write.then_some(PASS));
