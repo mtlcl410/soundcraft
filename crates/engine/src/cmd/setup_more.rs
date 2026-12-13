@@ -42,8 +42,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Prepare DPE Tracks",
             ["Options"],
             None,
-            "{tracks?} — consolidates each audio track enabled for DestructivePunch (else each record-armed one, or the given ones) into one continuous clip from the session start; in DestructivePunch mode at least the DestructivePunch File Length long",
-            always,
+            "{tracks?} — consolidates each audio track enabled for DestructivePunch (else each record-armed one, or the given ones) into one continuous clip from the session start; in DestructivePunch mode exactly the DestructivePunch File Length long (greyed out when every such track already has that file)",
+            dpe_unprepared,
             prepare_dpe
         ),
         cmd!(
@@ -142,24 +142,43 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// The audio tracks Prepare DPE Tracks prepares when no tracks are given: the ones enabled for
+/// punching (in DestructivePunch: the ones about to punch), else the record-enabled ones.
+fn dpe_targets(e: &Engine) -> Vec<TrackId> {
+    let s = e.session();
+    let enabled: Vec<TrackId> = e.trackpunch.clone();
+    let tracks = if enabled.is_empty() { s.tracks.iter().filter(|t| t.mixer.record_arm).map(|t| t.id).collect() } else { enabled };
+    tracks.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Audio)).collect()
+}
+
+/// Prepare DPE Tracks is greyed out in DestructivePunch mode when every track it would prepare
+/// already has its DestructivePunch file.
+fn dpe_unprepared(e: &Engine) -> std::result::Result<(), String> {
+    let tracks = dpe_targets(e);
+    let min_len = e.destructive_punch_len();
+    let prepared = |t: &TrackId| crate::io::destructive_punch_file(e.session(), *t, min_len).is_ok();
+    if e.session().edit.flag("options.destructive_punch") && !tracks.is_empty() && tracks.iter().all(prepared) {
+        return Err("the tracks are already prepared for DestructivePunch".into());
+    }
+    Ok(())
+}
+
 fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "options.prepare_dpe_tracks";
-    let s = e.session();
     let tracks: Vec<TrackId> = if p.get("tracks").is_some() || p.get("track").is_some() {
-        tracks_param(e, id, p)?
+        let s = e.session();
+        tracks_param(e, id, p)?.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Audio)).collect()
     } else {
-        // The tracks enabled for punching (in DestructivePunch: the ones about to punch), else the
-        // record-enabled ones.
-        let enabled: Vec<TrackId> = e.trackpunch.clone();
-        if enabled.is_empty() { s.tracks.iter().filter(|t| t.mixer.record_arm).map(|t| t.id).collect() } else { enabled }
+        dpe_targets(e)
     };
-    let tracks: Vec<TrackId> = tracks.into_iter().filter(|t| s.track(*t).is_some_and(|x| x.kind == TrackKind::Audio)).collect();
+    let s = e.session();
     if tracks.is_empty() {
         return Err(bad(id, "record-enable (or pass) the audio tracks to prepare"));
     }
-    // In DestructivePunch mode each file must reach the DestructivePunch File Length.
-    let min_len = if s.edit.flag("options.destructive_punch") { e.destructive_punch_len() } else { 0 };
-    let end = s.content_end().max(min_len);
+    // In DestructivePunch mode each file is exactly the DestructivePunch File Length long, even
+    // when the material runs longer.
+    let dp_len = s.edit.flag("options.destructive_punch").then(|| e.destructive_punch_len());
+    let end = dp_len.unwrap_or_else(|| s.content_end());
     if end <= 0 {
         return Err(bad(id, "there is no audio to prepare"));
     }
@@ -169,10 +188,12 @@ fn prepare_dpe(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let mut n = 0;
     for t in tracks {
-        // Each track keeps its own length (its material plus a second), and in DestructivePunch
-        // mode is at least the DestructivePunch File Length long.
-        let tr = crate::io::bounded_to_track(e.session(), t, r);
-        let tr = soundcraft_time::Range::new(0, tr.end.max(min_len));
+        // Each track keeps its own length (its material plus a second); in DestructivePunch mode
+        // it is the DestructivePunch File Length.
+        let tr = match dp_len {
+            Some(len) => soundcraft_time::Range::new(0, len),
+            None => crate::io::bounded_to_track(e.session(), t, r),
+        };
         if crate::io::consolidate(e, id, t, tr)? {
             n += 1;
         }
@@ -596,8 +617,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
 
     /// In DestructivePunch mode, Prepare DPE Tracks makes each track enabled for punching one clip
-    /// from the session start, at least the DestructivePunch File Length long, even when its
-    /// material is shorter.
+    /// from the session start, exactly the DestructivePunch File Length long, whether its material
+    /// is shorter or longer; once the tracks are prepared, it is greyed out.
     #[test]
     fn prepare_dpe_tracks_reaches_the_destructive_punch_file_length() {
         let mut e = Engine::default();
@@ -615,8 +636,28 @@ mod tests {
         e.destructive_punch_minutes = 1;
         e.execute("options.destructive_punch", &json!({"value": true})).unwrap();
         e.execute("mix.trackpunch", &json!({"tracks": [t.0]})).unwrap();
+        assert!(dpe_unprepared(&e).is_ok(), "not prepared yet");
         e.execute("options.prepare_dpe_tracks", &json!({})).unwrap();
         assert!(crate::io::destructive_punch_file(e.session(), t, e.destructive_punch_len()).is_ok(), "{:?}", e.session().track(t).unwrap().clips());
+        let first = e.session().track(t).unwrap().clips()[0].clone();
+        assert_eq!((first.start, first.length), (0, e.destructive_punch_len()), "exactly the file length");
+        assert!(dpe_unprepared(&e).is_err(), "greyed out once prepared");
+
+        // Material running past the file length: the file is still exactly that long.
+        let len = e.destructive_punch_len();
+        let s = e.session_mut();
+        let src = crate::io::add_source(
+            s,
+            "Long",
+            craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(id, "Long", src, 0, len - 2_400, 4_800));
+        e.execute("options.prepare_dpe_tracks", &json!({"tracks": [t.0]})).unwrap();
+        let first = e.session().track(t).unwrap().clips()[0].clone();
+        assert_eq!((first.start, first.length), (0, len), "not the material's length");
     }
     use super::*;
     #[test]

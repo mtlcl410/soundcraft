@@ -790,7 +790,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone" => "在没有可覆盖内容的地方新录制了 {count} 个片段：破坏性录音无法撤销",
         "{status}; {count} new clip(s) where there was nothing to record over" => "{status}；在没有可覆盖内容的地方新建了 {count} 个片段",
         " minutes" => " 分钟",
-        "Cannot record with DestructivePunch: {why}. Choose Options › Prepare DPE Tracks first." => "无法用 DestructivePunch 录音：{why}。请先选择“选项 › 准备 DPE 轨道”。",
+        "DestructivePunch can't play: {why}. Prepare DPE Tracks, then play again." => "DestructivePunch 无法播放：{why}。请准备 DPE 轨道，然后再次播放。",
         "The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes." => "轨道用 DestructivePunch 穿插录入时所需的最短文件，也是“选项 › 准备 DPE 轨道”生成的长度。",
         "DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone" => "DestructivePunch 已将 {n} 次穿插写入轨道文件：无法撤销",
         "Quad" => "四声道",

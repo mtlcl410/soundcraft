@@ -586,8 +586,9 @@ pub fn destructive_punch_file(s: &soundcraft_model::Session, track: TrackId, min
 /// DestructivePunch: write each track's punches of a pass ([`Recording::track_punches`]) from its
 /// take into its DestructivePunch file ([`destructive_punch_file`]) in place, each punch blended
 /// in and out of the old audio with a linear crossfade of `crossfade` samples at its edges. No
-/// clip, file or undo step is added, and the take files are removed afterwards. A track without a
-/// usable file, or the part of a punch past the end of its file, is left out and reported.
+/// clip, file or undo step is added, and the take files are removed afterwards. A punch stops at
+/// the end of the file (the file is never lengthened; nothing is reported); a track without a
+/// usable file is left out and reported.
 pub fn record_destructive_punches(
     e: &mut Engine,
     plan: &Recording,
@@ -640,9 +641,6 @@ pub fn record_destructive_punches(
         let recorded = Range::new(plan.start, plan.start.saturating_add(len));
         for punch in punches {
             let Some(piece) = punch.intersect(&recorded).and_then(|p| p.intersect(&span)).filter(|p| !p.is_empty()) else { continue };
-            if piece.end < punch.end {
-                out.problems.push("a punch went past the end of its DestructivePunch file: that part was not recorded".into());
-            }
             let n = usize::try_from(piece.len()).unwrap_or(0);
             let mut frames = take_frames(&parts, channels, piece.start - plan.start, n);
             let from = usize::try_from(piece.start - span.start).unwrap_or(0);
@@ -834,6 +832,16 @@ mod tests {
             assert!(on_disk[a..a + 40].windows(2).all(|w| w[1] > w[0]) && on_disk[b - 40..b].windows(2).all(|w| w[1] < w[0]));
         }
         assert!(on_disk[..1_000].iter().chain(&on_disk[1_400..2_000]).chain(&on_disk[2_600..]).all(|v| *v == 0.0), "nothing else changed");
+
+        // A punch held past the end of the file: recording stops at the end, silently; the file
+        // keeps its length.
+        write_wav(&take, 4_400, 0.5, SampleFormat::Float32);
+        let past = Recording { start: 0, track_punches: vec![(vox, vec![Range::new(3_800, 4_400)])], ..plan.clone() };
+        let done = record_destructive_punches(&mut e, &past, vec![(vox, take.clone())], 4_000, 40);
+        assert_eq!((done.written, done.problems.len()), (1, 0), "{:?}", done.problems);
+        let on_disk = read(&base);
+        assert_eq!(on_disk.len(), 4_000, "not lengthened");
+        assert!(on_disk[3_850..3_960].iter().all(|v| *v == 0.5), "the punch up to the end");
 
         // A track whose only clip starts later has no file to punch into.
         let other = e.execute("track.new", &json!({"name": "Gtr", "format": "mono"})).unwrap()["tracks"][0].as_u64().map(TrackId).unwrap();

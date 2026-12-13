@@ -95,6 +95,9 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        if self.refuse_unready_destructive_punch() {
+            return;
+        }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
             p.play(from, end, looped);
@@ -132,10 +135,6 @@ impl SoundApp {
             || self.punch_pass.is_some()
             || self.play_loop.is_some()
         {
-            return;
-        }
-        if let Some(why) = self.destructive_punch_unready() {
-            self.ui.status = why;
             return;
         }
         self.punch_pass = Some(PunchPass { tracks: trackpunch.then(Vec::new), ..PunchPass::default() });
@@ -213,7 +212,17 @@ impl SoundApp {
             .trackpunch_takers()
             .into_iter()
             .find_map(|t| soundcraft_engine::io::destructive_punch_file(self.engine.session(), t, min_len).err())?;
-        Some(crate::localized_format!("Cannot record with DestructivePunch: {why}. Choose Options › Prepare DPE Tracks first.", why = why))
+        Some(crate::localized_format!("DestructivePunch can't play: {why}. Prepare DPE Tracks, then play again.", why = why))
+    }
+
+    /// DestructivePunch with an enabled track that has no usable file: playback (and so
+    /// recording) does not start, and a dialog offers Cancel or Prepare DPE Tracks (after which
+    /// the user plays again). Returns whether it refused.
+    fn refuse_unready_destructive_punch(&mut self) -> bool {
+        let Some(why) = self.destructive_punch_unready() else { return false };
+        self.ui.status = why.clone();
+        self.dialogs.open = Some(crate::dialogs::Dialog::PrepareDpe { message: why });
+        true
     }
 
     /// Whether a click on `track`'s Record button does nothing: during a TrackPunch pass, a track
@@ -244,11 +253,22 @@ impl SoundApp {
         let takes: Vec<TrackId> = self.take_plan.as_ref().map(|p| p.takes.iter().map(|t| t.track).collect()).unwrap_or_default();
         let at = self.engine.transport.position;
         let recording = self.engine.transport.recording;
-        let armed: Vec<(TrackId, bool)> =
-            takes.iter().map(|t| (*t, recording && self.engine.session().track(*t).is_some_and(|tr| tr.mixer.record_arm))).collect();
+        // DestructivePunch: a track's recording stops at the end of its file; playback goes on.
+        let s = self.engine.session();
+        let file_end = |t: TrackId| {
+            destructive_punch_mode(&s.edit).then(|| soundcraft_engine::io::destructive_punch_file(s, t, 0).ok().map(|(_, span)| span.end)).flatten()
+        };
+        let armed: Vec<(TrackId, bool, Option<Samples>)> = takes
+            .iter()
+            .map(|t| {
+                let end = file_end(*t);
+                let on = recording && s.track(*t).is_some_and(|tr| tr.mixer.record_arm) && end.is_none_or(|e| at < e);
+                (*t, on, end)
+            })
+            .collect();
         let Some(tracks) = self.punch_pass.as_mut().and_then(|p| p.tracks.as_mut()) else { return };
         let mut changed = false;
-        for (track, on) in armed {
+        for (track, on, end) in armed {
             if !tracks.iter().any(|t| t.track == track) {
                 tracks.push(TrackPunches { track, punches: Vec::new(), open: None });
             }
@@ -256,7 +276,8 @@ impl SoundApp {
             match (on, entry.open) {
                 (true, None) => entry.open = Some(at),
                 (false, Some(from)) => {
-                    entry.punches.push(Range::new(from, at.max(from)));
+                    let to = end.map_or(at, |e| at.min(e));
+                    entry.punches.push(Range::new(from, to.max(from)));
                     entry.open = None;
                     changed = true;
                 }
@@ -360,8 +381,7 @@ impl SoundApp {
         let armed_audio = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
         let audio_tracks = if trackpunch { !takers.is_empty() } else { armed_audio };
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
-        if let Some(why) = self.destructive_punch_unready() {
-            self.ui.status = why;
+        if self.refuse_unready_destructive_punch() {
             return;
         }
         // Audio punches in on the fly only in the punch modes, QuickPunch (Options › Punch
@@ -1365,18 +1385,56 @@ mod tests {
     }
 
     /// DestructivePunch punches into each enabled track's file from the session start: without
-    /// one, Record says so and how to make it, and nothing records.
+    /// one, Play (and Record) is refused with a dialog offering Prepare DPE Tracks; after it,
+    /// Play starts. A track's recording stops at the end of its file while playback goes on.
     #[test]
-    fn destructive_punch_without_a_file_says_how_to_prepare_one() {
+    fn destructive_punch_without_a_file_refuses_play_and_offers_prepare() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let t = app.engine.session().tracks[0].id;
         app.run("options.destructive_punch", json!({"value": true})).unwrap();
         app.run("mix.trackpunch", json!({"tracks": [t.0]})).unwrap();
         app.run("mix.record_arm", json!({"tracks": [t.0], "value": true})).unwrap();
+        app.engine.destructive_punch_minutes = 1;
+        app.start_play(0, None, None);
+        assert!(!app.is_playing(), "Play is refused");
+        assert_eq!(app.dialogs.open_name(), Some("prepare_dpe"));
+        assert!(app.ui.status.contains("Prepare DPE Tracks"), "{}", app.ui.status);
+        app.dialogs.open = None;
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(1.0 / 60.0);
-        assert!(!app.engine.transport.recording);
-        assert!(app.ui.status.contains("Prepare DPE Tracks"), "{}", app.ui.status);
+        assert!(!app.engine.transport.recording && !app.is_playing(), "Record does not start either");
+        assert_eq!(app.dialogs.open_name(), Some("prepare_dpe"));
+        app.dialogs.open = None;
+
+        // A clip to prepare from, then Prepare DPE Tracks (the dialog's button) and Play again.
+        let s = app.engine.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_800]] };
+        let src = soundcraft_engine::io::add_source(s, "Take", audio, None, soundcraft_model::FileFormat::Wav);
+        let id = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(id, "Take", src, 0, 0, 4_800));
+        app.run("options.prepare_dpe_tracks", json!({})).unwrap();
+        app.start_play(0, None, None);
+        assert!(app.is_playing() && app.dialogs.open.is_none(), "{}", app.ui.status);
+
+        // Punched in near the end of the one-minute file: the punch stops at its end.
+        let len = app.engine.destructive_punch_len();
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track: t, path: std::env::temp_dir().join("soundcraft-dp-unused.wav"), channels: 1 }],
+            punches: Some(Vec::new()),
+            track_punches: Vec::new(),
+        });
+        app.engine.transport.recording = true;
+        app.engine.transport.position = len - 4_800;
+        app.follow_track_punches();
+        app.engine.transport.position = len + 48_000;
+        app.follow_track_punches();
+        let punches = app.punch_pass.as_ref().and_then(|p| p.tracks.clone()).unwrap();
+        assert_eq!(punches[0].punches, vec![Range::new(len - 4_800, len)], "recording stopped at the end of the file");
+        assert!(punches[0].open.is_none() && app.is_playing(), "playback goes on");
     }
 }

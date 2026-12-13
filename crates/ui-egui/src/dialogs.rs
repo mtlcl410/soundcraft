@@ -56,6 +56,8 @@ pub enum Dialog {
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+    // DestructivePunch refused to play: `message` says why; Prepare DPE Tracks or Cancel.
+    PrepareDpe { message: String },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -111,6 +113,7 @@ impl Dialogs {
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::PrepareDpe { .. } => "prepare_dpe",
         })
     }
 
@@ -509,6 +512,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::PrepareDpe { .. } => "DestructivePunch",
     }
     .to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
@@ -600,6 +604,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     name_field(ui, name);
                     if buttons(ui, "OK", enter) {
                         action = Some(("markers.edit".into(), json!({"id": id.0, "rename": name})));
+                    }
+                }
+                Dialog::PrepareDpe { message } => {
+                    ui.set_max_width(340.0);
+                    ui.label(message.as_str());
+                    if buttons(ui, "Prepare DPE Tracks", enter) {
+                        action = Some(("options.prepare_dpe_tracks".into(), json!({})));
                     }
                 }
                 Dialog::ClearClips { clips, sources, message } => {

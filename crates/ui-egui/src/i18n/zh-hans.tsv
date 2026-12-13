@@ -1428,7 +1428,7 @@ automation	trim	微调
 	Punch Recording is off: only the MIDI tracks punch in. Turn on Options › Punch Recording to punch in audio tracks too.	穿插录音已关闭：只有 MIDI 轨道穿插录入。打开“选项 › 穿插录音”即可同时穿插录入音频轨道。
 	Punched out: {n} punch(es) in this pass, placed at Stop	已穿插结束：本遍共 {n} 次穿插，停止时放置
 	 minutes	 分钟
-	Cannot record with DestructivePunch: {why}. Choose Options › Prepare DPE Tracks first.	无法用 DestructivePunch 录音：{why}。请先选择“选项 › 准备 DPE 轨道”。
+	DestructivePunch can't play: {why}. Prepare DPE Tracks, then play again.	DestructivePunch 无法播放：{why}。请准备 DPE 轨道，然后再次播放。
 	The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes.	轨道用 DestructivePunch 穿插录入时所需的最短文件，也是“选项 › 准备 DPE 轨道”生成的长度。
 	DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone	DestructivePunch 已将 {n} 次穿插写入轨道文件：无法撤销
 	TrackPunch enabled	已启用 TrackPunch
