@@ -178,10 +178,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    auto_click_track: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    auto_click_track_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +194,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            auto_click_track: app.ui.auto_click_track,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            auto_click_track_edited: false,
         }
     }
 
@@ -213,6 +217,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.auto_click_track_edited {
+            self.auto_click_track = app.ui.auto_click_track;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +228,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.auto_click_track_edited |= self.auto_click_track != before.auto_click_track;
     }
 }
 
@@ -254,6 +262,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    AutoClickTrack,
 }
 
 impl Control {
@@ -270,6 +279,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::AutoClickTrack => "Automatically Create Click Track in New Sessions",
         }
     }
 
@@ -686,7 +696,7 @@ const MIDI: &[Section] = &[
             Control::Check("Use MIDI to Tap Tempo"),
             Control::Check("Display Events as Modified by Real-Time Properties"),
             Control::Check("Use F11 for Wait for Note"),
-            Control::Check("Automatically Create Click Track in New Sessions"),
+            Control::AutoClickTrack,
             Control::Check("MIDI Input Monitoring Follows Selected Track"),
             Control::Value("Pencil Resolution for Controller Data", "30 ms"),
             Control::Value("Global MIDI Playback Offset", "0 samples"),
@@ -904,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.auto_click_track", json!({"value": draft.auto_click_track}));
             open = false;
             discard_drafts(app);
         }
@@ -1157,6 +1168,11 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                         ui.selectable_value(&mut draft.sends_default, level, crate::localization::text(level.label()));
                     }
                 },
+            );
+        }
+        Control::AutoClickTrack => {
+            crate::widgets::checkbox(ui, &mut draft.auto_click_track, label("Automatically Create Click Track in New Sessions")).on_hover_text(
+                crate::localization::text("File › New starts the session with a click track (Track › Create Click Track) and the click on."),
             );
         }
         Control::Check(text) => {
@@ -1604,6 +1620,26 @@ mod tests {
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
         }
+    }
+
+    /// Automatically Create Click Track in New Sessions applies on OK, and File › New follows it.
+    #[test]
+    fn auto_click_track_applies_on_ok_and_new_sessions_follow_it() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+        harness.run_steps(4);
+        harness.get_by_label("Automatically Create Click Track in New Sessions").click();
+        harness.run_steps(2);
+        assert!(!harness.state().ui.auto_click_track, "staged until OK");
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        let app = harness.state_mut();
+        assert!(app.ui.auto_click_track);
+        app.run("session.new", json!({})).unwrap();
+        assert!(app.engine.session().tracks.iter().any(|t| t.name == "Click"), "a new session has its click track");
+        assert!(!app.engine.is_dirty());
+        app.run("session.new", json!({"click_track": false})).unwrap();
+        assert!(!app.engine.session().tracks.iter().any(|t| t.name == "Click"), "unless the caller says otherwise");
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

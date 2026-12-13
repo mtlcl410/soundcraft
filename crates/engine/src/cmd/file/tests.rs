@@ -506,3 +506,20 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_new_session_can_start_with_a_click_track_without_an_undo_step() {
+    let mut e = Engine::default();
+    let r = e.execute("session.new", &json!({"click_track": true})).unwrap();
+    assert_eq!(r["click_track"], true);
+    let s = e.session();
+    let clicks: Vec<_> = s.tracks.iter().filter(|t| t.kind == TrackKind::Aux && t.name == "Click").collect();
+    assert_eq!(clicks.len(), 1, "one Click aux");
+    assert!(s.edit.click, "and the click on");
+    assert!(!e.can_undo(), "part of the new session, not an edit");
+    assert!(!e.is_dirty(), "so the new session has nothing to save yet");
+    // Without it, as before: no track, click off.
+    e.execute("session.new", &json!({})).unwrap();
+    assert!(e.session().tracks.iter().all(|t| t.kind == TrackKind::Master));
+    assert!(!e.session().edit.click);
+}

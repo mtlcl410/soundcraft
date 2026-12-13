@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.auto_click_track", "Automatically Create Click Track in New Sessions", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -900,6 +901,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
         }
+        "ui.auto_click_track" => toggle(&mut app.ui.auto_click_track),
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {
                 app.ui.undo_levels = usize::try_from(levels).unwrap_or(64).clamp(1, 64);

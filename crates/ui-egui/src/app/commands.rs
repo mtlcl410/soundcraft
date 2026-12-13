@@ -2,8 +2,15 @@ use super::{SoundApp, Value, bounce, menus};
 
 impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
-    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        // Preferences › MIDI › Automatically Create Click Track in New Sessions, unless the caller says.
+        if id == "session.new"
+            && let Some(p) = params.as_object_mut()
+            && !p.contains_key("click_track")
+        {
+            p.insert("click_track".into(), Value::Bool(self.ui.auto_click_track));
+        }
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }

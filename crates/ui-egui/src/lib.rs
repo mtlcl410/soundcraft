@@ -199,6 +199,8 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Preferences › MIDI › Automatically Create Click Track in New Sessions.
+    pub auto_click_track: bool,
 }
 
 impl Default for UiState {
@@ -273,6 +275,7 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            auto_click_track: false,
         }
     }
 }

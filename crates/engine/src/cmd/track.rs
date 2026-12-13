@@ -1037,13 +1037,18 @@ fn bypass_inserts(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
-    let s = e.session_mut();
+    let id = add_click_track(e.session_mut());
+    Ok(json!({"track": id}))
+}
+
+/// Track › Create Click Track on `s`: a mono Aux named Click, and Options › Click on.
+pub(crate) fn add_click_track(s: &mut Session) -> TrackId {
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
     if let Some(t) = s.track_mut(id) {
         t.comments = "click".into();
     }
     s.edit.click = true;
-    Ok(json!({"track": id}))
+    id
 }
 
 fn new_playlist(e: &mut Engine, p: &Value, dup: bool) -> Result<Value> {

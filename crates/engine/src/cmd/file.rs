@@ -11,7 +11,7 @@ use soundcraft_time::SampleRate;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo, click_track?: bool} — click_track: the new session starts with a click track (as Track › Create Click Track, without an undo step); the app passes its Automatically Create Click Track preference when it is not given", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             let missing = crate::io::open_session(e, &path)?;
@@ -263,9 +263,14 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => soundcraft_model::BitDepthSetting::Int24,
         };
     }
+    let click =
+        p.get("click_track").and_then(Value::as_bool).unwrap_or(false) && !s.tracks.iter().any(|t| t.kind == TrackKind::Aux && t.comments == "click");
+    if click {
+        super::track::add_click_track(&mut s);
+    }
     e.replace_session(s);
     e.path = None;
-    Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
+    Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz(), "click_track": click}))
 }
 
 #[cfg(any(unix, windows))]
