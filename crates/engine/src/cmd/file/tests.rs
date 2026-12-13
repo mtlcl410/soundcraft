@@ -523,3 +523,15 @@ fn a_new_session_can_start_with_a_click_track_without_an_undo_step() {
     assert!(e.session().tracks.iter().all(|t| t.kind == TrackKind::Master));
     assert!(!e.session().edit.click);
 }
+
+#[test]
+fn a_session_made_from_a_template_gets_no_click_track() {
+    let mut e = Engine::default();
+    let demo_tracks = crate::demo::demo_session().tracks.len();
+    let r = e.execute("session.new", &json!({"template": "demo", "click_track": true})).unwrap();
+    assert_eq!(r["click_track"], false);
+    assert_eq!(e.session().tracks.len(), demo_tracks, "only the template's tracks");
+    // A blank session still gets it.
+    let r = e.execute("session.new", &json!({"template": "blank", "click_track": true})).unwrap();
+    assert_eq!(r["click_track"], true);
+}
