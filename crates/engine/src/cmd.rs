@@ -67,6 +67,7 @@ pub use clip_more::is_looped;
 pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;
+pub use mix::{route_to_track_destinations, route_to_track_refusal};
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 
