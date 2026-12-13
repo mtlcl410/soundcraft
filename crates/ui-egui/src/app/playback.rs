@@ -409,6 +409,32 @@ impl SoundApp {
         }
     }
 
+    /// Move the playhead to `at` during playback. While Loop Playback goes round (a ruler click,
+    /// a marker), playback goes on from there without the loop, as playing from a place does. A
+    /// loop record pass keeps its loop.
+    fn locate_while_playing(&mut self, at: Samples) {
+        let ends_loop = self.play_loop.is_some() && !self.engine.transport.recording;
+        if let Some(p) = &self.player {
+            // One round for both places, so the loop start keeps the destination's cue.
+            match self.play_loop.filter(|looped| !ends_loop && looped.start != at) {
+                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+            }
+            if ends_loop {
+                p.play(at, None, None);
+            } else {
+                p.locate(at);
+            }
+        }
+        if let Some(sim) = &mut self.sim {
+            *sim = if ends_loop { (at, None, None) } else { (at, sim.1, sim.2) };
+        }
+        if ends_loop {
+            self.play_loop = None;
+        }
+        self.last_write_at = i64::MIN;
+    }
+
     /// Play from the selection, honouring loop playback and selection end.
     pub fn play_from_selection(&mut self) {
         let s = self.engine.session();
@@ -496,18 +522,7 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
+                        self.locate_while_playing(at);
                     }
                     self.engine.transport.position = at;
                 }
