@@ -257,12 +257,12 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         let (records, mixes) = (track.kind.has_playlist(), true);
         let implied = soundcraft_mix::solo_mutes(app.engine.session(), track);
         let keys = [
-            (HeaderKey::Rec, m.record_arm, false, "mix.record_arm", records),
-            (HeaderKey::Input, m.input_monitor, false, "mix.input_monitor", records),
-            (HeaderKey::Solo, m.solo, false, "mix.solo", mixes),
-            (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
+            (HeaderKey::Rec, m.record_arm, false, records),
+            (HeaderKey::Input, m.input_monitor, false, records),
+            (HeaderKey::Solo, m.solo, false, mixes),
+            (HeaderKey::Mute, m.mute, implied, mixes),
         ];
-        for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
+        for (i, (key, lit, implied, shown)) in keys.into_iter().enumerate() {
             if !shown {
                 continue;
             }
@@ -275,9 +275,7 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
                 match key {
                     HeaderKey::Solo => crate::solo_mute::solo_click(app, id, mods),
                     HeaderKey::Mute => crate::solo_mute::mute_click(app, id, mods),
-                    _ => {
-                        let _ = app.run(cmd, json!({"track": id.0}));
-                    }
+                    HeaderKey::Rec | HeaderKey::Input => crate::solo_mute::record_click(app, id, mods, key == HeaderKey::Input),
                 }
             }
         }

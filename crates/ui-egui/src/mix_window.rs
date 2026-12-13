@@ -740,11 +740,11 @@ fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
     if track.kind.has_playlist() {
         let input_label = crate::localized_format!("Input monitoring for {}", track.name);
         if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
-            let _ = app.run("mix.input_monitor", json!({"track": id.0}));
+            crate::solo_mute::record_click(app, id, row.input(|i| i.modifiers), true);
         }
         let record_label = crate::localized_format!("Record enable for {}", track.name);
         if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
-            let _ = app.run("mix.record_arm", json!({"track": id.0}));
+            crate::solo_mute::record_click(app, id, row.input(|i| i.modifiers), false);
         }
     }
     y += 22.0;

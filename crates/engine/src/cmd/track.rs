@@ -108,17 +108,23 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| super::track_more::mute_sends_where(e, p, 0, 10)
         ),
-        cmd!(noundo "track.set_record_to_input_only", "Set Record Tracks to Input Only", ["Track"], Some("Alt+K"), "{}", always, |e, _| {
-            let s = e.runtime_session_mut();
-            let mut n = 0;
-            for t in &mut s.tracks {
-                if t.mixer.record_arm {
-                    t.mixer.input_monitor = true;
-                    n += 1;
-                }
+        cmd!(
+            noundo "track.toggle_record_input_mode",
+            "Set Record Tracks to Input Only",
+            ["Track"],
+            Some("Alt+K"),
+            "{mode?: input_only|auto_input} (without `mode`: Input Only, or Auto Input when every record-enabled track already is Input Only)",
+            always,
+            |e, p| {
+                let input_only = match str_param(p, "mode") {
+                    None => !record_tracks_input_only(e.session()),
+                    Some("input_only") => true,
+                    Some("auto_input") => false,
+                    Some(other) => return Err(bad("track.toggle_record_input_mode", format!("unknown mode `{other}`: input_only or auto_input"))),
+                };
+                set_record_tracks_input_monitor(e, input_only)
             }
-            Ok(json!({"tracks": n}))
-        }),
+        ),
         cmd!(noundo "track.scroll_to", "Scroll to Track...", ["Track"], Some("Cmd+Alt+F"), "{track}", has_tracks, |e, p| {
             let t = track_param(e, "track.scroll_to", p, "track")?.ok_or_else(|| bad("track.scroll_to", "`track` required"))?;
             let s = e.session_mut();
@@ -249,6 +255,26 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Creates either one legacy row or several validated rows as one command.
+/// Whether at least one track is record-enabled and every record-enabled track monitors its input
+/// all the time (Input Only). The record-input toggle then goes back to Auto Input, and its menu
+/// item says so.
+pub fn record_tracks_input_only(s: &Session) -> bool {
+    let mut armed = s.tracks.iter().filter(|t| t.mixer.record_arm).peekable();
+    armed.peek().is_some() && armed.all(|t| t.mixer.input_monitor)
+}
+
+/// Input Only (`true`) or Auto Input (`false`) on every record-enabled track. Runtime state like
+/// the TrackInput button itself: no undo step, no document change.
+fn set_record_tracks_input_monitor(e: &mut Engine, input_only: bool) -> Result<Value> {
+    let s = e.runtime_session_mut();
+    let mut n = 0;
+    for t in s.tracks.iter_mut().filter(|t| t.mixer.record_arm) {
+        t.mixer.input_monitor = input_only;
+        n += 1;
+    }
+    Ok(json!({"tracks": n, "mode": if input_only { "input_only" } else { "auto_input" }}))
+}
+
 fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = if let Some(rows) = p.get("rows") {
         let rows = rows.as_array().ok_or_else(|| bad("track.new", "`rows` must be an array"))?;

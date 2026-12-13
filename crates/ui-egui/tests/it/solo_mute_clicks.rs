@@ -1,11 +1,11 @@
-//! Modifier clicks on the track headers' Solo and Mute buttons.
+//! Modifier clicks on the track headers' Solo, Mute, Record Enable and Input Monitoring buttons.
 
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::TrackKind;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const ALT: Modifiers = Modifiers { alt: true, ..Modifiers::NONE };
 const SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
@@ -122,4 +122,49 @@ fn alt_click_on_mute_sets_every_track_to_match() {
     assert!(!muted(&h).contains(&"Kick".to_string()));
     click(&mut h, "Mute for Snare", ALT);
     assert!(muted(&h).is_empty(), "{:?}", muted(&h));
+}
+
+const ALT_SHIFT: Modifiers = Modifiers { alt: true, shift: true, ..Modifiers::NONE };
+
+fn armed(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    on(h, |t| t.mixer.record_arm)
+}
+
+fn monitored(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    on(h, |t| t.mixer.input_monitor)
+}
+
+fn recordable(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    on(h, |t| t.kind.has_playlist())
+}
+
+/// Alt-click sets every audio, MIDI and Instrument track to the clicked button's new state;
+/// Alt-Shift-click on a selected track does it on the selected tracks only, and on an unselected
+/// track is a plain click. In the Edit window headers and the Mix window strips alike.
+#[test]
+fn alt_and_alt_shift_click_on_record_and_input_set_all_or_selected_tracks() {
+    for window in [MainWindow::Edit, MainWindow::Mix] {
+        let mut h = harness(false);
+        h.state_mut().ui.window = window;
+        let picked: Vec<_> = ["Kick", "Snare"].iter().map(|n| h.state().engine.session().track_by_name(n).unwrap().id).collect();
+        h.state_mut().engine.session_mut().edit.selected_tracks = picked;
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        for (prefix, state) in [("Record enable", armed as fn(&Harness<'_, SoundApp>) -> Vec<String>), ("Input monitoring", monitored)] {
+            let kick = format!("{prefix} for Kick");
+            click(&mut h, &kick, ALT);
+            assert_eq!(state(&h), recordable(&h), "{window:?} {prefix}: Alt-click sets every track");
+            click(&mut h, &kick, ALT);
+            assert!(state(&h).is_empty(), "{window:?} {prefix}: Alt-click on a lit button clears every track");
+            click(&mut h, &kick, ALT_SHIFT);
+            assert_eq!(state(&h), ["Kick", "Snare"], "{window:?} {prefix}: Alt-Shift-click sets the selected tracks");
+            click(&mut h, &format!("{prefix} for Bass"), ALT_SHIFT);
+            assert_eq!(state(&h), ["Kick", "Snare", "Bass"], "{window:?} {prefix}: on an unselected track it is a plain click");
+            click(&mut h, &format!("{prefix} for Snare"), ALT_SHIFT);
+            assert_eq!(state(&h), ["Bass"], "{window:?} {prefix}: Alt-Shift-click on a lit selected button clears the selection");
+            click(&mut h, &format!("{prefix} for Bass"), Modifiers::NONE);
+            assert!(state(&h).is_empty(), "{window:?} {prefix}: a plain click toggles the clicked track only");
+        }
+    }
 }

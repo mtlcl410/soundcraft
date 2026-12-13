@@ -1016,6 +1016,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Set Plugin Parameters" => "批量设置插件参数",
         "Set Preferences" => "设置首选项",
         "Set Record Tracks to Input Only" => "将录音轨道设为仅输入",
+        "Set Record Tracks to Auto Input" => "将录音轨道设为自动输入",
         "Set Send Surround Pan" => "设置发送环绕声像",
         "Set Surround Pan" => "设置环绕声像",
         "Set Tempo" => "设置速度",

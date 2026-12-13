@@ -1128,6 +1128,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Set Plugin Parameter" => "Régler un paramètre de plug-in",
         "Set Plugin Parameters" => "Régler les paramètres du plug-in",
         "Set Record Tracks to Input Only" => "Pistes armées en entrée seule",
+        "Set Record Tracks to Auto Input" => "Pistes armées en entrée automatique",
         "Set Send Surround Pan" => "Régler le pan surround du départ",
         "Set Surround Pan" => "Régler le pan surround",
         "Set Tempo" => "Définir le tempo",

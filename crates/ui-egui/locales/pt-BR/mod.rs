@@ -779,6 +779,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Session Info as Text..." => "Informações da sessão como texto...",
         "Session..." => "Sessão...",
         "Set Record Tracks to Input Only" => "Definir faixas de gravação apenas para entrada",
+        "Set Record Tracks to Auto Input" => "Definir faixas de gravação para entrada automática",
         "Setup" => "Configuração",
         "Shift..." => "Deslocar...",
         "Show / Hide..." => "Mostrar/ocultar...",

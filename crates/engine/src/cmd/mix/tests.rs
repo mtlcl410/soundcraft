@@ -455,7 +455,7 @@ fn live_input_states_are_transient_and_survive_document_history() {
     let history = e.undo_history();
 
     e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
-    e.execute("track.set_record_to_input_only", &json!({})).unwrap();
+    e.execute("track.toggle_record_input_mode", &json!({"mode": "input_only"})).unwrap();
     let mixer = &e.session().track(track).unwrap().mixer;
     assert!(mixer.record_arm && mixer.input_monitor);
     assert!(!e.is_dirty(), "live input state is not a document change");
@@ -549,4 +549,56 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     let mixer = &e.session().track(c).unwrap().mixer;
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
+}
+
+/// Alt+K toggles the record-enabled tracks between Input Only and Auto Input, and `mode` picks
+/// one way; tracks that are not record-enabled keep their TrackInput state, and
+/// none of it is a document change.
+#[test]
+fn record_tracks_toggle_between_input_only_and_auto_input() {
+    let mut e = Engine::default();
+    for _ in 0..3 {
+        e.execute("track.new", &json!({})).unwrap();
+    }
+    let ids: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+    let (a, b, idle) = (ids[0], ids[1], ids[2]);
+    e.execute("mix.record_arm", &json!({"tracks": [a, b], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [idle], "value": true})).unwrap();
+    e.mark_clean();
+    let history = e.undo_history();
+    let monitored =
+        |e: &Engine| ids.iter().map(|&t| e.session().tracks.iter().find(|x| x.id.0 == t).unwrap().mixer.input_monitor).collect::<Vec<_>>();
+    assert_eq!(crate::find_command("track.toggle_record_input_mode").unwrap().shortcut, Some("Alt+K"));
+    assert!(!crate::cmd::record_tracks_input_only(e.session()));
+
+    let r = e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert_eq!(r, json!({"tracks": 2, "mode": "input_only"}));
+    assert_eq!(monitored(&e), [true, true, true]);
+    assert!(crate::cmd::record_tracks_input_only(e.session()));
+    let r = e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert_eq!(r, json!({"tracks": 2, "mode": "auto_input"}));
+    assert_eq!(monitored(&e), [false, false, true], "the track that is not record-enabled keeps its TrackInput");
+
+    // A mixed state goes to Input Only first.
+    e.execute("mix.input_monitor", &json!({"tracks": [a], "value": true})).unwrap();
+    e.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+    assert_eq!(monitored(&e), [true, true, true]);
+
+    e.execute("track.toggle_record_input_mode", &json!({"mode": "auto_input"})).unwrap();
+    assert_eq!(monitored(&e), [false, false, true]);
+    e.execute("track.toggle_record_input_mode", &json!({"mode": "auto_input"})).unwrap();
+    assert_eq!(monitored(&e), [false, false, true], "a mode is set, not toggled");
+    e.execute("track.toggle_record_input_mode", &json!({"mode": "input_only"})).unwrap();
+    assert_eq!(monitored(&e), [true, true, true]);
+    assert!(e.execute("track.toggle_record_input_mode", &json!({"mode": "sometimes"})).is_err());
+    assert_eq!(monitored(&e), [true, true, true]);
+
+    assert!(!e.is_dirty(), "monitoring modes are live state");
+    assert_eq!(e.undo_history(), history, "no undo step");
+
+    // With nothing record-enabled the toggle changes nothing and offers Input Only.
+    e.execute("mix.record_arm", &json!({"tracks": [a, b], "value": false})).unwrap();
+    assert!(!crate::cmd::record_tracks_input_only(e.session()));
+    assert_eq!(e.execute("track.toggle_record_input_mode", &json!({})).unwrap(), json!({"tracks": 0, "mode": "input_only"}));
+    assert_eq!(monitored(&e), [true, true, true]);
 }

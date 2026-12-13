@@ -605,6 +605,11 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
             || crate::localization::text("Can't Redo").into(),
             |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
         )),
+        // The record-input toggle names what it will do: back to Auto Input once every
+        // record-enabled track is Input Only.
+        "track.toggle_record_input_mode" if soundcraft_engine::cmd::record_tracks_input_only(e.session()) => {
+            Some(crate::localization::text("Set Record Tracks to Auto Input").into())
+        }
         _ => None,
     }
 }
@@ -1174,6 +1179,24 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(!app.engine.is_dirty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_input_toggle_names_the_mode_it_switches_to() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.engine.execute("track.new", &json!({})).unwrap();
+        let path = "Track > Set Record Tracks to Input Only";
+        let id = command_for_path(path, &[]);
+        assert_eq!(id.as_deref(), Some("track.toggle_record_input_mode"));
+        let label = |app: &SoundApp| live_label(app, id.as_deref());
+        assert_eq!(label(&app), None, "nothing armed: the catalog label, Input Only");
+        assert!(item_state(&app, path, id.as_deref()).0);
+        app.engine.execute("mix.record_arm", &json!({"value": true, "tracks": [app.engine.session().tracks[0].id.0]})).unwrap();
+        assert_eq!(label(&app), None);
+        app.engine.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+        assert_eq!(label(&app).as_deref(), Some("Set Record Tracks to Auto Input"));
+        app.engine.execute("track.toggle_record_input_mode", &json!({})).unwrap();
+        assert_eq!(label(&app), None);
     }
 
     #[test]
