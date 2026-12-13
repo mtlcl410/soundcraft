@@ -550,3 +550,29 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+/// `mix.trackpunch` toggles audio tracks only, is live state (the session stays unmodified) and
+/// is cleared when another session is opened.
+#[test]
+fn trackpunch_enable_is_live_state_for_audio_tracks() {
+    let mut e = Engine::default();
+    let ids: Vec<u64> = e.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap()["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    let midi = e.execute("track.new", &json!({"kind": "midi"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.mark_clean();
+    let r = e.execute("mix.trackpunch", &json!({"tracks": [ids[0], midi]})).unwrap();
+    assert_eq!(r["value"], true);
+    assert_eq!(r["skipped"], json!([midi]), "a MIDI track is not punched per track");
+    assert!(e.trackpunch.contains(&soundcraft_model::TrackId(ids[0])));
+    assert!(!e.is_dirty(), "live state, not a change to the session");
+    assert!(e.execute("mix.trackpunch", &json!({"tracks": [midi]})).is_err());
+    e.execute("mix.trackpunch", &json!({"tracks": [ids[0]]})).unwrap();
+    assert!(e.trackpunch.is_empty(), "toggled off");
+    e.execute("mix.trackpunch", &json!({"tracks": [ids[0]], "value": true})).unwrap();
+    e.execute("session.new", &json!({})).unwrap();
+    assert!(e.trackpunch.is_empty(), "another session starts with none");
+}

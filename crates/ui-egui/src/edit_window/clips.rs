@@ -131,7 +131,7 @@ pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Sessio
     let sel = s.edit.selection;
     let (start, pass) = if s.edit.loop_record && !sel.is_empty() { (sel.start, Some(sel.len())) } else { (app.record_start, None) };
     // A punch pass records in the background: only its punches are drawn, as they will be placed.
-    let ranges: Vec<Option<Range>> = match app.live_punches() {
+    let ranges: Vec<Option<Range>> = match app.live_punches(track.id) {
         Some(punches) => punches.into_iter().map(Some).collect(),
         None => vec![app.punch],
     };

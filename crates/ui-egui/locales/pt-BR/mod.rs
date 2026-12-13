@@ -2035,6 +2035,11 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "Gravação punch desligada: só as faixas MIDI entram em punch. Ative Opções › Gravação punch para fazer punch também nas faixas de áudio."
         }
         "Punched out: {n} punch(es) in this pass, placed at Stop" => "Punch encerrado: {n} punch(es) nesta passagem, colocados ao parar",
+        "TrackPunch enabled" => "TrackPunch ativado",
+        "No track is enabled for TrackPunch: right-click a track's Record button (Control-click on a Mac) to enable it, then record." => {
+            "Nenhuma faixa está ativada para TrackPunch: clique com o botão direito no botão Gravar de uma faixa (Control-clique no Mac) para ativá-la e depois grave."
+        }
+        "no audio track is enabled for TrackPunch" => "nenhuma faixa de áudio está ativada para TrackPunch",
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

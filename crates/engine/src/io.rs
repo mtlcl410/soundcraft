@@ -1107,12 +1107,23 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+    plan_takes_for(e, unsaved_dir, input_channels, |t| t.mixer.record_arm)
+}
+
+/// [`plan_takes`] for the active audio tracks `pick` chooses (the TrackPunch-enabled ones, say)
+/// instead of the record-enabled ones.
+pub fn plan_takes_for(
+    e: &Engine,
+    unsaved_dir: &Path,
+    input_channels: usize,
+    pick: impl Fn(&soundcraft_model::Track) -> bool,
+) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
     s.tracks
         .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
+        .filter(|t| pick(t) && t.kind == TrackKind::Audio && !t.inactive)
         .map(|t| {
             let first = match &t.mixer.input {
                 soundcraft_model::Route::Hardware(h) => {

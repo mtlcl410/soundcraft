@@ -211,6 +211,9 @@ pub struct Engine {
     /// Counts the changes of the undo history (a step made, undone, redone or the history
     /// cleared), so a caller can tell nothing changed it since it last looked.
     history_serial: u64,
+    /// The audio tracks enabled for per-track punching (Options › TrackPunch): live state like
+    /// record enable, never saved with the session.
+    pub trackpunch: Vec<TrackId>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -248,6 +251,7 @@ impl Engine {
             merge_key: None,
             merge_hold: None,
             history_serial: 0,
+            trackpunch: Vec::new(),
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -317,6 +321,7 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.history_serial = self.history_serial.wrapping_add(1);
+        self.trackpunch.clear();
         self.last_selection = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;

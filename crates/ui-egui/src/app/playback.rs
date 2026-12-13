@@ -17,6 +17,10 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 const PUNCH_RECORDING_OFF: &str =
     "Punch Recording is off: Record during playback does not punch in audio tracks. Turn on Options › Punch Recording, or record from a selection.";
 
+/// The status line when TrackPunch is the Record mode and no audio track is enabled for it.
+const NO_TRACKPUNCH_TRACK: &str =
+    "No track is enabled for TrackPunch: right-click a track's Record button (Control-click on a Mac) to enable it, then record.";
+
 /// The status line when Record during playback punches in the MIDI tracks only, because no punch
 /// mode is on (Normal, Loop or Destructive Record).
 const PUNCH_RECORDING_MIDI_ONLY: &str =
@@ -34,6 +38,34 @@ pub(crate) struct PunchPass {
     /// The undo history's serial right after this pass last placed clips: a later part of the
     /// pass joins that step while nothing else has changed the history since.
     joined: Option<u64>,
+    /// TrackPunch: each recorded track's own punches and the one it has under way. A track
+    /// records while the transport is punched in and the track is record-enabled.
+    pub(crate) tracks: Option<Vec<TrackPunches>>,
+}
+
+/// One track's punches in a TrackPunch pass.
+#[derive(Debug, Clone)]
+pub(crate) struct TrackPunches {
+    pub(crate) track: TrackId,
+    pub(crate) punches: Vec<Range>,
+    pub(crate) open: Option<Samples>,
+}
+
+/// Whether TrackPunch is the Record mode: tracks are punched one by one with their Record buttons.
+fn trackpunch_mode(edit: &soundcraft_model::EditState) -> bool {
+    edit.record_mode == "trackpunch"
+}
+
+/// Each track's punches of a TrackPunch pass, the one under way closed at `stop` when given (left
+/// out otherwise).
+fn track_punch_list(tracks: &[TrackPunches], stop: Option<Samples>) -> Vec<(TrackId, Vec<Range>)> {
+    tracks
+        .iter()
+        .map(|t| {
+            let open = t.open.zip(stop).map(|(from, to)| Range::new(from, to.max(from)));
+            (t.track, t.punches.iter().copied().chain(open).collect())
+        })
+        .collect()
 }
 
 impl SoundApp {
@@ -79,14 +111,27 @@ impl SoundApp {
     /// cuts its clip from this pass's file. Without an input to record from, the first punch arms
     /// it instead. A loop played round has no single timeline position per sample of the file,
     /// so it is not recorded in the background.
+    ///
+    /// In TrackPunch the TrackPunch-enabled audio tracks record in the background instead, whether
+    /// record-enabled or not, so any of them can be punched in on its own later in the pass.
     fn begin_punch_pass(&mut self, from: Samples) {
-        let quickpunch = self.engine.session().edit.quickpunch;
-        if !quickpunch || self.engine.transport.recording || self.take_plan.is_some() || self.punch_pass.is_some() || self.play_loop.is_some() {
+        let edit = &self.engine.session().edit;
+        let (quickpunch, trackpunch) = (edit.quickpunch, trackpunch_mode(edit));
+        if !(quickpunch || trackpunch)
+            || self.engine.transport.recording
+            || self.take_plan.is_some()
+            || self.punch_pass.is_some()
+            || self.play_loop.is_some()
+        {
             return;
         }
-        self.punch_pass = Some(PunchPass::default());
+        self.punch_pass = Some(PunchPass { tracks: trackpunch.then(Vec::new), ..PunchPass::default() });
         self.engine.transport.punch_pass = true;
-        let audio = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        let audio = if trackpunch {
+            !self.trackpunch_takers().is_empty()
+        } else {
+            self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi())
+        };
         if !audio {
             return;
         }
@@ -99,16 +144,100 @@ impl SoundApp {
         }
     }
 
-    /// The ranges of a punch pass's files that will be placed, as far as it went: its punches and
-    /// the one under way (to the end of the punch range, if any). `None` outside a punch pass.
-    pub(crate) fn live_punches(&self) -> Option<Vec<Range>> {
+    /// The ranges of `track`'s file in a punch pass that will be placed, as far as it went: its
+    /// punches and the one under way (to the end of the punch range, if any). `None` outside a
+    /// punch pass.
+    pub(crate) fn live_punches(&self, track: TrackId) -> Option<Vec<Range>> {
         let pass = self.punch_pass.as_ref()?;
-        let open = pass.open.map(|from| Range::new(from, Samples::MAX));
+        let (punches, open) = match &pass.tracks {
+            Some(tracks) => tracks.iter().find(|t| t.track == track).map_or((&[][..], None), |t| (t.punches.as_slice(), t.open)),
+            None => (pass.punches.as_slice(), pass.open),
+        };
+        let open = open.map(|from| Range::new(from, Samples::MAX));
         let limit = |r: Range| match self.punch {
             Some(p) => p.intersect(&r),
             None => Some(r),
         };
-        Some(pass.punches.iter().copied().chain(open).filter_map(limit).collect())
+        Some(punches.iter().copied().chain(open).filter_map(limit).collect())
+    }
+
+    /// The Record button gesture that enables tracks for TrackPunch, in TrackPunch mode: a right
+    /// click (or Control-click on a Mac) toggles `track`; with Option/Alt it toggles every audio
+    /// track, with Option/Alt and Shift the selected tracks. Returns whether `resp` was that gesture.
+    pub(crate) fn trackpunch_gesture(&mut self, track: TrackId, resp: &egui::Response) -> bool {
+        if !trackpunch_mode(&self.engine.session().edit) {
+            return false;
+        }
+        let m = resp.ctx.input(|i| i.modifiers);
+        let mac = resp.ctx.os() == egui::os::OperatingSystem::Mac;
+        if !(resp.secondary_clicked() || (resp.clicked() && mac && m.ctrl && !m.command)) {
+            return false;
+        }
+        let params = if m.alt && m.shift {
+            json!({})
+        } else if m.alt {
+            let s = self.engine.session();
+            json!({"tracks": s.tracks.iter().filter(|t| t.kind == soundcraft_model::TrackKind::Audio).map(|t| t.id.0).collect::<Vec<_>>()})
+        } else {
+            json!({"tracks": [track.0]})
+        };
+        if let Err(err) = self.run("mix.trackpunch", params) {
+            self.ui.status = err.to_string();
+        }
+        true
+    }
+
+    /// The active audio tracks enabled for TrackPunch: the ones a TrackPunch pass records.
+    fn trackpunch_takers(&self) -> Vec<TrackId> {
+        let s = self.engine.session();
+        self.engine
+            .trackpunch
+            .iter()
+            .copied()
+            .filter(|t| s.track(*t).is_some_and(|tr| !tr.inactive && tr.kind == soundcraft_model::TrackKind::Audio))
+            .collect()
+    }
+
+    /// TrackPunch: opens or closes each recorded track's punch at the playhead as its state
+    /// changes. A track records while the transport is punched in and the track is
+    /// record-enabled, so a Record button click during the pass punches that track alone.
+    pub(crate) fn follow_track_punches(&mut self) {
+        let Some(pass) = &self.punch_pass else { return };
+        if pass.tracks.is_none() {
+            return;
+        }
+        let takes: Vec<TrackId> = self.take_plan.as_ref().map(|p| p.takes.iter().map(|t| t.track).collect()).unwrap_or_default();
+        let at = self.engine.transport.position;
+        let recording = self.engine.transport.recording;
+        let armed: Vec<(TrackId, bool)> =
+            takes.iter().map(|t| (*t, recording && self.engine.session().track(*t).is_some_and(|tr| tr.mixer.record_arm))).collect();
+        let Some(tracks) = self.punch_pass.as_mut().and_then(|p| p.tracks.as_mut()) else { return };
+        let mut changed = false;
+        for (track, on) in armed {
+            if !tracks.iter().any(|t| t.track == track) {
+                tracks.push(TrackPunches { track, punches: Vec::new(), open: None });
+            }
+            let Some(entry) = tracks.iter_mut().find(|t| t.track == track) else { continue };
+            match (on, entry.open) {
+                (true, None) => entry.open = Some(at),
+                (false, Some(from)) => {
+                    entry.punches.push(Range::new(from, at.max(from)));
+                    entry.open = None;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            let closed = track_punch_list(tracks, None);
+            if let Some(plan) = &mut self.take_plan {
+                plan.track_punches = closed;
+                plan.punches = Some(Vec::new());
+            }
+            if let Some(root) = self.autosave_dir.clone() {
+                self.queue_autosave(root);
+            }
+        }
     }
 
     /// Whether a part of the punch pass placed now joins the undo step the pass made already.
@@ -167,7 +296,11 @@ impl SoundApp {
     }
 
     fn start_recording(&mut self) {
-        let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
+        // TrackPunch records the TrackPunch-enabled tracks, record-enabled or not: each is punched
+        // in later with its own Record button.
+        let trackpunch = trackpunch_mode(&self.engine.session().edit);
+        let takers = if trackpunch { self.trackpunch_takers() } else { Vec::new() };
+        let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm) || !takers.is_empty();
         if !armed {
             let why = if self.engine.session().tracks.is_empty() {
                 crate::localization::text("Nothing to record on yet: add a track with Track › New…, then click its R button.")
@@ -181,9 +314,14 @@ impl SoundApp {
         // A pass records audio, MIDI or both: it needs one of them ready. The audio input is
         // only opened for audio tracks. An inactive track keeps its record button but takes no
         // part (`plan_takes` leaves it out too), so it must not make the pass an audio one.
-        let audio_tracks = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        let armed_audio = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
+        let audio_tracks = if trackpunch { !takers.is_empty() } else { armed_audio };
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();
+        if trackpunch && armed_audio && takers.is_empty() && !midi_ready {
+            self.ui.status = crate::localization::text(NO_TRACKPUNCH_TRACK).into();
+            return;
+        }
         // Pro Tools punches audio in on the fly only in the punch modes, QuickPunch (Options ›
         // Punch Recording), TrackPunch and DestructivePunch: in Normal, Loop and Destructive
         // Record an audio punch is a record range set before recording, while MIDI punches in
@@ -269,8 +407,9 @@ impl SoundApp {
             self.punch = (!sel.is_empty()).then_some(sel);
             // With Punch Recording on, a pass started in record is a punch pass punched in from
             // its start (the punch range, when there is one, still bounds what is kept).
-            if e.quickpunch {
-                self.punch_pass = Some(PunchPass { open: Some(if sel.is_empty() { from } else { sel.start }), ..PunchPass::default() });
+            if e.quickpunch || trackpunch {
+                let open = Some(if sel.is_empty() { from } else { sel.start });
+                self.punch_pass = Some(PunchPass { open, tracks: trackpunch.then(Vec::new), ..PunchPass::default() });
                 self.engine.transport.punch_pass = true;
             }
             let end = (!sel.is_empty()).then_some(sel.end + post);
@@ -284,7 +423,15 @@ impl SoundApp {
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, pass: Option<Samples>) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
         let punches = self.punch_pass.as_ref().map(|p| p.punches.clone());
-        self.take_plan = Some(soundcraft_engine::io::Recording { start: self.record_start, pass, punch: self.punch, rate, takes, punches });
+        self.take_plan = Some(soundcraft_engine::io::Recording {
+            start: self.record_start,
+            pass,
+            punch: self.punch,
+            rate,
+            takes,
+            punches,
+            track_punches: Vec::new(),
+        });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
         }
@@ -303,9 +450,18 @@ impl SoundApp {
             None => self.fallback_take_dir()?,
         };
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
+        let trackpunch = trackpunch_mode(&self.engine.session().edit).then(|| self.engine.trackpunch.clone());
+        let plan = match &trackpunch {
+            Some(tracks) => soundcraft_engine::io::plan_takes_for(&self.engine, &unsaved_dir, r.channels, |t| tracks.contains(&t.id)),
+            None => soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels),
+        };
         if plan.is_empty() {
-            return Err(crate::localization::text("no audio track is record-enabled").into());
+            let why = if trackpunch_mode(&self.engine.session().edit) {
+                "no audio track is enabled for TrackPunch"
+            } else {
+                "no audio track is record-enabled"
+            };
+            return Err(crate::localization::text(why).into());
         }
         // The takes are unsaved work: on Unix the folder they go into is owner-only, like the
         // autosaves, before the recorder makes anything in it (other systems get the folder's
@@ -353,6 +509,7 @@ impl SoundApp {
         if let Some(p) = &mut self.punch_pass {
             p.open = Some(at);
         }
+        self.follow_track_punches();
     }
 
     /// Punches out of a punch pass while it plays on: the punch under way ends here and its MIDI
@@ -367,6 +524,7 @@ impl SoundApp {
                 None => p.set_recording(false),
             }
         }
+        self.follow_track_punches();
         let midi_confirmed = self.await_midi_capture(midi_pass);
         let engine_at = self.player.as_ref().map(|p| p.position());
         let at = super::midi::pass_stop(engine_at, self.engine.transport.position);
@@ -375,8 +533,9 @@ impl SoundApp {
         if let Some(p) = &mut self.punch_pass {
             p.punches.push(punch);
         }
-        let punches = self.punch_pass.as_ref().map(|p| p.punches.clone());
-        if let Some(plan) = &mut self.take_plan {
+        // (TrackPunch keeps each track's own punches in the plan: `follow_track_punches`.)
+        let punches = self.punch_pass.as_ref().filter(|p| p.tracks.is_none()).map(|p| p.punches.clone());
+        if let Some(plan) = self.take_plan.as_mut().filter(|_| punches.is_some()) {
             plan.punches = punches;
             if let Some(root) = self.autosave_dir.clone() {
                 self.queue_autosave(root);
@@ -441,6 +600,7 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
             punches: None,
+            track_punches: Vec::new(),
         });
         // The punch under way ends at the stop; the MIDI of the pass covers that punch only.
         let open = pass.as_mut().and_then(|p| p.open.take());
@@ -450,10 +610,14 @@ impl SoundApp {
                 p.punches.push(Range::new(from, stopped_at.max(from)));
             }
             plan.punches = Some(p.punches.clone());
+            if let Some(tracks) = &p.tracks {
+                plan.punches = Some(Vec::new());
+                plan.track_punches = track_punch_list(tracks, Some(stopped_at));
+            }
         }
         let joins = pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial());
         let ids = soundcraft_engine::io::place_recording_in_pass(&mut self.engine, &plan, takes, joins);
-        let punches = plan.punches.as_ref().map(Vec::len);
+        let punches = plan.punches.as_ref().map(|p| p.len() + plan.track_punches.iter().map(|(_, r)| r.len()).sum::<usize>());
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -731,6 +895,8 @@ impl SoundApp {
                 TransportRequest::AllNotesOff => {}
             }
         }
+        // TrackPunch: a Record button clicked during the pass punches its track at the playhead.
+        self.follow_track_punches();
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();
@@ -826,6 +992,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             punches: None,
+            track_punches: Vec::new(),
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -900,6 +1067,9 @@ mod tests {
         for id in ["options.quickpunch", "options.trackpunch", "options.destructive_punch"] {
             let mut app = playing_with_armed("mono");
             app.run(id, json!({"value": true})).unwrap();
+            // TrackPunch records the tracks enabled for it.
+            let track = app.engine.session().tracks[0].id;
+            app.run("mix.trackpunch", json!({"tracks": [track.0], "value": true})).unwrap();
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(1.0 / 60.0);
             assert!(!app.ui.status.contains("Punch Recording"), "{id}: {}", app.ui.status);
@@ -956,6 +1126,7 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             punches: Some(Vec::new()),
+            track_punches: Vec::new(),
         });
         (app, track, take)
     }
@@ -1018,5 +1189,70 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty());
         assert!(!take.exists(), "a pass without a punch leaves no file");
         assert_eq!(app.ui.status, status, "playing through says nothing");
+    }
+
+    /// TrackPunch: both tracks enabled for it record in the background from play start; with the
+    /// transport punched in, each track records while its Record button is on, so arming and
+    /// disarming one track punches it alone. Stop places each track's own punches in one step.
+    #[test]
+    fn trackpunch_punches_each_track_with_its_own_record_button() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (a, b) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        app.run("mix.trackpunch", json!({"tracks": [a.0, b.0]})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [b.0], "value": true})).unwrap();
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 240_000]] };
+        let files: Vec<_> =
+            ["tp-a", "tp-b"].iter().map(|n| std::env::temp_dir().join(format!("soundcraft-{n}-{}.wav", std::process::id()))).collect();
+        for f in &files {
+            std::fs::write(f, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        }
+        app.start_play(0, None, None);
+        assert!(app.punch_pass.as_ref().is_some_and(|p| p.tracks.is_some()), "a TrackPunch pass");
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: [a, b].iter().zip(&files).map(|(t, f)| soundcraft_engine::io::Take { track: *t, path: f.clone(), channels: 1 }).collect(),
+            punches: Some(Vec::new()),
+            track_punches: Vec::new(),
+        });
+        record_at(&mut app, 24_000);
+        assert!(app.engine.transport.recording, "the transport punches in");
+        app.engine.transport.position = 48_000;
+        app.run("mix.record_arm", json!({"tracks": [a.0], "value": true})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.engine.transport.position = 96_000;
+        app.run("mix.record_arm", json!({"tracks": [a.0], "value": false})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let history = app.engine.undo_history().len();
+        app.engine.transport.position = 144_000;
+        app.stop_play();
+        let spans =
+            |t: TrackId| app.engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect::<Vec<_>>();
+        assert_eq!(spans(a), vec![(48_000, 96_000, 48_000)], "A punched by its own button");
+        assert_eq!(spans(b), vec![(24_000, 144_000, 24_000)], "B recorded from the transport punch-in to Stop");
+        assert_eq!(app.engine.undo_history().len(), history + 1, "one undo step for the pass");
+        for f in &files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// TrackPunch with record-enabled audio tracks but none enabled for TrackPunch: Record says
+    /// how to enable one instead of recording nothing.
+    #[test]
+    fn trackpunch_without_an_enabled_track_says_how_to_enable_one() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let t = app.engine.session().tracks[0].id;
+        app.run("options.trackpunch", json!({"value": true})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [t.0], "value": true})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording);
+        assert!(app.ui.status.contains("TrackPunch"), "{}", app.ui.status);
     }
 }

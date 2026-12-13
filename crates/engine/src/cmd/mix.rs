@@ -52,6 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             |tr| tr.mixer.record_arm
         )),
+        cmd!(noundo "mix.trackpunch", "TrackPunch Enable", [], None, "{tracks?, value?: bool} — enable audio tracks for per-track punching in TrackPunch mode (toggles when omitted); live state, not saved", has_selection, trackpunch),
         cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
             e,
             p,
@@ -217,6 +218,24 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
         set(s, *t, v);
     }
     Ok(json!({"value": v}))
+}
+
+/// `mix.trackpunch`: enable or disable audio tracks for per-track punching. Other track kinds
+/// are left out and named in the reply; a call that names none of the audio tracks is refused.
+fn trackpunch(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "mix.trackpunch", p)?;
+    let s = e.session();
+    let audio = |t: &TrackId| s.track(*t).is_some_and(|tr| tr.kind == soundcraft_model::TrackKind::Audio);
+    let (ok, skipped): (Vec<TrackId>, Vec<TrackId>) = tracks.into_iter().partition(audio);
+    if ok.is_empty() {
+        return Err(bad("mix.trackpunch", "TrackPunch is for audio tracks"));
+    }
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !ok.iter().all(|t| e.trackpunch.contains(t)));
+    e.trackpunch.retain(|t| !ok.contains(t));
+    if v {
+        e.trackpunch.extend(&ok);
+    }
+    Ok(json!({"value": v, "tracks": ok.iter().map(|t| t.0).collect::<Vec<_>>(), "skipped": skipped.iter().map(|t| t.0).collect::<Vec<_>>()}))
 }
 
 /// Toggle live input flags without marking the saved document as changed.

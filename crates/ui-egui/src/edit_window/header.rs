@@ -234,8 +234,17 @@ fn toggle_keys(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
             (HeaderKey::Solo, m.solo, false, "mix.solo", mixes),
             (HeaderKey::Mute, m.mute, implied, "mix.mute", mixes),
         ];
+        let punch = app.engine.trackpunch.contains(&id);
         for (i, (key, lit, implied, cmd, shown)) in keys.into_iter().enumerate() {
-            if shown && header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), id, &track.name, key, lit, implied).clicked() {
+            if !shown {
+                continue;
+            }
+            let punch = punch && key == HeaderKey::Rec;
+            let resp = header_toggle(ui, at(23.0 + i as f32 * 26.0, 20.0, 16.0, 16.0), track, key, lit, implied, punch);
+            if key == HeaderKey::Rec && app.trackpunch_gesture(id, &resp) {
+                continue;
+            }
+            if resp.clicked() {
                 let _ = app.run(cmd, json!({"track": id.0}));
             }
         }
@@ -477,7 +486,10 @@ enum HeaderKey {
 
 /// Record, input, solo or mute: `lit` gives the key its colour, `implied` a dark shade of it (a
 /// mute that another track's solo implies). Record keys stay dark red when off, as in Pro Tools.
-fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: HeaderKey, lit: bool, implied: bool) -> egui::Response {
+/// `punch`: the track is enabled for TrackPunch (Record button only): the button is ringed in the
+/// TrackPunch colour and its name says so.
+fn header_toggle(ui: &Ui, r: Rect, track: &Track, key: HeaderKey, lit: bool, implied: bool, punch: bool) -> egui::Response {
+    let track_name = track.name.as_str();
     let t = Tokens::current();
     let (source_label, color) = match key {
         HeaderKey::Rec => ("Record enable", t.rec),
@@ -494,8 +506,11 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
         HeaderKey::Solo => "S",
         HeaderKey::Mute => "M",
     };
-    let name = crate::localized_format!("{} for {}", label, track_name);
-    let resp = ui.interact(r, ui.scope_id().with((source_label, track.0)), Sense::click());
+    let mut name = crate::localized_format!("{} for {}", label, track_name);
+    if punch {
+        name = format!("{name} ({})", crate::localization::text("TrackPunch enabled"));
+    }
+    let resp = ui.interact(r, ui.scope_id().with((source_label, track.id.0)), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), lit, &name));
     let rec = key == HeaderKey::Rec;
     let (tint, k) = if lit {
@@ -518,6 +533,9 @@ fn header_toggle(ui: &Ui, r: Rect, track: TrackId, track_name: &str, key: Header
     };
     if rec {
         ui.painter().circle_filled(r.center(), 4.0, if lit { Color32::WHITE } else { t.text.lerp_to_gamma(color, 0.3) });
+        if punch {
+            ui.painter().rect_stroke(r, 2.0, Stroke::new(2.0, t.punch_enabled), StrokeKind::Inside);
+        }
     } else {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, badge, bold(11.0), ink);
     }
