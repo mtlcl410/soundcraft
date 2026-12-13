@@ -199,6 +199,8 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Preferences › Metering › Calibration Reference Level (dBFS): the level meters mark.
+    pub meter_reference_db: f32,
 }
 
 impl Default for UiState {
@@ -273,6 +275,7 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            meter_reference_db: widgets::DEFAULT_METER_REFERENCE_DB,
         }
     }
 }

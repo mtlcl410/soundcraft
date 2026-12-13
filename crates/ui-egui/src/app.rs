@@ -211,6 +211,7 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
+        crate::widgets::set_meter_reference(self.ui.meter_reference_db);
         let light = theme::wants_light(ctx, self.ui.theme);
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);

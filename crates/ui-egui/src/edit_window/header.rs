@@ -589,6 +589,7 @@ fn header_meter(ui: &Ui, r: Rect, md: &crate::MeterDisplay, channels: usize) {
                 p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(lv.min(hi))..=y(lo)), 0.0, col);
             }
         }
+        crate::widgets::meter_reference_mark(p, bar.x_range(), bar.max.y, bar.height());
         let hv = level_pos(md.hold.get(ch).copied().unwrap_or(0.0));
         if hv > 0.01 {
             p.hline(bar.x_range(), y(hv), Stroke::new(1.0, if hv > red { t.meter_red } else { t.meter_yellow }));

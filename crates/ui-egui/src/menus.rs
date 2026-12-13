@@ -88,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.meter_reference", "Calibration Reference Level", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -899,6 +900,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.meter_reference" => {
+            // `{db}` sets it (−40..=0 dBFS); without, it is read back.
+            match p.get("db") {
+                None => {}
+                Some(v) => {
+                    let Some(db) = v.as_f64().filter(|d| d.is_finite()) else {
+                        return Some(Err("`db` is a level in dBFS, -40..=0".into()));
+                    };
+                    app.ui.meter_reference_db = (db as f32).clamp(-40.0, 0.0);
+                    crate::widgets::set_meter_reference(app.ui.meter_reference_db);
+                }
+            }
+            json!({"db": app.ui.meter_reference_db})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {

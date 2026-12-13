@@ -178,10 +178,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    meter_reference_db: f32,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    meter_reference_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +194,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            meter_reference_db: app.ui.meter_reference_db,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            meter_reference_edited: false,
         }
     }
 
@@ -213,6 +217,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.meter_reference_edited {
+            self.meter_reference_db = app.ui.meter_reference_db;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +228,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.meter_reference_edited |= self.meter_reference_db != before.meter_reference_db;
     }
 }
 
@@ -254,6 +262,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    CalibrationReference,
 }
 
 impl Control {
@@ -270,6 +279,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::CalibrationReference => "Calibration Reference Level",
         }
     }
 
@@ -615,7 +625,7 @@ const METERING: &[Section] = &[
         controls: &[
             Control::Radios("Peak Hold", &["3 Seconds", "Infinite", "None"]),
             Control::Radios("Clip Indication", &["3 Seconds", "Infinite", "None"]),
-            Control::Value("Calibration Reference Level", "−18 dB"),
+            Control::CalibrationReference,
         ],
     },
     Section {
@@ -904,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.meter_reference", json!({"db": draft.meter_reference_db}));
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1169,20 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::CalibrationReference => {
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Calibration Reference Level"));
+                ui.add(
+                    egui::DragValue::new(&mut draft.meter_reference_db)
+                        .range(-40.0..=0.0)
+                        .speed(0.5)
+                        .fixed_decimals(1)
+                        .suffix(crate::localization::text(" dB")),
+                )
+                .labelled_by(caption.id)
+                .on_hover_text(crate::localization::text("The level, in dBFS, that every meter marks with a light line, to line signals up with."));
+            });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1604,6 +1629,29 @@ mod tests {
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
         }
+    }
+
+    /// The Calibration Reference Level is typed in dB, applied on OK, and read by the meters.
+    #[test]
+    fn calibration_reference_applies_on_ok_and_reaches_the_meters() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Metering;
+        harness.run_steps(4);
+        assert_eq!(harness.state().ui.meter_reference_db, -18.0, "−18 dBFS at first");
+        harness.get_by_label("Calibration Reference Level").click();
+        harness.run_steps(2);
+        harness.event(egui::Event::Text("-20".into()));
+        harness.run_steps(1);
+        harness.key_press(Key::Tab);
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.meter_reference_db, -18.0, "staged until OK");
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.meter_reference_db, -20.0);
+        assert_eq!(crate::widgets::meter_reference(), -20.0, "the meters mark the new level");
+        // By command too, kept within −40..=0 dBFS.
+        assert_eq!(harness.state_mut().run("ui.meter_reference", json!({"db": -60})).unwrap()["db"], -40.0);
+        assert!(harness.state_mut().run("ui.meter_reference", json!({"db": "loud"})).is_err());
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

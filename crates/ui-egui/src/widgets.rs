@@ -384,6 +384,31 @@ pub fn pan_text(v: f32) -> String {
     }
 }
 
+/// Preferences › Metering › Calibration Reference Level as first set: −18 dBFS.
+pub const DEFAULT_METER_REFERENCE_DB: f32 = -18.0;
+
+std::thread_local! {
+    /// The Calibration Reference Level meters mark, in dBFS, as the app set it for this frame.
+    static METER_REFERENCE: std::cell::Cell<f32> = const { std::cell::Cell::new(DEFAULT_METER_REFERENCE_DB) };
+}
+
+/// Set the Calibration Reference Level the meters drawn from now on mark (−40..=0 dBFS).
+pub fn set_meter_reference(db: f32) {
+    METER_REFERENCE.with(|r| r.set(if db.is_finite() { db.clamp(-40.0, 0.0) } else { DEFAULT_METER_REFERENCE_DB }));
+}
+
+/// The Calibration Reference Level the meters mark, in dBFS.
+pub fn meter_reference() -> f32 {
+    METER_REFERENCE.with(std::cell::Cell::get)
+}
+
+/// The reference mark across a meter bar spanning `xs` from `bottom` up `height` points: a light line at the
+/// Calibration Reference Level, so a signal can be lined up with it.
+pub(crate) fn meter_reference_mark(p: &Painter, xs: egui::Rangef, bottom: f32, height: f32) {
+    let y = p.round_to_pixel_center(bottom - height * meter_pos(meter_reference()));
+    p.hline(xs, y, Stroke::new(1.0, Color32::from_white_alpha(170)));
+}
+
 /// The dB marks of a meter's scale, also ruled across its bar.
 const METER_MARKS: [f32; 8] = [0.0, -5.0, -10.0, -15.0, -20.0, -30.0, -40.0, -60.0];
 
@@ -427,6 +452,7 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
     for (_, at) in meter_marks(bar).skip(1) {
         p.hline(bar.x_range(), p.round_to_pixel_center(at), Stroke::new(1.0, Color32::from_black_alpha(90)));
     }
+    meter_reference_mark(p, bar.x_range(), bar.max.y, bar.height());
     let held = level_pos(hold);
     if held > 0.01 {
         let color = zones.iter().find(|z| held <= z.1).map_or(t.meter_red, |z| z.2);
@@ -471,10 +497,14 @@ fn focus_ring(p: &Painter, r: Rect) {
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
 pub fn meter_scale(p: &Painter, r: Rect, x: f32) {
     let t = Tokens::current();
-    for (db, y) in meter_marks(meter_bar(r)) {
+    let bar = meter_bar(r);
+    for (db, y) in meter_marks(bar) {
         p.text(pos2(x - 3.0, y), Align2::RIGHT_CENTER, format!("{}", db.abs()), regular(8.0), t.text_dim);
         p.hline(x - 2.0..=x, y, Stroke::new(1.0, t.text_dim.gamma_multiply(0.7)));
     }
+    // The Calibration Reference Level: a longer tick in the text colour.
+    let y = p.round_to_pixel_center(bar.max.y - bar.height() * meter_pos(meter_reference()));
+    p.hline(x - 5.0..=x, y, Stroke::new(1.0, t.text));
 }
 
 /// A linear peak → 0..1 meter position.
