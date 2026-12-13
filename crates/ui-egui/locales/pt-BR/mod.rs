@@ -2039,6 +2039,9 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Recorded over {count} clip(s) in place: Destructive Record can't be undone" => {
             "Gravado por cima de {count} clipe(s) no próprio arquivo: a Gravação destrutiva não pode ser desfeita"
         }
+        "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone" => {
+            "Gravado(s) {count} clipe(s) novo(s) onde não havia nada por cima do que gravar: a Gravação destrutiva não pode ser desfeita"
+        }
         "{status}; {count} new clip(s) where there was nothing to record over" => {
             "{status}; {count} clipe(s) novo(s) onde não havia nada por cima do que gravar"
         }

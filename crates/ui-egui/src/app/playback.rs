@@ -299,11 +299,12 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        // Destructive Record writes the take into the files under it; what has no file to go into
-        // is placed as a normal take.
+        // Destructive Record writes the take into the files under it, and records new files and
+        // clips where there is nothing under it; over a clip whose file can't be written, the
+        // take is placed as a normal take.
         let (ids, destructive) = if std::mem::take(&mut self.destructive_pass) {
             let done = soundcraft_engine::io::record_destructive(&mut self.engine, &plan, takes);
-            (done.placed.clone(), Some(done))
+            (done.added.iter().chain(&done.placed).copied().collect::<Vec<_>>(), Some(done))
         } else {
             (soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes), None)
         };
@@ -336,13 +337,18 @@ impl SoundApp {
                     "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
                     count = done.written + midi_clips
                 );
-                if !done.placed.is_empty() {
+                if !done.added.is_empty() {
                     self.ui.status = crate::localized_format!(
                         "{status}; {count} new clip(s) where there was nothing to record over",
                         status = self.ui.status,
-                        count = done.placed.len()
+                        count = done.added.len()
                     );
                 }
+            } else if !done.added.is_empty() {
+                self.ui.status = crate::localized_format!(
+                    "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone",
+                    count = done.added.len() + midi_clips
+                );
             }
             if let Some(first) = done.problems.first() {
                 self.ui.status = format!("{} ({first})", self.ui.status);

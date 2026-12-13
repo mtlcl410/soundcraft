@@ -181,6 +181,26 @@ pub(crate) fn overwrite_file_at(path: &Path, offset: u64, bytes: &[u8]) -> Resul
     file.sync_all().map_err(err)
 }
 
+/// Write `bytes` into the existing regular file at `path` from byte `offset`, in place and flushed
+/// to disk, growing the file when they reach past its end; inside the automation write root when
+/// there is one. The file is never created or truncated, and `offset` must lie within it.
+pub(crate) fn extend_file_at(path: &Path, offset: u64, bytes: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut file = std::fs::OpenOptions::new().write(true).open(path).map_err(err)?;
+    let meta = file.metadata().map_err(err)?;
+    if !meta.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    if offset > meta.len() {
+        return Err(EngineError::Io(format!("{}: the write would start past the end of the file", path.display())));
+    }
+    file.seek(SeekFrom::Start(offset)).map_err(err)?;
+    file.write_all(bytes).map_err(err)?;
+    file.sync_all().map_err(err)
+}
+
 /// Remove the file at `path` (a take file nothing uses any more), inside the automation write
 /// root. A file that is already gone is not an error.
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
