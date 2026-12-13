@@ -1430,3 +1430,9 @@ automation	trim	微调
 	TrackPunch enabled	已启用 TrackPunch
 	No track is enabled for TrackPunch: right-click a track's Record button (Control-click on a Mac) to enable it, then record.	没有轨道启用 TrackPunch：右键单击轨道的录音按钮（Mac 上按住 Control 单击）即可启用，然后再录音。
 	no audio track is enabled for TrackPunch	没有音频轨道启用 TrackPunch
+
+# Destructive Record and the record mode on the Record buttons.
+	Record mode: Normal	录音模式：普通
+	Record mode: {mode}	录音模式：{mode}
+	Recorded over {count} clip(s) in place: Destructive Record can't be undone	已在原文件中覆盖录制 {count} 个片段：破坏性录音无法撤销
+	{status}; {count} new clip(s) where there was nothing to record over	{status}；在没有可覆盖内容的地方新建了 {count} 个片段

@@ -375,6 +375,8 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        // The mode is taken as the pass starts: switching modes during it changes nothing.
+        self.destructive_pass = audio_tracks && soundcraft_engine::cmd::record_mode_name(&self.engine.session().edit) == "destructive";
         if already_playing {
             // Punch in on the fly at the current playhead. In a punch pass, the files record on
             // from here to Stop, and later punches mark ranges of them.
@@ -616,7 +618,14 @@ impl SoundApp {
             }
         }
         let joins = pass.as_ref().and_then(|p| p.joined).is_some_and(|serial| serial == self.engine.history_serial());
-        let ids = soundcraft_engine::io::place_recording_in_pass(&mut self.engine, &plan, takes, joins);
+        // Destructive Record writes the take into the files under it; what has no file to go into
+        // is placed as a normal take.
+        let (ids, destructive) = if std::mem::take(&mut self.destructive_pass) {
+            let done = soundcraft_engine::io::record_destructive(&mut self.engine, &plan, takes);
+            (done.placed.clone(), Some(done))
+        } else {
+            (soundcraft_engine::io::place_recording_in_pass(&mut self.engine, &plan, takes, joins), None)
+        };
         let punches = plan.punches.as_ref().map(|p| p.len() + plan.track_punches.iter().map(|(_, r)| r.len()).sum::<usize>());
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -654,6 +663,28 @@ impl SoundApp {
         } else {
             crate::localized_format!("Recorded {} clip(s)", ids.len() + midi_clips)
         };
+        if let Some(done) = destructive {
+            if done.written > 0 {
+                self.ui.status = crate::localized_format!(
+                    "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
+                    count = done.written + midi_clips
+                );
+                if !done.placed.is_empty() {
+                    self.ui.status = crate::localized_format!(
+                        "{status}; {count} new clip(s) where there was nothing to record over",
+                        status = self.ui.status,
+                        count = done.placed.len()
+                    );
+                }
+            }
+            if let Some(first) = done.problems.first() {
+                self.ui.status = format!("{} ({first})", self.ui.status);
+            }
+            for p in done.problems {
+                log::warn!("destructive record: {p}");
+                self.engine.message(p);
+            }
+        }
         // A take that lost MIDI input, or whose end was not confirmed, is not reported as complete.
         if let Some(p) = midi_problem {
             self.ui.status = format!("{} ({p})", self.ui.status);

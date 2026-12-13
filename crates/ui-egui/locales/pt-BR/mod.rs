@@ -2040,6 +2040,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
             "Nenhuma faixa está ativada para TrackPunch: clique com o botão direito no botão Gravar de uma faixa (Control-clique no Mac) para ativá-la e depois grave."
         }
         "no audio track is enabled for TrackPunch" => "nenhuma faixa de áudio está ativada para TrackPunch",
+        "Record mode: Normal" => "Modo de gravação: Normal",
+        "Record mode: {mode}" => "Modo de gravação: {mode}",
+        "Recorded over {count} clip(s) in place: Destructive Record can't be undone" => {
+            "Gravado por cima de {count} clipe(s) no próprio arquivo: a Gravação destrutiva não pode ser desfeita"
+        }
+        "{status}; {count} new clip(s) where there was nothing to record over" => {
+            "{status}; {count} clipe(s) novo(s) onde não havia nada por cima do que gravar"
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",

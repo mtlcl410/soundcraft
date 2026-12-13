@@ -7,6 +7,37 @@ fn p(r: Rect, x: f32, y: f32) -> Pos2 {
     pos2(r.min.x + r.width() * x, r.min.y + r.height() * y)
 }
 
+/// The mark a Record button shows for the record mode `mode` (as
+/// `soundcraft_engine::cmd::record_mode_name` names it): none in Normal, a loop in Loop Record,
+/// and a letter for the others.
+pub fn record_mode_mark(mode: &str) -> Option<&'static str> {
+    match mode {
+        "loop" => Some("loop"),
+        "destructive" => Some("D"),
+        "quickpunch" => Some("P"),
+        "trackpunch" => Some("T"),
+        "destructive_punch" => Some("DP"),
+        _ => None,
+    }
+}
+
+/// The Record icon in `r` with colour `c`, carrying the mark of the record mode `mode`
+/// ([`record_mode_mark`]) in `mark` (a colour that reads on `c`).
+pub fn draw_record(painter: &Painter, r: Rect, mode: &str, c: Color32, mark: Color32) {
+    let Some(sign) = record_mode_mark(mode) else {
+        draw(painter, r, "record", c);
+        return;
+    };
+    painter.circle_filled(r.center(), r.width().min(r.height()) * 0.42, c);
+    if sign == "loop" {
+        let inner = Rect::from_center_size(r.center(), r.size() * 0.62);
+        draw(painter, inner, "loop", mark);
+    } else {
+        let size = r.height() * if sign.len() > 1 { 0.34 } else { 0.48 };
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, sign, crate::theme::bold(size), mark);
+    }
+}
+
 /// Draw icon `name` inside `r` with colour `c`.
 pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new((r.width() / 14.0).clamp(1.2, 2.4), c);

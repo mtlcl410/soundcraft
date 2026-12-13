@@ -166,7 +166,7 @@ struct TakeFile {
 }
 
 /// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
-fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError> {
+pub(super) fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError> {
     let bytes = read_file(path)?;
     let (_, mut buf) = craft_audio::decode(&bytes, None).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
     let resampled = buf.sample_rate != hz && buf.sample_rate > 0;

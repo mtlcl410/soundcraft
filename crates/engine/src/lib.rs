@@ -436,6 +436,28 @@ impl Engine {
         }
     }
 
+    /// Put `audio` in place of the decoded audio of source `id`, in the session and in every Undo
+    /// and Redo step that holds the same audio as the session does now: the file behind it was
+    /// overwritten, so no step may bring the old sound back. Steps keep their clips and edits; only
+    /// what the source sounds like changes. No undo step is made. The saved state takes it too when
+    /// the source is already on disk (so the session does not count as modified for it); audio
+    /// still waiting to be written by Save leaves the session modified.
+    pub fn replace_source_audio(&mut self, id: soundcraft_model::SourceId, audio: Arc<soundcraft_model::SourceAudio>) {
+        let Some(old) = self.doc.pool.get(id).cloned() else { return };
+        let swap = |doc: &mut Arc<Session>| {
+            if doc.pool.get(id).is_some_and(|a| Arc::ptr_eq(a, &old)) {
+                Arc::make_mut(doc).pool.insert(id, Arc::clone(&audio));
+            }
+        };
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            swap(&mut entry.doc);
+        }
+        if self.doc.source(id).is_some_and(|src| !src.unsaved) {
+            swap(&mut self.saved);
+        }
+        self.session_mut().pool.insert(id, audio);
+    }
+
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         if Arc::ptr_eq(&before, &self.doc) {
