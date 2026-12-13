@@ -39,6 +39,7 @@ pub mod panels;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod system_usage;
 pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
