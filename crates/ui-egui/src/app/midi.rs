@@ -261,7 +261,10 @@ impl SoundApp {
             }
             // A loop pass goes round the same stretch: a span keeps the entries played while it
             // was recording, and the marks of the rounds up to its end. A span that ended during
-            // the pass ends the keys still down there, in the round it ended in. The spans of one
+            // the pass ends the keys still down there, in the round it ended in: that round comes
+            // from the playhead ([`loop_span_events`] adds the marks the take lacks), not from the
+            // take's marks, so entries that never reached the take do not make its end unknown,
+            // as they do for the stop of the pass ([`pass_with_known_stop`]). The spans of one
             // track are one clip over the loop.
             MidiPass::Loop { marked, .. } => {
                 let (heard, spans): (Vec<Option<Vec<MidiTakeEvent>>>, Vec<MidiTakeSpan>) =
@@ -275,7 +278,7 @@ impl SoundApp {
                         track: span.track,
                         input: span.part_input(),
                         pass: match span.to {
-                            Some(end) => pass_with_known_stop(MidiPass::Loop { stopped: Some(end.at), marked }, uncollected),
+                            Some(end) => MidiPass::Loop { stopped: Some(end.at), marked },
                             None => pass,
                         },
                         events,
@@ -1133,6 +1136,27 @@ mod tests {
         play_to(&mut app, 48_000);
         stop(&mut app);
         assert_eq!(note_spans(&app, 0), [vec![(0, out), (60_000, 96_000)]]);
+    }
+
+    /// Entries of the take that never reached this thread do not move the end of a span that
+    /// ended during a loop pass: its round comes from the playhead, not from the take's marks, so
+    /// a key still down when the track left record ends there, also when the loop went round
+    /// again after it.
+    #[test]
+    fn a_key_held_when_its_track_leaves_record_in_a_loop_pass_ends_there_though_entries_went_missing() {
+        let mut app = recording(&["A"]);
+        loop_pass(&mut app);
+        entry(&mut app, 24_000, 0x90, 60);
+        play_to(&mut app, 48_000);
+        let out = app.engine.transport.position;
+        arm(&mut app, 0, false);
+        app.handle_transport(0.0);
+        entry(&mut app, 96_000, soundcraft_playback::midi::RecordedMidi::WRAP, 0);
+        entry(&mut app, 60_000, 0x80, 60);
+        play_round_to(&mut app, 72_000);
+        app.midi_take_lost = 1;
+        stop(&mut app);
+        assert_eq!(note_spans(&app, 0), [vec![(24_000, out)]]);
     }
 
     /// A track taken out of record and put back during one loop pass keeps what it played in
