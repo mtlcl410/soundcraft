@@ -1129,7 +1129,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "The disk is too slow: this take has lost {lost} ms of input so far." => "磁盘速度过慢：本次录音已丢失 {lost} 毫秒输入。",
         "The file stays on disk." => "文件仍保留在磁盘上。",
         "The files stay on disk." => "文件仍保留在磁盘上。",
-        "The mix runs in 512-sample blocks; the buffer size sets the device's own latency." => "混音以 512 个采样为一块运行；缓冲区大小决定设备自身的延迟。",
+        "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks." => "混音按与缓冲区等长的块渲染，每块最多 512 个采样；更大的缓冲区分成多个 512 个采样的块渲染。",
         "Theme" => "主题",
         "They are used by {users}" => "它们被{users}使用",
         "Thin" => "精简",
