@@ -228,8 +228,8 @@ impl SelectionField {
     }
 
     /// The selection (start, end) after `text` is entered in `format`, or `None` when the text
-    /// is no position (or length) in that format. A start typed past the end, or an end typed
-    /// before the start, leaves the selection a point there.
+    /// is no position (or length) in that format. A start typed past the end moves the end to it,
+    /// and an end typed before the start moves the start to it, so the selection becomes a point.
     fn entered(self, s: &Session, text: &str, format: TimeFormat) -> Option<(Samples, Samples)> {
         let sel = s.edit.selection;
         match self {

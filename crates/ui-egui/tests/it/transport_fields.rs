@@ -84,7 +84,13 @@ fn start_end_and_length_show_the_selection_and_set_it_when_typed() {
     assert_eq!(selection(&h), (3 * SEC, 8 * SEC));
     assert_eq!(field_text(&h, "Length"), "0:05.000");
     enter(&mut h, "Start", "0:09");
-    assert_eq!(selection(&h), (9 * SEC, 9 * SEC), "a start past the end leaves a point");
+    assert_eq!(selection(&h), (9 * SEC, 9 * SEC), "a start past the end moves the end to it, without a dialog");
+    enter(&mut h, "End", "0:10");
+    enter(&mut h, "Start", "0:07");
+    enter(&mut h, "End", "0:05");
+    assert_eq!(selection(&h), (5 * SEC, 5 * SEC), "an end before the start moves the start to it, without a dialog");
+    enter(&mut h, "End", "0:09");
+    enter(&mut h, "Start", "0:09");
     enter(&mut h, "End", "not a time");
     assert_eq!(selection(&h), (9 * SEC, 9 * SEC), "text that is no position changes nothing");
 }
