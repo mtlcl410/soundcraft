@@ -237,7 +237,11 @@ fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
                 return;
             }
             if recording && !tr.kind.is_midi() {
-                unchanged.borrow_mut().push(tr.id.0);
+                // Each named track visits its whole record group: list a track it left once.
+                let mut left = unchanged.borrow_mut();
+                if !left.contains(&tr.id.0) {
+                    left.push(tr.id.0);
+                }
             } else {
                 tr.mixer.record_arm = v;
                 changed.set(true);

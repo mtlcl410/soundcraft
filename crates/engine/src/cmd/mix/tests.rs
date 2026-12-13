@@ -602,7 +602,8 @@ fn a_toggle_during_a_pass_goes_by_the_tracks_it_can_change() {
 }
 
 /// During a pass, R on an audio track grouped with a MIDI track goes by the MIDI track its group
-/// reaches: a second press takes that track out again.
+/// reaches: a second press takes that track out again. The audio track it leaves is listed once,
+/// also when the selection reaches its group through more than one member.
 #[test]
 fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
     let mut e = Engine::default();
@@ -617,4 +618,8 @@ fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
     let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
     assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
     assert!(!arm(&e, keys) && !arm(&e, mic));
+    // Both members selected: the group is reached twice, the audio track is listed once.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
 }
