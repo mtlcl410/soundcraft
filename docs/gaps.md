@@ -66,11 +66,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   stream), and a device that reports one size (shared-mode WASAPI reports its period, 480 frames at
   48 kHz) is said to run only at that size. A size the driver takes while the stream runs at
   another (a host may round it) is said too.
-- **Done (2026-12-13):** a "Total delay" row in the Playback Engine: the devices' input and
-  output latency plus the plug-in delay compensation the mix applies (slowest track, slowest aux
-  return and master inserts), in ms and samples at the session rate; "at least" when a part is not
-  reported or the input is not open, and the plug-in part "off" without delay compensation.
-  `ui.audio_device` and `setup.playback_engine` return `latency.plugins` and `latency.total`.
+- **Done (2026-12-14):** a "System delay" row in the Playback Engine: the devices' input and
+  output latency plus the largest plug-in delay the mix compensates for (slowest track, slowest
+  aux return and master inserts), in ms and samples at the session rate, with its parts; "at
+  least" when a device part is not reported or the input is not open; "—" with delay compensation
+  off. `ui.audio_device` and `setup.playback_engine` return `latency.plugins` and `latency.total`
+  (both null with delay compensation off).
 - **Done (2026-12-08):** latency reporting: the Playback Engine, `ui.audio_device` and
   `setup.playback_engine` show the input and output latency cpal reports per stream. ASIO reports
   the driver's figures; WASAPI shared under-reports (an RME UFX reported 49 ms for a measured 79 ms

@@ -920,9 +920,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
-        "Total delay" => "Retardo total",
-        "How long a monitored input takes to reach the outputs: the devices' input and output latency plus the delay compensation the mix applies for plug-ins." => {
-            "Lo que tarda una entrada monitorizada en llegar a las salidas: la latencia de entrada y salida de los dispositivos más la compensación de retardo que la mezcla aplica a los plug-ins."
+        "System delay" => "Retardo del sistema",
+        "The delay of the whole system: the devices' input and output latency plus the largest plug-in delay the mix compensates for. Shown only with delay compensation on." => {
+            "El retardo de todo el sistema: la latencia de entrada y salida de los dispositivos más el mayor retardo de plug-in que la mezcla compensa. Solo se muestra con la compensación de retardo activada."
         }
         "at least {:.1} ms ({} samples)" => "al menos {:.1} ms ({} muestras)",
         "{} · {} + plug-ins {}" => "{} · {} + plug-ins {}",

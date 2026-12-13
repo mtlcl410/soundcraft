@@ -320,8 +320,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "延迟（Tick）",
         "Delay Compensation" => "延迟补偿",
         "Delay compensation" => "延迟补偿",
-        "Total delay" => "总延迟",
-        "How long a monitored input takes to reach the outputs: the devices' input and output latency plus the delay compensation the mix applies for plug-ins." => "被监听的输入到达输出所需的时间：设备的输入和输出延迟，加上混音为插件应用的延迟补偿。",
+        "System delay" => "系统延迟",
+        "The delay of the whole system: the devices' input and output latency plus the largest plug-in delay the mix compensates for. Shown only with delay compensation on." => {
+            "整个系统的延迟：设备的输入和输出延迟，加上混音所补偿的最大插件延迟。仅在开启延迟补偿时显示。"
+        }
         "at least {:.1} ms ({} samples)" => "至少 {:.1} 毫秒（{} 个采样）",
         "{} · {} + plug-ins {}" => "{} · {} + 插件 {}",
         "Delete" => "删除",

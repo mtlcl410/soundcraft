@@ -105,9 +105,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
-        "Total delay" => "Atraso total",
-        "How long a monitored input takes to reach the outputs: the devices' input and output latency plus the delay compensation the mix applies for plug-ins." => {
-            "Quanto tempo uma entrada monitorada leva para chegar às saídas: a latência de entrada e saída dos dispositivos mais a compensação de atraso que a mixagem aplica aos plug-ins."
+        "System delay" => "Atraso do sistema",
+        "The delay of the whole system: the devices' input and output latency plus the largest plug-in delay the mix compensates for. Shown only with delay compensation on." => {
+            "O atraso de todo o sistema: a latência de entrada e saída dos dispositivos mais o maior atraso de plug-in que a mixagem compensa. Mostrado só com a compensação de atraso ligada."
         }
         "at least {:.1} ms ({} samples)" => "pelo menos {:.1} ms ({} amostras)",
         "{} · {} + plug-ins {}" => "{} · {} + plug-ins {}",
