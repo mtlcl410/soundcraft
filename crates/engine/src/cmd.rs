@@ -7,6 +7,7 @@ use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
 mod aaf;
+pub mod alternates;
 mod audio_midi;
 mod audiosuite;
 mod auto_rename;
@@ -154,6 +155,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(view_more::specs());
         v.extend(track_more::specs());
         v.extend(clip_more::specs());
+        v.extend(alternates::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
         v.extend(event_more::specs());

@@ -673,6 +673,21 @@
 	Playlists	播放列表
 	Plug it back in, then use Reconnect audio device in Setup › Playback Engine.	请重新连接，然后使用“设置 › 播放引擎”中的“重新连接音频设备”。
 	Post-roll	后卷
+	Matching Alternates	匹配的替代片段
+	No matching alternates	没有匹配的替代片段
+	{name} (playlist {playlist})	{name}（播放列表 {playlist}）
+	{name} (whole file)	{name}（整个文件）
+	Match Criteria...	匹配条件...
+	Expand Alternates to New Playlists	将替代片段展开到新播放列表
+	Expand Alternates to New Tracks	将替代片段展开到新轨道
+	Match Criteria	匹配条件
+	Clips match when they were recorded:	片段在以下情况下录制时视为匹配：
+	On the same track	在同一轨道上
+	On any track of the same kind	在任何同类轨道上
+	With the same track name	轨道名称相同
+	Starting at the clip's start	从片段起点开始
+	Starting and ending with the clip	与片段同时开始和结束
+	Tolerance	容差
 	Pre-roll	预卷
 	Preset name	预置名称
 	Presets ▾	预设 ▾

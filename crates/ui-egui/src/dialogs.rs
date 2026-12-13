@@ -62,6 +62,8 @@ pub enum Dialog {
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+    // Matching Alternates › Match Criteria…: what makes a clip a matching alternate of another.
+    MatchCriteria { any_track: bool, same_name: bool, start_and_end: bool, tolerance_ms: f64 },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -122,6 +124,7 @@ impl Dialogs {
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::MatchCriteria { .. } => "match_criteria",
         })
     }
 
@@ -160,6 +163,17 @@ impl Dialogs {
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
+    }
+
+    /// Match Criteria, opened with the session's criteria; OK sets them.
+    pub fn open_match_criteria(&mut self, e: &Engine) {
+        let c = soundcraft_engine::cmd::alternates::Criteria::of(e.session());
+        self.set(Dialog::MatchCriteria {
+            any_track: c.any_track,
+            same_name: c.same_name,
+            start_and_end: c.start_and_end,
+            tolerance_ms: c.tolerance_ms,
+        });
     }
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
@@ -619,6 +633,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::MatchCriteria { .. } => "Match Criteria",
     }
     .to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
@@ -872,6 +887,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = params.map(|p| ("clip.loop".into(), p));
                     }
                 }
+                Dialog::MatchCriteria { any_track, same_name, start_and_end, tolerance_ms } => {
+                    action = match_criteria_form(ui, any_track, same_name, start_and_end, tolerance_ms, enter).or(action.take());
+                }
                 Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
                     egui::Grid::new("score_setup").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                         ui.label(crate::localization::text("Title"));
@@ -1014,6 +1032,35 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
+/// Match Criteria: what makes a clip a matching alternate of another. OK sets them.
+fn match_criteria_form(
+    ui: &mut egui::Ui,
+    any_track: &mut bool,
+    same_name: &mut bool,
+    start_and_end: &mut bool,
+    tolerance_ms: &mut f64,
+    enter: bool,
+) -> Option<(String, Value)> {
+    ui.label(crate::localization::text("Clips match when they were recorded:"));
+    ui.radio_value(any_track, false, crate::localization::text("On the same track"));
+    ui.radio_value(any_track, true, crate::localization::text("On any track of the same kind"));
+    crate::widgets::checkbox(ui, same_name, crate::localization::text("With the same track name"));
+    ui.separator();
+    ui.radio_value(start_and_end, false, crate::localization::text("Starting at the clip's start"));
+    ui.radio_value(start_and_end, true, crate::localization::text("Starting and ending with the clip"));
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Tolerance"));
+        ui.add(egui::DragValue::new(tolerance_ms).range(0.0..=soundcraft_engine::cmd::alternates::MAX_TOLERANCE_MS).speed(1.0).suffix(" ms"))
+            .accessible_name(crate::localization::text("Tolerance"));
+    });
+    buttons(ui, "OK", enter).then(|| {
+        (
+            "clip.match_criteria".to_string(),
+            json!({"any_track": any_track, "same_name": same_name, "start_and_end": start_and_end, "tolerance_ms": tolerance_ms}),
+        )
+    })
+}
+
 fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }

@@ -3253,3 +3253,41 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
+
+/// The clip's Matching Alternates menu lists the takes over its range on the track's other
+/// playlists; choosing one swaps it into the clip's place as one undo step. Match Criteria opens
+/// its dialog, and Expand Alternates to New Playlists copies them to new playlists.
+#[test]
+fn matching_alternates_menu_swaps_a_take_in_place() {
+    let mut engine = soundcraft_engine::Engine::default();
+    let vox =
+        soundcraft_model::TrackId(engine.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = engine.session_mut();
+    let src = soundcraft_model::SourceId(s.alloc());
+    let (first, second) = (s.new_clip_id(), s.new_clip_id());
+    let tr = s.track_mut(vox).unwrap();
+    tr.playlists[0].clips.push(soundcraft_model::Clip::audio(first, "Vox_01-01", src, 0, 2_000, 1_000));
+    let mut take = soundcraft_model::Playlist::new("Vox.02");
+    take.clips.push(soundcraft_model::Clip::audio(second, "Vox_01-02", src, 1_000, 2_000, 1_000));
+    tr.playlists.push(take);
+    let app = SoundApp::new(engine, None, crate::Services::default());
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui_state(|ui, app: &mut SoundApp| super::input::alternates_menu(app, ui, first), app);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Vox_01-02 (playlist Vox.02)").click();
+    h.run();
+    let clip = h.state().engine.session().find_clip(first).unwrap().1.clone();
+    assert_eq!((clip.name.as_str(), clip.source_offset(), clip.start, clip.length), ("Vox_01-02", 1_000, 2_000, 1_000));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().engine.session().find_clip(first).unwrap().1.source_offset(), 0, "one undo step");
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Expand Alternates to New Playlists").click();
+    h.run();
+    let names: Vec<_> = h.state().engine.session().track(vox).unwrap().playlists.iter().map(|p| p.name.clone()).collect();
+    assert_eq!(names, vec!["Vox", "Vox.02", "Vox.03"]);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Match Criteria...").click();
+    h.run();
+    assert_eq!(h.state().dialogs.open_name(), Some("match_criteria"));
+}

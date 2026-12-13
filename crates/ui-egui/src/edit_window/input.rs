@@ -587,6 +587,8 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         }
     }
     ui.separator();
+    ui.menu_button(crate::localization::text("Matching Alternates"), |ui| alternates_menu(app, ui, c));
+    ui.separator();
     if ui.button(crate::localization::text("Rename...")).clicked() {
         let name = app.engine.session().find_clip(c).map(|(_, x)| x.name.clone()).unwrap_or_default();
         app.dialogs.open_rename_clip(c, &name);
@@ -604,6 +606,39 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
             // Selected clips go by id (an empty range), so clips between them that the span covers stay. The clicked
             // clip's track satisfies Clear's track check even when the track selection was emptied meanwhile.
             let _ = app.run("edit.clear", json!({"clips": selected, "tracks": track, "start": 0}));
+        }
+    }
+}
+
+/// The clip's Matching Alternates: choosing one swaps it into the clip's place (one undo step);
+/// below them, Match Criteria and the two Expand Alternates commands.
+pub(super) fn alternates_menu(app: &mut SoundApp, ui: &mut Ui, c: ClipId) {
+    let list = app.engine.execute("clip.matches", &json!({"clip": c.0})).ok().and_then(|v| v["alternates"].as_array().cloned()).unwrap_or_default();
+    if list.is_empty() {
+        ui.add_enabled(false, egui::Button::new(crate::localization::text("No matching alternates")));
+    }
+    for alt in &list {
+        let name = alt["name"].as_str().unwrap_or_default();
+        let (label, choice) = if alt["kind"] == "clip" {
+            let playlist = alt["playlist"].as_str().unwrap_or_default();
+            (crate::localized_format!("{name} (playlist {playlist})", name = name, playlist = playlist), json!({"clip": alt["clip"]}))
+        } else {
+            (crate::localized_format!("{name} (whole file)", name = name), json!({"source": alt["source"]}))
+        };
+        if ui.button(label).clicked() {
+            let _ = app.run("clip.swap_alternate", json!({"clip": c.0, "alternate": choice}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button(crate::localization::text("Match Criteria...")).clicked() {
+        app.dialogs.open_match_criteria(&app.engine);
+        ui.close();
+    }
+    for (label, to) in [("Expand Alternates to New Playlists", "playlists"), ("Expand Alternates to New Tracks", "tracks")] {
+        if ui.add_enabled(!list.is_empty(), egui::Button::new(crate::localization::text(label))).clicked() {
+            let _ = app.run("clip.expand_alternates", json!({"clip": c.0, "to": to}));
+            ui.close();
         }
     }
 }
