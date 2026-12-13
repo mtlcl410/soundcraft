@@ -827,6 +827,31 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
 }
 
 #[test]
+fn with_midi_thru_off_the_keyboard_is_not_heard_but_still_records() {
+    let (mut st, tx, feed, mut s, _t) = keyboard_session();
+    feed.set_clock(1);
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, true);
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(!heard(&mut st, 4), "stopped, thru off: the record-enabled instrument stays silent");
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    rec.clear();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 90]);
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x80, 64, 0]);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| x.abs() < 0.003), "recording, thru off: still silent");
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| (e.status, e.data1)).collect::<Vec<_>>(), [(0x90, 64), (0x80, 64)], "but the pass records it");
+}
+
+#[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own
     // (256 a callback). The releases are among what is dropped.

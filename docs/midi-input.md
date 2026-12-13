@@ -65,6 +65,9 @@ the track's instrument, with the transport stopped or running.
 - Several devices or channels can play one track. A note held on two of them sounds until both
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
+- **Options › MIDI Thru** (on by default) decides whether the keyboard is heard this way. Switched
+  off, record-enabled and monitored tracks stay silent to the keyboard and the notes they held end;
+  recording still takes what is played.
 
 ## 4. Record
 

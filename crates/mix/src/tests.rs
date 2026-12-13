@@ -2055,6 +2055,24 @@ fn live_midi_plays_record_enabled_instruments_while_stopped() {
 }
 
 #[test]
+fn options_midi_thru_off_keeps_armed_and_monitored_tracks_silent_to_live_input() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.edit.set_flag(crate::NO_MIDI_THRU, true);
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8), 0.0, "armed, thru off: the key is not heard");
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    s.track_mut(t).unwrap().mixer.input_monitor = true;
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 62, 100)], 8), 0.0, "input-monitored, thru off: not heard either");
+    // Back on, the same track plays the keyboard; switching thru off releases the held key.
+    s.edit.set_flag(crate::NO_MIDI_THRU, false);
+    assert!(live_peak(&mut eng, &s, &[(0x90, 64, 100)], 8) > 0.01);
+    s.edit.set_flag(crate::NO_MIDI_THRU, true);
+    assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4, "thru off releases what it held");
+}
+
+#[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;
