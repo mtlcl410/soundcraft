@@ -74,6 +74,7 @@ where
             guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            super::diag::callback(data.len() / frame);
             for out in data.chunks_mut(chunk) {
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));

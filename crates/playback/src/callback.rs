@@ -718,6 +718,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        super::diag::render(n);
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;
@@ -753,6 +754,7 @@ impl AudioState {
     pub(crate) fn fill(&mut self, out: &mut [f32], channels: usize) {
         let channels = channels.max(1);
         let callback_frames = out.len() / channels;
+        super::diag::fill(callback_frames);
         // The speed is read once: the callback renders at the speed it keeps for the ages of
         // the events the next one takes.
         let speed = self.speed();
@@ -837,6 +839,7 @@ impl AudioState {
         if !midi_live {
             self.drop_midi();
         }
+        let mut diag_renders = 0usize;
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
@@ -844,6 +847,7 @@ impl AudioState {
                     break;
                 }
                 self.render_next(quantum);
+                diag_renders += 1;
                 if self.pending_len == 0 {
                     break;
                 }
@@ -862,6 +866,7 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
+        super::diag::renders_per_fill(diag_renders);
     }
 }
 

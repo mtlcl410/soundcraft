@@ -29,6 +29,7 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod diag;
 pub mod midi;
 pub mod record;
 
@@ -290,6 +291,7 @@ impl Player {
     /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
     /// the session rate.
     fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        diag::init();
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),

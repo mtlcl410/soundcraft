@@ -595,8 +595,15 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         }
         "audio.health" => match &app.player {
             Some(player) => {
-                let h = if p.get("reset").and_then(Value::as_bool) == Some(true) { player.take_health() } else { player.health() };
+                let reset = p.get("reset").and_then(Value::as_bool) == Some(true);
+                let h = if reset { player.take_health() } else { player.health() };
+                // TEST-ONLY (SOUNDCRAFT_DIAG_BLOCKS=1): size histograms as {size: count}.
+                let diag = soundcraft_playback::diag::histograms(reset).map(|[cb, fill, render, per]| {
+                    let m = |v: Vec<(usize, u64)>| v.into_iter().map(|(k, c)| (k.to_string(), json!(c))).collect::<serde_json::Map<_, _>>();
+                    json!({"callback_frames": m(cb), "fill_frames": m(fill), "render_frames": m(render), "renders_per_fill": m(per)})
+                });
                 ok(json!({
+                    "diag_blocks": diag,
                     "device": player.device_name,
                     "silent": player.silent,
                     "sample_rate": player.device_rate,
