@@ -1000,6 +1000,8 @@ automation	trim	微调
 	Set the session tempo from the beats	用这些节拍设定会话速度
 	Timecode burn-in	烧录时间码
 	Delay compensation	延迟补偿
+	Dynamic plug-in processing	动态插件处理
+	Plug-ins on a track that plays nothing pause once their sound has died away, and start again with the next audio. Saves processing power during playback.	不播放任何内容的轨道上的插件，在声音消失后暂停，遇到下一段音频时重新开始。可在播放时节省处理能力。
 	Volume	音量
 	Pan {n}	声像 {n}
 	Send {slot} level	发送 {slot} 电平

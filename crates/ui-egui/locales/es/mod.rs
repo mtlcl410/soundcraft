@@ -920,6 +920,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
+        "Dynamic plug-in processing" => "Procesamiento dinámico de plug-ins",
+        "Plug-ins on a track that plays nothing pause once their sound has died away, and start again with the next audio. Saves processing power during playback." => {
+            "Los plug-ins de una pista que no reproduce nada se pausan cuando su sonido se ha extinguido y vuelven a empezar con el siguiente audio. Ahorra potencia de procesamiento durante la reproducción."
+        }
         "Delete" => "Eliminar",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",

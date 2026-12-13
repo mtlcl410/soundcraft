@@ -2545,3 +2545,135 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// A plug-in that counts the blocks it processes, passes audio through, and declares `tail`.
+struct Counted {
+    inner: Box<dyn Plugin>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    tail: usize,
+}
+
+impl Plugin for Counted {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.process(io, frames);
+    }
+    fn tail_samples(&self) -> usize {
+        self.tail
+    }
+}
+
+/// A track whose clip (DC 0.5) plays only from `from` to `to`, with a counting pass-through insert
+/// declaring `tail`; returns the engine, the session and the call counter.
+fn counted_track(from: i64, to: i64, tail: usize) -> (MixEngine, Session, Arc<std::sync::atomic::AtomicUsize>) {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let len = (to - from) as usize;
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; len]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "dc", SourceId(900), 0, from, len as i64));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.counted"));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let plugin = Box::new(Counted { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&calls), tail });
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.counted".into(), ch: 1, plugin }]);
+    (eng, s, calls)
+}
+
+/// Dynamic plug-in processing (on by default): an insert on a track that plays nothing sits out
+/// once its input and output have been silent for the hold (3 s, or its declared tail and latency
+/// when longer), and is processed again from the first block that has audio, with nothing lost.
+#[test]
+fn an_insert_on_a_silent_track_sits_out_after_its_tail_and_comes_back_at_once() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let hold = (48_000.0 * strip::IDLE_SECONDS) as i64;
+    let start = 2 * hold;
+    for tail in [0usize, 4 * 48_000] {
+        let (mut eng, s, calls) = counted_track(start, start + 4_096, tail);
+        let mut pos = 0;
+        while pos < start {
+            render_block(&mut eng, &s, pos);
+            pos += 512;
+        }
+        let processed = calls.load(Relaxed) as i64 * 512;
+        let wanted = hold.max(tail as i64);
+        assert!(processed >= wanted && processed <= wanted + 1024, "processed {processed} samples of silence, hold {wanted} (tail {tail})");
+        // The clip starts: processed again at once, the audio passes.
+        let before = calls.load(Relaxed);
+        let (mut always, mut all, _) = counted_track(start, start + 4_096, tail);
+        all.edit.set_flag(PROCESS_IDLE_PLUGINS, true);
+        let heard = render_block(&mut eng, &s, pos);
+        let reference = render_block(&mut always, &all, pos);
+        assert!(
+            heard > 0.1 && (heard - reference).abs() < 1e-6,
+            "the first block with audio is heard as without dynamic processing: {heard} vs {reference} (tail {tail})"
+        );
+        assert_eq!(calls.load(Relaxed), before + 1);
+    }
+}
+
+/// With dynamic processing off (the session flag), and in an offline render, every insert
+/// processes every block.
+#[test]
+fn every_insert_processes_every_block_with_dynamic_processing_off_or_offline() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let blocks = (2.0 * 48_000.0 * strip::IDLE_SECONDS) as i64 / 512;
+    let (mut eng, mut s, calls) = counted_track(blocks * 512, blocks * 512 + 512, 0);
+    s.edit.set_flag(PROCESS_IDLE_PLUGINS, true);
+    for b in 0..blocks {
+        render_block(&mut eng, &s, b * 512);
+    }
+    assert_eq!(calls.load(Relaxed) as i64, blocks);
+    let (mut eng, s, calls) = counted_track(blocks * 512, blocks * 512 + 512, 0);
+    eng.set_offline(true);
+    for b in 0..blocks {
+        render_block(&mut eng, &s, b * 512);
+    }
+    assert_eq!(calls.load(Relaxed) as i64, blocks);
+}
+
+/// A reverb's tail is not cut: after the input stops, its output keeps ringing until it dies
+/// away, and only then does the hold start.
+#[test]
+fn a_reverb_tail_rings_out_before_the_insert_sits_out() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(900), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "burst", SourceId(900), 0, 0, 4_800));
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("plate_reverb"));
+    let render = |s: &Session, dynamic: bool| {
+        let mut s = s.clone();
+        s.edit.set_flag(PROCESS_IDLE_PLUGINS, !dynamic);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut left = Vec::new();
+        for b in 0..(12 * 48_000 / 512) {
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            eng.render(&s, b * 512, 512, &mut out);
+            left.extend_from_slice(&out[0]);
+        }
+        left
+    };
+    let (on, off) = (render(&s, true), render(&s, false));
+    let diff = on.iter().zip(&off).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(diff < 1e-6, "dynamic processing changes nothing that is heard: {diff}");
+    assert!(off.iter().skip(48_000).any(|x| x.abs() > 1e-4), "the tail rings for over a second");
+}

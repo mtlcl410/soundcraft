@@ -105,6 +105,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Curve" => "Curva",
         "Delay (ticks)" => "Atraso (ticks)",
         "Delay compensation" => "Compensação de atraso",
+        "Dynamic plug-in processing" => "Processamento dinâmico de plug-ins",
+        "Plug-ins on a track that plays nothing pause once their sound has died away, and start again with the next audio. Saves processing power during playback." => {
+            "Os plug-ins de uma faixa que não toca nada pausam quando o som termina e voltam com o próximo áudio. Economiza processamento durante a reprodução."
+        }
         "Delete" => "Excluir",
         "Delete Group" => "Excluir grupo",
         "Delete Unused..." => "Excluir não usados...",

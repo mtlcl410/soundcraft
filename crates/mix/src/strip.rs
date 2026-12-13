@@ -36,12 +36,15 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// Dynamic plug-in processing: samples in a row that the plug-in's input and output were
+    /// silent. Once this covers [`idle_hold`], the plug-in sits out silent blocks.
+    pub(crate) quiet: usize,
 }
 
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
+        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, quiet: 0 }
     }
 }
 
@@ -231,7 +234,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, quiet: 0 })
     }
 }
 
@@ -254,6 +257,55 @@ pub(crate) struct Block {
     pub(crate) pos: Samples,
     pub(crate) frames: usize,
     pub(crate) any_solo: bool,
+    /// Dynamic plug-in processing: the least silence (samples) after which an insert whose input
+    /// and output stay silent sits out; `None` processes every insert every block.
+    pub(crate) idle_after: Option<usize>,
+}
+
+/// Below this level a sample counts as silence for dynamic plug-in processing (about -140 dBFS).
+const SILENCE: f32 = 1e-7;
+
+/// The least silence, in seconds, before an insert sits out: longer than the gap between the
+/// echoes of a delay that reports no tail.
+pub(crate) const IDLE_SECONDS: f32 = 3.0;
+
+/// Every sample of the first `frames` of `buf` is silent.
+pub(crate) fn is_silent(buf: &[Vec<f32>], frames: usize) -> bool {
+    // A branch-free fold vectorizes (see `contain_failure`).
+    buf.iter().all(|c| c.get(..frames).unwrap_or(c).iter().fold(true, |quiet, x| quiet & (x.abs() < SILENCE)))
+}
+
+/// How long `slot`'s input and output have to stay silent before it sits out: its declared tail
+/// and latency, and at least `least` samples. A plug-in that declares an endless tail never does.
+fn idle_hold(slot: &PluginSlot, least: usize) -> usize {
+    let tail = slot.plugin.tail_samples();
+    if tail >= u32::MAX as usize {
+        return usize::MAX;
+    }
+    tail.saturating_add(slot.plugin.latency()).max(least)
+}
+
+/// Dynamic plug-in processing for one insert. `silent` says whether the insert's input is silent
+/// (`None` when dynamic processing is off). True when the insert sits out this block: it has been
+/// silent long enough and its input still is, so its output would be silence too. Otherwise the
+/// caller processes it and then calls [`note_output`].
+pub(crate) fn sits_out(slot: &mut PluginSlot, silent: Option<bool>, idle_after: Option<usize>, frames: usize) -> bool {
+    let (Some(true), Some(least)) = (silent, idle_after) else { return false };
+    if slot.quiet < idle_hold(slot, least) {
+        return false;
+    }
+    slot.quiet = slot.quiet.saturating_add(frames);
+    true
+}
+
+/// After processing an insert under dynamic processing: count the silence while both its input
+/// (`input_silent`) and its output are silent, start again otherwise. Returns whether the output
+/// is silent, which is the next insert's input.
+pub(crate) fn note_output(slot: &mut PluginSlot, input_silent: Option<bool>, buf: &[Vec<f32>], frames: usize) -> Option<bool> {
+    let input_silent = input_silent?;
+    let out = is_silent(buf, frames);
+    slot.quiet = if input_silent && out { slot.quiet.saturating_add(frames) } else { 0 };
+    Some(out)
 }
 
 fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
@@ -430,23 +482,33 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
 
 /// Run the active inserts in order; records their latency and the first gain reduction.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
-    let Block { pos, frames, .. } = blk;
+    let Block { pos, frames, idle_after, .. } = blk;
     let mut gr = 0.0f32;
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     let mut latency = inst_latency;
     let mut send_age = input_age.delayed(inst_latency);
+    // Dynamic plug-in processing: whether what reaches the next insert is silent.
+    let mut silent = idle_after.map(|_| is_silent(&strip.buf, frames));
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
+        if sits_out(slot, silent, idle_after, frames) {
+            // Its output would be silence: the buffer stays as it is, and its latency still counts.
+            let declared_latency = slot.plugin.latency();
+            latency = latency.saturating_add(declared_latency);
+            send_age = send_age.delayed(declared_latency);
+            continue;
+        }
         slot.plugin.set_transport(transport);
         slot.plugin.process(&mut strip.buf, frames);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
             continue;
         }
+        silent = note_output(slot, silent, &strip.buf, frames);
         let declared_latency = slot.plugin.latency();
         latency = latency.saturating_add(declared_latency);
         send_age = send_age.delayed(declared_latency);
@@ -526,7 +588,7 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
 }
 
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
-    let Block { pos, frames, any_solo } = blk;
+    let Block { pos, frames, any_solo, .. } = blk;
     zero_buf(&mut strip.buf, frames);
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
@@ -695,7 +757,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, quiet: 0 }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {

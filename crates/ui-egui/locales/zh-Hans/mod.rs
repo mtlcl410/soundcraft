@@ -318,6 +318,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "延迟（Tick）",
         "Delay Compensation" => "延迟补偿",
         "Delay compensation" => "延迟补偿",
+        "Dynamic plug-in processing" => "动态插件处理",
+        "Plug-ins on a track that plays nothing pause once their sound has died away, and start again with the next audio. Saves processing power during playback." => "不播放任何内容的轨道上的插件，在声音消失后暂停，遇到下一段音频时重新开始。可在播放时节省处理能力。",
         "Delete" => "删除",
         "Delete Group" => "删除编组",
         "Delete Memory Location" => "删除记忆位置",

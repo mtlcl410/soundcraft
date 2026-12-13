@@ -112,6 +112,10 @@ pub const SEND_LEVEL_MAX_DB: f32 = 12.0;
 
 /// Default (stereo) main mix width. The actual width is [`main_channels`].
 pub const MAIN_CHANNELS: usize = 2;
+/// The session flag that turns dynamic plug-in processing off. Off (the default), an insert
+/// whose input and output have stayed silent past its tail sits out silent blocks during
+/// playback; on, every insert processes every block.
+pub const PROCESS_IDLE_PLUGINS: &str = "engine.process_idle_plugins";
 
 /// Widest strip, bus or main mix (9.1.6 / 3rd-order Ambisonics). Wider formats are truncated.
 pub const MAX_CHANNELS: usize = 16;
@@ -431,7 +435,9 @@ impl MixEngine {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
         stream::next_render_round();
-        let blk = Block { pos, frames, any_solo: any_solo(s) };
+        // Dynamic plug-in processing: playback only; an offline render processes every block.
+        let idle_after = (!self.offline && !s.edit.flag(PROCESS_IDLE_PLUGINS)).then_some((self.sample_rate * strip::IDLE_SECONDS) as usize);
+        let blk = Block { pos, frames, any_solo: any_solo(s), idle_after };
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
@@ -604,7 +610,7 @@ impl MixEngine {
 
     /// Master faders process the main mix.
     fn render_masters(&mut self, s: &Session, blk: Block) {
-        let Block { pos, frames, .. } = blk;
+        let Block { pos, frames, idle_after, .. } = blk;
         // Master faders process the main mix.
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
@@ -614,6 +620,7 @@ impl MixEngine {
                         d.copy_from_slice(sr);
                     }
                 }
+                let mut silent = idle_after.map(|_| strip::is_silent(&strip.buf, frames));
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
                         && ins.active
@@ -621,11 +628,16 @@ impl MixEngine {
                         && !slot.failed
                     {
                         apply_params(slot, ins, t, i, pos);
+                        if strip::sits_out(slot, silent, idle_after, frames) {
+                            continue;
+                        }
                         slot.plugin.set_transport(&transport);
                         slot.plugin.process(&mut strip.buf, frames);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
+                            continue;
                         }
+                        silent = strip::note_output(slot, silent, &strip.buf, frames);
                     }
                 }
                 // Read at every sample, like track faders: a breakpoint acts on its own sample.

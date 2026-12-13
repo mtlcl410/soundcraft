@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool, dynamic_plugin_processing?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation and dynamic_plugin_processing (true, the default: during playback an insert whose input and output have stayed silent past its tail sits out silent blocks) are applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -211,6 +211,11 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
     {
         e.session_mut().edit.delay_compensation = on;
     }
+    if id == "setup.playback_engine"
+        && let Some(on) = p.get("dynamic_plugin_processing").and_then(Value::as_bool)
+    {
+        e.session_mut().edit.set_flag(soundcraft_mix::PROCESS_IDLE_PLUGINS, !on);
+    }
     let s = e.session_mut();
     match buffer {
         BufferParam::Skip => {}
@@ -236,6 +241,7 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
+        "dynamic_plugin_processing": !s.edit.flag(soundcraft_mix::PROCESS_IDLE_PLUGINS),
     }))
 }
 
