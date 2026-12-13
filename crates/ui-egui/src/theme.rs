@@ -220,6 +220,8 @@ pub struct Tokens {
     pub slot_empty: Color32,
     pub slot_face: [Color32; 2],
     pub slot_bypassed: [Color32; 2],
+    /// Face of an insert or send that Low Latency Monitoring takes out of the monitored path.
+    pub slot_low_latency: [Color32; 2],
     pub slot_mark: Color32,
 }
 
@@ -312,6 +314,7 @@ impl Tokens {
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
+        slot_low_latency: [Color32::from_rgb(40, 122, 118), Color32::from_rgb(30, 98, 95)],
         slot_mark: Color32::from_rgb(159, 159, 159),
     };
 
@@ -403,6 +406,7 @@ impl Tokens {
         slot_empty: Color32::from_rgb(198, 200, 205),
         slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
+        slot_low_latency: [Color32::from_rgb(176, 228, 222), Color32::from_rgb(142, 208, 200)],
         slot_mark: Color32::from_rgb(92, 95, 102),
     };
 

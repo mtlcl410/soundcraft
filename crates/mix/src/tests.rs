@@ -2330,37 +2330,91 @@ fn an_insert_left_out_by_low_latency_monitoring_starts_afresh() {
     );
 }
 
-/// On the main path, a monitored input is also played past the master fader's inserts that
-/// delay audio, and still passes the master fader's level. Clip playback keeps the master's
-/// inserts; the option off changes nothing.
+/// Low Latency Monitoring leaves the master faders' inserts in the path: a monitored input on the
+/// main path waits for a master limiter's lookahead as before, and the master fader's level
+/// still applies.
 #[test]
-fn low_latency_monitoring_plays_a_main_path_input_past_the_master_faders_delaying_inserts() {
-    let heard = |low_latency: bool, master_db: f32| {
+fn low_latency_monitoring_keeps_the_master_faders_delaying_inserts() {
+    let heard = |low_latency: bool| {
         let mut s = Session::default();
         s.edit.delay_compensation = true;
         s.edit.click = false;
         let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
-        let m = s.track_mut(master).unwrap();
-        m.mixer.inserts[0] = Some(Insert::new("maximizer"));
-        m.mixer.volume_db = master_db;
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
         monitored_track(&mut s);
         let (left, _) = render_monitored(&mut s, 8, |b| (b == 2).then_some(100), |_| low_latency);
-        let at = left.iter().position(|x| x.abs() > 0.01).expect("the impulse comes through");
-        (at as i64 - (2 * 512 + 100), left.iter().fold(0.0f32, |p, x| p.max(x.abs())))
+        left.iter().position(|x| x.abs() > 0.01).expect("the impulse comes through") as i64 - (2 * 512 + 100)
     };
-    let (late, _) = heard(false, 0.0);
+    let late = heard(false);
     assert!(late > 0, "the master's limiter delays the monitored input");
-    let (now, peak) = heard(true, 0.0);
-    assert_eq!(now, 0, "heard at once past the master's limiter (off: {late})");
-    let (_, quieter) = heard(true, -6.0206);
-    assert!((quieter / peak - 0.5).abs() < 0.01, "the master fader still sets its level: {peak} -> {quieter}");
-    // No master insert delays audio: the monitored input goes through the master as usual.
+    assert_eq!(heard(true), late, "the master's limiter stays in the path with the option on");
+}
+
+/// Monitored track, send to a bus, and an aux on that bus. Returns the session, the monitored
+/// track and the aux.
+fn monitored_with_send() -> (Session, TrackId, TrackId) {
     let mut s = Session::default();
     s.edit.click = false;
-    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
-    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("eq_1band"));
-    monitored_track(&mut s);
-    let (left, eng) = render_monitored(&mut s, 4, |b| (b == 1).then_some(10), |_| true);
-    assert_eq!(left.iter().position(|x| x.abs() > 0.01), Some(512 + 10));
-    assert!(!eng.direct_main);
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let mon = monitored_track(&mut s);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.0; // a new send sits at -144 dB
+    s.track_mut(mon).unwrap().mixer.sends[0] = Some(send);
+    (s, mon, aux)
+}
+
+/// With Low Latency Monitoring on, a monitored input whose output goes to the main path feeds no
+/// sends: the bus they reach stays silent. Off, the send carries the input.
+#[test]
+fn low_latency_monitoring_takes_a_monitored_tracks_sends_out_of_the_path() {
+    let aux_peak = |low_latency: bool| {
+        let (mut s, _, aux) = monitored_with_send();
+        let (_, eng) = render_monitored(&mut s, 2, |_| Some(100), |_| low_latency);
+        eng.meters.get(&aux).map_or(0.0, |m| m.peak[0])
+    };
+    assert!(aux_peak(false) > 0.1, "off: the send carries the monitored input");
+    assert_eq!(aux_peak(true), 0.0, "on: the send is out of the path");
+}
+
+/// A monitored track whose output goes to a bus is left as it is: its inserts that delay audio
+/// still run and its sends still carry the input.
+#[test]
+fn low_latency_monitoring_leaves_a_track_routed_to_a_bus_alone() {
+    let heard = |low_latency: bool| {
+        let (mut s, mon, aux) = monitored_with_send();
+        let stem = s.add_bus("Stem", ChannelFormat::Stereo);
+        let ret = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Stem"));
+        s.track_mut(ret).unwrap().mixer.input = Route::Bus(stem);
+        let t = s.track_mut(mon).unwrap();
+        t.mixer.output = Route::Bus(stem);
+        t.mixer.inserts[0] = Some(Insert::new("maximizer"));
+        let (left, eng) = render_monitored(&mut s, 8, |b| (b >= 2).then_some(100), |_| low_latency);
+        let at = left.iter().position(|x| x.abs() > 0.01).expect("the impulse comes through") as i64 - (2 * 512 + 100);
+        (at, eng.meters.get(&aux).map_or(0.0, |m| m.peak[0]) > 0.0, eng.meters[&mon].low_latency_inserts)
+    };
+    let off = heard(false);
+    assert!(off.0 > 0 && off.1, "off: the limiter delays it and the send carries it: {off:?}");
+    assert_eq!(heard(true), off, "on: nothing changes for a track routed to a bus");
+}
+
+/// The meter tells the screen which inserts and sends Low Latency Monitoring has taken out of the
+/// path, so they can be drawn apart: here the limiter in slot B and the send, not the inverter in
+/// slot A. Off, or when monitoring stops, nothing is marked.
+#[test]
+fn the_meter_marks_what_low_latency_monitoring_takes_out_of_the_path() {
+    let marks = |low_latency: bool, monitor: bool| {
+        let (mut s, mon, _) = monitored_with_send();
+        let t = s.track_mut(mon).unwrap();
+        t.mixer.input_monitor = monitor;
+        t.mixer.inserts[0] = Some(Insert::new("invert"));
+        t.mixer.inserts[1] = Some(Insert::new("maximizer"));
+        let (_, eng) = render_monitored(&mut s, 2, |_| None, |_| low_latency);
+        let m = &eng.meters[&mon];
+        (m.low_latency_inserts, m.low_latency_sends)
+    };
+    assert_eq!(marks(true, true), (0b10, true));
+    assert_eq!(marks(false, true), (0, false));
+    assert_eq!(marks(true, false), (0, false));
 }

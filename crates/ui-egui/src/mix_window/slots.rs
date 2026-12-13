@@ -98,6 +98,14 @@ pub(super) fn level_icon(r: Rect) -> Rect {
     Rect::from_min_max(pos2(outer.max.x - 9.0, outer.min.y + 2.0), pos2(outer.max.x - 4.0, outer.max.y - 2.0))
 }
 
+/// Tooltip line for an insert or send that Low Latency Monitoring takes out of the path.
+pub(super) const LOW_LATENCY_TIP: &str = "Low Latency Monitoring: out of the monitored path while this track plays its input";
+
+/// Whether insert `slot` is among the inserts Low Latency Monitoring took out of the path.
+pub(crate) fn low_latency_marked(inserts: u32, slot: usize) -> bool {
+    u32::try_from(slot).ok().and_then(|s| inserts.checked_shr(s)).is_some_and(|b| b & 1 == 1)
+}
+
 /// Draw one insert slot. Clicking a filled slot opens its plugin window; Cmd/Ctrl-click toggles bypass.
 pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
@@ -109,10 +117,17 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     });
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    let left_out = ins.is_some() && app.meters.get(&id).is_some_and(|m| low_latency_marked(m.low_latency_inserts, slot));
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
+            let faces = if left_out {
+                t.slot_low_latency
+            } else if i.bypass {
+                t.slot_bypassed
+            } else {
+                t.slot_face
+            };
             let color = if info.is_some() { t.text } else { t.text_dim };
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
@@ -125,9 +140,25 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
+    let mut tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
+    if left_out {
+        tip.push_str(&format!("\n{LOW_LATENCY_TIP}"));
+    }
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::low_latency_marked;
+
+    #[test]
+    fn an_insert_is_marked_by_its_own_bit_only() {
+        assert!(low_latency_marked(0b10, 1));
+        assert!(!low_latency_marked(0b10, 0));
+        assert!(!low_latency_marked(0b10, 2));
+        assert!(!low_latency_marked(u32::MAX, 40), "a slot past the mask is never marked");
+    }
 }

@@ -1,6 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
-use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, LOW_LATENCY_TIP, Mark, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
     regular, text_toggle, vec2,
@@ -27,7 +27,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let name = route_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if s.mute { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            let left_out = app.meters.get(&id).is_some_and(|m| m.low_latency_sends);
+            used_slot(ui.painter(), r, if left_out { t.slot_low_latency } else { t.slot_face }, mark, &name, color, Some(level));
             let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
@@ -57,12 +58,16 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let _ =
                     app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
             }
-            let _ = level_resp.clone().on_hover_text(crate::localized_format!(
+            let mut tip = crate::localized_format!(
                 "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
                 which = which,
                 name = name,
                 db = db_text(s.level_db)
-            ));
+            );
+            if left_out {
+                tip.push_str(&format!("\n{LOW_LATENCY_TIP}"));
+            }
+            let _ = level_resp.clone().on_hover_text(tip);
             level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),

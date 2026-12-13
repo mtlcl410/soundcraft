@@ -12,6 +12,11 @@ pub struct StripMeter {
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
+    /// Inserts (bit per slot) that Low Latency Monitoring takes out of the path this block: they
+    /// delay audio and the strip plays its live input to the main path.
+    pub low_latency_inserts: u32,
+    /// Low Latency Monitoring takes this strip's sends out of the path this block.
+    pub low_latency_sends: bool,
 }
 
 impl StripMeter {
@@ -21,11 +26,14 @@ impl StripMeter {
         self.peaks.clone_from(&o.peaks);
         self.gain_reduction_db = o.gain_reduction_db;
         self.plugin_failures = o.plugin_failures;
+        self.low_latency_inserts = o.low_latency_inserts;
+        self.low_latency_sends = o.low_latency_sends;
     }
 
     /// Fold another (later) measurement in: per-channel peaks and the gain reduction keep their
-    /// maximum, plugin failures take the later value (the count only grows). Allocation-free once
-    /// the channel count is stable, so it can run on the audio thread every block.
+    /// maximum, plugin failures and the Low Latency Monitoring marks take the later value (the
+    /// failure count only grows). Allocation-free once the channel count is stable, so it can run
+    /// on the audio thread every block.
     pub fn accumulate(&mut self, o: &StripMeter) {
         if self.peaks.len() != o.peaks.len() {
             // The strip's format changed (a document edit): earlier channels no longer line up.
@@ -41,6 +49,8 @@ impl StripMeter {
         }
         self.gain_reduction_db = max_level(self.gain_reduction_db, o.gain_reduction_db);
         self.plugin_failures = o.plugin_failures;
+        self.low_latency_inserts = o.low_latency_inserts;
+        self.low_latency_sends = o.low_latency_sends;
     }
 
     /// Zero the levels (peaks and gain reduction) after a reader took them, keeping the channel

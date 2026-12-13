@@ -40,9 +40,12 @@ pub(crate) struct Strip {
     /// stopped or recording): it is kept out of delay compensation, so the performer is not
     /// delayed by another track's latency.
     pub(crate) monitoring: bool,
-    /// Low Latency Monitoring is on and this block plays the live input: inserts that delay
-    /// audio are left out, and on a main path the master faders' delaying inserts too.
+    /// Low Latency Monitoring is on and this block plays the live input to the main path: the
+    /// track's inserts that delay audio and its sends are left out (the master faders' inserts
+    /// stay). A track routed to a bus is left alone.
     pub(crate) low_latency: bool,
+    /// Inserts left out by Low Latency Monitoring this block, one bit per slot.
+    pub(crate) low_latency_inserts: u32,
     /// Pre-fader copy for pre-fader sends.
     pub(crate) pre: Vec<Vec<f32>>,
     pub(crate) scratch: Vec<f32>,
@@ -165,6 +168,7 @@ impl Strip {
         Strip {
             monitoring: false,
             low_latency: false,
+            low_latency_inserts: 0,
             buf: Vec::new(),
             pre: Vec::new(),
             scratch: Vec::new(),
@@ -414,13 +418,15 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction. With
-/// Low Latency Monitoring on a monitored input (`strip.low_latency`), an insert that delays audio
-/// is left out (held) and adds no latency; it starts afresh when it runs again.
+/// Low Latency Monitoring on a live input to the main path (`strip.low_latency`), an insert that
+/// delays audio is left out (held) and adds no latency; it starts afresh when it runs again.
+/// Inserts without delay keep running.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
     let mut latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
     let low_latency = strip.low_latency;
+    strip.low_latency_inserts = 0;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
@@ -429,6 +435,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) 
         apply_params(slot, ins, t, i, pos);
         if low_latency && slot.plugin.latency() > 0 {
             slot.held = true;
+            strip.low_latency_inserts |= 1u32.checked_shl(i as u32).unwrap_or(0);
             continue;
         }
         if slot.held {
@@ -502,7 +509,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     strip.monitoring = t.kind == TrackKind::Audio
         && !live.input.is_empty()
         && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording)));
-    strip.low_latency = strip.monitoring && s.edit.flag(LOW_LATENCY_MONITORING);
+    strip.low_latency = strip.monitoring && matches!(t.mixer.output, Route::Main) && s.edit.flag(LOW_LATENCY_MONITORING);
     match t.kind {
         TrackKind::Audio if strip.monitoring => {
             monitor_input(t, strip, live, frames);
@@ -563,7 +570,8 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
     if t.format.channels().min(MAX_CHANNELS) == n { t.format } else { ChannelFormat::for_channels(n) }
 }
 
-/// The option that plays monitored inputs past every insert that delays audio.
+/// The option that plays a live input to the main path past its track's delaying inserts and
+/// sends.
 pub(crate) const LOW_LATENCY_MONITORING: &str = "options.low_latency_monitoring";
 
 /// Record insert latency without processing audio, so this block can compensate for it.

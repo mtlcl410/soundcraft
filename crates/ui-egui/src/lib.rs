@@ -256,6 +256,10 @@ pub struct MeterDisplay {
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
+    /// Inserts (bit per slot) and sends that Low Latency Monitoring takes out of the path, as
+    /// last seen ([`soundcraft_mix::StripMeter::low_latency_inserts`]).
+    pub low_latency_inserts: u32,
+    pub low_latency_sends: bool,
 }
 
 /// An in-progress mouse gesture in the Edit window.

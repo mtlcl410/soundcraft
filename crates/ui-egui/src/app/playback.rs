@@ -514,6 +514,8 @@ impl SoundApp {
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
                 feed_meter(d, m.peak, m.gain_reduction_db, dt);
+                d.low_latency_inserts = m.low_latency_inserts;
+                d.low_latency_sends = m.low_latency_sends;
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -543,6 +545,8 @@ impl SoundApp {
         if !self.meters_live() {
             for d in self.meters.values_mut() {
                 feed_meter(d, [0.0, 0.0], 0.0, dt);
+                d.low_latency_inserts = 0;
+                d.low_latency_sends = false;
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], 0.0, dt);
         }
