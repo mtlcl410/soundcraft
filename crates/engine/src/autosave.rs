@@ -797,11 +797,12 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: None,
+            placement_offset: 128,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
             punch_crossfade: 0,
         };
-        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         drop(w);
@@ -809,14 +810,14 @@ mod tests {
         assert!(left[0].recording);
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
-        assert_eq!(clips(&r), [(48_000, 480)], "all of the take, its last second included");
+        assert_eq!(clips(&r), [(48_000, 352, 128)], "keep the corrected origin and all audio after the trim");
         discard(&left[0]);
         let w = Autosaver::new(root.clone());
         w.write(r.session_arc(), None, Some(plan));
         drop(w);
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
-        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
+        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 352, 128)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -840,6 +841,7 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: None,
+            placement_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take, channels: 1 }],
             punch_crossfade: 0,
@@ -875,6 +877,7 @@ mod tests {
                 start: 0,
                 pass: None,
                 punch: None,
+                placement_offset: 0,
                 rate: 48_000,
                 takes: vec![Take { track, path: take, channels: 1 }],
                 punch_crossfade: 0,
@@ -928,6 +931,7 @@ mod tests {
             start: 0,
             pass: None,
             punch: None,
+            placement_offset: 0,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
             punch_crossfade: 0,
