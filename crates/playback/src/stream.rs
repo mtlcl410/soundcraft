@@ -64,6 +64,11 @@ where
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let host = device.id().ok().map(|id| id.host().name());
+    let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     let hz = config.sample_rate;
@@ -71,10 +76,20 @@ where
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)), data.len() / frame, hz);
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
+            for (index, out) in data.chunks_mut(chunk).enumerate() {
+                state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
@@ -91,10 +106,15 @@ where
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
-            // route, and an xrun is transient, so neither counts as losing the stream.
+            // route (with no stream-clock time where that used the former device's latency, see
+            // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
+            // losing the stream.
             gone.note_stream_error(&e);
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             log::warn!("audio stream error: {e}");
         },
@@ -105,15 +125,19 @@ where
 /// Open the output device `cfg` chooses (else the default) at the chosen rate (else the session
 /// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
 /// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
-/// chosen buffer size when the device allows it.
+/// chosen buffer size when the device allows it. `found` is the output device when the caller
+/// already looked it up (see [`devices::open_in_order`]).
 pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
+    found: Option<&cpal::Device>,
 ) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
-    let host = devices::host(cfg);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
+    let device = match found {
+        Some(d) => d.clone(),
+        None => devices::device(&devices::host(cfg), cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
+    };
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate; else the device default (we resample).
     let want_ch = want_ch.max(2);
@@ -146,6 +170,33 @@ pub(crate) fn open_device(
         }
     };
     Ok((device, config, format, name, range))
+}
+
+/// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
+/// another rate, and say whether it tried (the caller then lists the devices again). Used on ASIO
+/// only: cpal's ASIO host keeps the channel counts and buffer range a driver reported when it was
+/// listed, and sets a new rate only when a stream is built. An output of up to two channels at the
+/// driver's default buffer is built for that and dropped at once, never started; the driver keeps
+/// the rate. An RME Fireface UFX on its own driver on Windows 11, listed again at 96 kHz after a
+/// rate set this way, reports 22 inputs and outputs and 512..=512 frames, against 30 and 256..=256
+/// at 48 kHz.
+pub(crate) fn set_driver_rate(device: &cpal::Device, rates: &[u32]) -> bool {
+    use cpal::traits::DeviceTrait;
+    let Ok(listed) = device.default_output_config() else { return false };
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let Some(rate) = rates.iter().copied().find(|r| configs.iter().any(|c| c.contains_rate(*r))) else { return false };
+    if listed.sample_rate() == rate {
+        return false;
+    }
+    let config = cpal::StreamConfig { channels: listed.channels().min(2), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+    // Never started, so the callback never runs; dropped, it hands the driver back.
+    let built = device.build_output_stream_raw(config, listed.sample_format(), |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None);
+    match built {
+        Ok(_) => log::info!("audio driver set from {} Hz to {rate} Hz before the input opens", listed.sample_rate()),
+        // The rate is set before the buffers are made, so it may have taken even so.
+        Err(e) => log::info!("audio driver: setting {rate} Hz before the input opens: {e}"),
+    }
+    true
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

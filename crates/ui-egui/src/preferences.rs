@@ -1239,11 +1239,18 @@ mod tests {
         value.chars().next().is_none_or(|c| c.is_ascii_digit() || matches!(c, '−' | '-' | '—' | '.' | ' ' | '|'))
     }
 
+    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
+    /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
+    /// pt-BR catalog lacks is reported here, not a failure.
     #[test]
-    fn every_preference_text_has_a_portuguese_translation() {
-        let mut missing = Vec::new();
+    fn preference_texts_without_a_portuguese_translation_are_reported() {
+        let (mut total, mut missing) = (0usize, Vec::new());
         let mut check = |text: &str| {
-            if !is_numeric(text) && !crate::localization::has_pt_br_entry(text) {
+            if is_numeric(text) {
+                return;
+            }
+            total += 1;
+            if !crate::localization::has_pt_br_entry(text) {
                 missing.push(text.to_owned());
             }
         };
@@ -1265,8 +1272,10 @@ mod tests {
                 }
             }
         }
-        // Names that are the same in both languages are listed by the catalog as identity entries.
-        assert!(missing.is_empty(), "preference texts without a pt-BR entry: {missing:?}");
+        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
+        if !missing.is_empty() {
+            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
+        }
     }
 
     #[test]
@@ -1517,6 +1526,33 @@ mod tests {
             crate::windows::recall_configuration(&mut app, &saved).unwrap();
             assert_eq!((app.ui.undo_levels, app.engine.history_limit), (expected, expected));
         }
+    }
+
+    /// The record offset calibrates the interface: recalling a layout saved before or without it
+    /// keeps the current one.
+    #[test]
+    fn configuration_recall_keeps_the_record_offset() {
+        let mut older = serde_json::to_value(crate::UiState::default()).unwrap();
+        older.as_object_mut().unwrap().remove("record_offset");
+        let saved = crate::UiState { record_offset: 64, ..crate::UiState::default() };
+        for saved in [older, serde_json::to_value(saved).unwrap()] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.record_offset = -300;
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.record_offset, -300);
+        }
+    }
+
+    /// `ui.set` holds the record offset to the range Setup > Playback Engine allows: a punch
+    /// waits a negative offset out, so an unbounded one would never finish.
+    #[test]
+    fn ui_set_refuses_a_record_offset_out_of_range() {
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        assert!(app.run("ui.set", json!({"record_offset": i64::MIN})).is_err());
+        assert!(app.run("ui.set", json!({"record_offset": crate::RECORD_OFFSET_LIMIT + 1})).is_err());
+        assert_eq!(app.ui.record_offset, 0);
+        assert!(app.run("ui.set", json!({"record_offset": -crate::RECORD_OFFSET_LIMIT})).is_ok());
+        assert_eq!(app.ui.record_offset, -crate::RECORD_OFFSET_LIMIT);
     }
 
     /// Enter belongs to the focused search field and must not apply its window.
