@@ -183,9 +183,9 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
-    /// Where the transport last started playing, while its fade-in is under way
-    /// (see [`MixEngine::start_transport_fade`]).
-    fade_from: Option<Samples>,
+    /// Where the transport last started playing, while its fade-in is under way (see
+    /// [`MixEngine::start_transport_fade`]), and the position of the last block it faded.
+    fade_from: Option<(Samples, Samples)>,
 }
 
 impl MixEngine {
@@ -228,20 +228,22 @@ impl MixEngine {
     /// silence over the session's transport fade-in, when that is on. Live input is not faded,
     /// so recorded audio never carries the fade. Offline renders never call this.
     pub fn start_transport_fade(&mut self, at: Samples) {
-        self.fade_from = Some(at);
+        self.fade_from = Some((at, at));
     }
 
     /// The fade-in under way for a block at `pos`, if any: (start, length).
     fn transport_fade(&mut self, s: &Session, pos: Samples) -> Option<(Samples, Samples)> {
-        let from = self.fade_from?;
+        let (from, reached) = self.fade_from?;
         let len = transport_fade_in(s);
-        // Done, switched off, or the playback went back before its start (a loop wrap).
-        if self.monitor_only || len <= 0 || pos < from || pos >= from.saturating_add(len) {
+        // Done, switched off, or the playback went back (a loop wrap, also one back to the play
+        // start itself): only a start or a relocate fades in, never a wrap.
+        if self.monitor_only || len <= 0 || pos < reached || pos >= from.saturating_add(len) {
             if !self.monitor_only {
                 self.fade_from = None;
             }
             return None;
         }
+        self.fade_from = Some((from, pos));
         Some((from, len))
     }
 

@@ -2555,6 +2555,35 @@ fn transport_fade_in_does_not_restart_at_a_loop_wrap() {
     assert!((out[0][0] - steady).abs() < 1e-6, "the fade is over: {}", out[0][0]);
 }
 
+/// Playback that starts at the loop start wraps back to the fade's own start: the wrap is not a
+/// new start, so the level stays full there; a relocate while playing fades in again.
+#[test]
+fn transport_fade_in_does_not_restart_when_the_loop_wraps_to_the_play_start() {
+    let (mut s, _) = session_with_dc(0.5, 48_000);
+    let steady = render_range(&s, Range::new(0, 512), 512)[0][100];
+    s.edit.flags.insert(TRANSPORT_FADE_IN_FLAG.into());
+    s.edit.values.insert(TRANSPORT_FADE_IN_SECONDS.into(), 0.5);
+    let mut m = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    // Loop 1_024..2_048, played from its start: the loop is shorter than the fade.
+    m.start_transport_fade(1_024);
+    m.render(&s, 1_024, 512, &mut out);
+    assert!(out[0][0].abs() < 1e-6);
+    m.render(&s, 1_536, 512, &mut out);
+    assert!(out[0][0] > 0.0 && out[0][0] < steady);
+    // The wrap back to the loop start: full level, and it stays full round after round.
+    for _ in 0..2 {
+        m.render(&s, 1_024, 512, &mut out);
+        assert!((out[0][0] - steady).abs() < 1e-6, "at the wrap: {}", out[0][0]);
+        m.render(&s, 1_536, 512, &mut out);
+        assert!((out[0][0] - steady).abs() < 1e-6, "after the wrap: {}", out[0][0]);
+    }
+    // A relocate while playing fades in again.
+    m.start_transport_fade(1_024);
+    m.render(&s, 1_024, 512, &mut out);
+    assert!(out[0][0].abs() < 1e-6, "a relocate fades in: {}", out[0][0]);
+}
+
 /// Live input monitored on an armed track is never faded, so a recording does not carry the fade.
 #[test]
 fn transport_fade_in_leaves_live_input_alone() {
