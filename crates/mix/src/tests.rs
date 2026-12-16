@@ -2484,3 +2484,29 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// The delay compensation worked out without rendering is what the next block applies: the
+/// slowest track, plus the slowest aux return, plus the master's inserts.
+#[test]
+fn the_declared_latency_is_what_a_block_applies() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let one = soundcraft_dsp::create("maximizer").unwrap().latency();
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert_eq!(eng.declared_latency(&s), 0);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("maximizer"));
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    assert_eq!(eng.declared_latency(&s), 4 * one);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert_eq!(eng.latency, 4 * one, "a block applies the same");
+    s.track_mut(t).unwrap().mixer.inserts[1].as_mut().unwrap().bypass = true;
+    assert_eq!(eng.declared_latency(&s), 3 * one, "a bypassed insert does not count");
+    s.edit.delay_compensation = false;
+    assert_eq!(eng.declared_latency(&s), 0, "nothing with delay compensation off");
+}

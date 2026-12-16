@@ -826,6 +826,8 @@ impl AudioState {
         let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
             self.drop_midi();
+            // Nothing is rendered: the delay compensation is still kept current for the readout.
+            self.shared.plugin_delay.store(self.mix.declared_latency(&self.session) as u64, Ordering::Relaxed);
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
