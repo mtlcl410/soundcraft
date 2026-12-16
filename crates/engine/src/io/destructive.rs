@@ -638,11 +638,14 @@ pub fn record_destructive_punches(
                 continue;
             }
         };
-        let recorded = Range::new(plan.start, plan.start.saturating_add(len));
+        // The take's first sample belongs its placement offset before the record start (after it
+        // when negative).
+        let origin = plan.start.saturating_sub(plan.placement_offset);
+        let recorded = Range::new(origin, origin.saturating_add(len));
         for punch in punches {
             let Some(piece) = punch.intersect(&recorded).and_then(|p| p.intersect(&span)).filter(|p| !p.is_empty()) else { continue };
             let n = usize::try_from(piece.len()).unwrap_or(0);
-            let mut frames = take_frames(&parts, channels, piece.start - plan.start, n);
+            let mut frames = take_frames(&parts, channels, piece.start - origin, n);
             let from = usize::try_from(piece.start - span.start).unwrap_or(0);
             let xf = usize::try_from(crossfade.max(0)).unwrap_or(0).min(n / 2);
             if xf > 0
@@ -769,6 +772,7 @@ mod tests {
             takes: Vec::new(),
             punches: None,
             track_punches: Vec::new(),
+            placement_offset: 0,
         };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!((done.written, done.placed.len()), (1, 0), "{:?}", done.problems);
@@ -818,6 +822,7 @@ mod tests {
             takes: Vec::new(),
             punches: Some(Vec::new()),
             track_punches: vec![(vox, punches.clone())],
+            placement_offset: 0,
         };
         let done = record_destructive_punches(&mut e, &plan, vec![(vox, take.clone())], 4_000, 40);
         assert_eq!(done.written, punches.len(), "{:?}", done.problems);
@@ -856,6 +861,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// DestructivePunch writes each punch from the take as moved by its placement offset.
+    #[test]
+    fn destructive_punches_follow_the_placement_offset() {
+        let d = dir("dpunch-shift");
+        let (base, take) = (d.join("Audio Files/Base.wav"), d.join("Audio Files/Vox_02.wav"));
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        write_wav(&base, 4_000, 0.0, SampleFormat::Float32);
+        super::super::add_recording(&mut e, 0, vec![(vox, base.clone())], None);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        // The take's first 100 samples precede the record start; its sample 600 (value 1.0
+        // from there on) belongs at 1_000.
+        let audio: Vec<f32> = (0..3_000).map(|i| if i < 600 { 0.5 } else { 1.0 }).collect();
+        std::fs::write(&take, craft_audio::pcm_export::write_wav(&audio, 1, 48_000, SampleFormat::Float32).unwrap()).unwrap();
+        let plan = Recording {
+            start: 500,
+            pass: None,
+            punch: None,
+            placement_offset: 100,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: Some(Vec::new()),
+            track_punches: vec![(vox, vec![Range::new(900, 1_100)])],
+        };
+        let done = record_destructive_punches(&mut e, &plan, vec![(vox, take)], 4_000, 0);
+        assert_eq!(done.written, 1, "{:?}", done.problems);
+        let on_disk = read(&base);
+        assert!(on_disk[900..1_000].iter().all(|v| *v == 0.5) && on_disk[1_000..1_100].iter().all(|v| *v == 1.0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn where_nothing_can_be_overwritten_the_take_is_placed_as_a_normal_take() {
         let d = dir("fallback");
@@ -869,7 +905,16 @@ mod tests {
         super::super::add_recording(&mut e, 0, vec![(vox, outside.clone())], None);
         let undo = e.undo_history().len();
         write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+            placement_offset: 0,
+        };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!(done.written, 0);
         assert_eq!(done.placed.len(), 1, "a normal take over the clip that can't be written");
@@ -896,7 +941,16 @@ mod tests {
         e.execute("track.new", &json!({"name": "Other", "format": "mono"})).unwrap();
         let undo = e.undo_history().len();
         write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 2_000, pass: None, punch: None, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
+        let plan = Recording {
+            start: 2_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+            placement_offset: 0,
+        };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!((done.written, done.added.len(), done.placed.len()), (0, 1, 0), "{:?}", done.problems);
         assert_eq!(e.undo_history().len(), undo, "no undo step");
@@ -927,7 +981,16 @@ mod tests {
         let (sources, undo) = (e.session().sources.len(), e.undo_history().len());
         // From frame 600 of the clip to 900 frames past its end.
         write_wav(&take, 1_300, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 1_600, pass: None, punch: None, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
+        let plan = Recording {
+            start: 1_600,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+            placement_offset: 0,
+        };
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
         assert_eq!((done.written, done.added.len(), done.placed.len()), (1, 0, 0), "{:?}", done.problems);
         let s = e.session();
