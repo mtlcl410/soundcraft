@@ -803,7 +803,7 @@ mod tests {
         for n in 1..=3 {
             let path = d.join(format!("Audio Files/Vox_0{n}.wav"));
             write_take(&path, 1_100);
-            let plan = crate::io::Recording { start: 1_000, pass: None, punch: Some(punch), rate: 48_000, takes: Vec::new() };
+            let plan = crate::io::Recording { start: 1_000, pass: None, punch: Some(punch), placement_offset: 0, rate: 48_000, takes: Vec::new() };
             crate::io::place_recording(&mut e, &plan, vec![(vox, path)]);
         }
         let clip = active_clip(&e, vox);
