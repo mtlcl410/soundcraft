@@ -758,8 +758,8 @@ impl SoundApp {
         let dp_pass = pass.as_ref().is_some_and(|p| p.tracks.is_some()) && destructive_punch_mode(&self.engine.session().edit);
         let mut dp_written = None;
         // Destructive Record writes the take into the files under it, and records new files and
-        // clips where there is nothing under it; over a clip whose file can't be written, the
-        // take is placed as a normal take.
+        // clips where there is nothing under it; on a track where a clip's file can't be written,
+        // the take is placed as a normal take, in one undo step.
         let (ids, destructive) = if dp_pass {
             // DestructivePunch writes each punch into its track's file: nothing to place or undo.
             let min_len = self.engine.destructive_punch_len();
@@ -814,23 +814,8 @@ impl SoundApp {
             self.ui.status = crate::localized_format!("DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone", n = n);
         }
         if let Some(done) = destructive {
-            if done.written > 0 && dp_written.is_none() {
-                self.ui.status = crate::localized_format!(
-                    "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
-                    count = done.written + midi_clips
-                );
-                if !done.added.is_empty() {
-                    self.ui.status = crate::localized_format!(
-                        "{status}; {count} new clip(s) where there was nothing to record over",
-                        status = self.ui.status,
-                        count = done.added.len()
-                    );
-                }
-            } else if !done.added.is_empty() {
-                self.ui.status = crate::localized_format!(
-                    "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone",
-                    count = done.added.len() + midi_clips
-                );
+            if let Some(status) = destructive_status(&done, midi_clips).filter(|_| dp_written.is_none()) {
+                self.ui.status = status;
             }
             if let Some(first) = done.problems.first() {
                 self.ui.status = format!("{} ({first})", self.ui.status);
@@ -1139,6 +1124,45 @@ impl SoundApp {
     }
 }
 
+/// The status line of a Destructive Record pass with `midi_clips` MIDI clips, when it says more
+/// than how many clips were recorded. A take that fell back to a normal take leads: it is what
+/// the pass did over the clips the user meant to record over.
+fn destructive_status(done: &soundcraft_engine::io::DestructiveTake, midi_clips: usize) -> Option<String> {
+    let new_clips = |status: String| {
+        if done.added.is_empty() {
+            status
+        } else {
+            crate::localized_format!(
+                "{status}; {count} new clip(s) where there was nothing to record over",
+                status = status,
+                count = done.added.len()
+            )
+        }
+    };
+    if done.normal_takes > 0 {
+        let mut status = crate::localized_format!("Recorded {count} take(s) as new clips in one undo step", count = done.normal_takes);
+        if done.written > 0 {
+            status = crate::localized_format!(
+                "{status}; {count} clip(s) recorded over in place: Destructive Record can't be undone",
+                status = status,
+                count = done.written
+            );
+        }
+        Some(new_clips(status))
+    } else if done.written > 0 {
+        Some(new_clips(crate::localized_format!(
+            "Recorded over {count} clip(s) in place: Destructive Record can't be undone",
+            count = done.written + midi_clips
+        )))
+    } else if !done.added.is_empty() {
+        Some(crate::localized_format!(
+            "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone",
+            count = done.added.len() + midi_clips
+        ))
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1197,8 +1221,9 @@ mod tests {
     }
 
     /// Destructive Record over a clip whose audio is not saved in the session's folder yet (an
-    /// import not saved since) can't write in place: the status line says so and names the clip,
-    /// instead of reporting the pass as recorded in place.
+    /// import not saved since) can't write in place: the take, over the clip and past its end, is
+    /// a normal take. The status line leads with that and names the clip, instead of reporting the
+    /// pass as recorded in place or as recorded over nothing, and one Undo takes all of it out.
     #[test]
     fn a_destructive_pass_that_cannot_write_in_place_says_so() {
         let dir = std::env::temp_dir().join(format!("soundcraft-destructive-status-{}", std::process::id()));
@@ -1230,8 +1255,19 @@ mod tests {
         app.engine.transport.recording = true;
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(1.0 / 60.0);
-        assert!(!app.ui.status.contains("in place"), "{}", app.ui.status);
-        assert!(app.ui.status.contains("F: not overwritten"), "{}", app.ui.status);
+        let status = app.ui.status.clone();
+        assert!(status.starts_with("Recorded 1 take(s) as new clips in one undo step"), "{status}");
+        assert!(status.contains("F wasn't overwritten: its audio is not saved in the session's folder yet"), "{status}");
+        assert!(!status.contains("in place") && !status.contains("nothing to record over"), "{status}");
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(
+            clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(),
+            vec![(0, 24_000), (24_000, 48_000)],
+            "one take clip, over F and past its end"
+        );
+        app.run("edit.undo", json!({})).unwrap();
+        let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>(), vec![(0, 48_000)], "one Undo takes all of the take out");
         let decoded = craft_audio::decode(&std::fs::read(&imported).unwrap(), None).unwrap().1;
         assert!(decoded.channels[0].iter().all(|v| *v == 0.0), "the imported file is never changed");
         let _ = std::fs::remove_dir_all(&dir);
