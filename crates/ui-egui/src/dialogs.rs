@@ -66,6 +66,13 @@ pub enum Dialog {
     PrepareDpe { message: String },
 }
 
+/// The DestructivePunch dialog: why it refused to play, and Prepare DPE Tracks or Cancel.
+fn prepare_dpe_form(ui: &mut egui::Ui, message: &str, enter: bool) -> Option<(String, Value)> {
+    ui.set_max_width(340.0);
+    ui.label(message);
+    buttons(ui, "Prepare DPE Tracks", enter).then(|| ("options.prepare_dpe_tracks".to_string(), json!({})))
+}
+
 /// The Clip Looping dialog's choice of how far a clip is looped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopBy {
@@ -700,11 +707,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
                 }
                 Dialog::PrepareDpe { message } => {
-                    ui.set_max_width(340.0);
-                    ui.label(message.as_str());
-                    if buttons(ui, "Prepare DPE Tracks", enter) {
-                        action = Some(("options.prepare_dpe_tracks".into(), json!({})));
-                    }
+                    action = prepare_dpe_form(ui, message, enter).or(action.take());
                 }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
