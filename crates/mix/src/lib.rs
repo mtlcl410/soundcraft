@@ -423,6 +423,32 @@ impl MixEngine {
         }
     }
 
+    /// The delay compensation the mix applies ([`MixEngine::latency`]), worked out from the
+    /// session's plug-ins without rendering a block: while nothing plays or is monitored the mix
+    /// renders nothing, and a readout must not wait for that.
+    pub fn declared_latency(&mut self, s: &Session) -> usize {
+        self.ensure_synced(s);
+        if !s.edit.delay_compensation {
+            return 0;
+        }
+        let (mut tracks, mut auxes, mut masters) = (0usize, 0usize, 0usize);
+        for t in &s.tracks {
+            let Some(st) = self.strips.get(&t.id) else { continue };
+            if t.kind == TrackKind::Master {
+                if !t.inactive {
+                    masters = masters.saturating_add(strip::declared_latency(t, st, false));
+                }
+            } else if is_aux(t) {
+                if !t.inactive {
+                    auxes = auxes.max(strip::declared_latency(t, st, false));
+                }
+            } else if is_live(t) {
+                tracks = tracks.max(strip::declared_latency(t, st, true));
+            }
+        }
+        tracks + auxes + masters
+    }
+
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);

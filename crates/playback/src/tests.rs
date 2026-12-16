@@ -2998,3 +2998,25 @@ fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
     let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
     assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
 }
+
+/// The readout does not need a play pass: a latent plug-in inserted while stopped, with nothing
+/// monitored (so the mix renders nothing), is published at once, and so is taking it out.
+#[test]
+fn the_delay_compensation_is_published_while_stopped() {
+    let (shared, mut st, tx, t) = spike_session(100);
+    tx.send(Cmd::Stop).unwrap();
+    let mut out = vec![0.0f32; 2 * 512];
+    st.fill(&mut out, 2);
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    let mut s = (*st.session).clone();
+    s.edit.delay_compensation = true;
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new("maximizer"));
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.plugin_delay.load(Ordering::Relaxed), 71, "the limiter's lookahead, stopped");
+    assert!(out.iter().all(|x| *x == 0.0), "nothing is heard while stopped");
+    s.track_mut(t).unwrap().mixer.inserts[0] = None;
+    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.plugin_delay.load(Ordering::Relaxed), 0, "taken out, stopped");
+}

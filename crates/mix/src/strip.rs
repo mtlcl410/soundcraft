@@ -568,6 +568,17 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 }
 
 /// Record insert latency without processing audio, so this block can compensate for it.
+/// The delay `t`'s strip declares without processing anything: its active inserts and, with
+/// `instrument`, its instrument, as [`run_inserts`] would count them.
+pub(crate) fn declared_latency(t: &Track, strip: &Strip, instrument: bool) -> usize {
+    let inst = if instrument { strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency()) } else { 0 };
+    let inserts = t.mixer.inserts.iter().zip(&strip.plugins).filter_map(|(ins, slot)| match (ins, slot) {
+        (Some(ins), Some(slot)) if ins.active && !ins.bypass && !slot.failed => Some(slot.plugin.latency()),
+        _ => None,
+    });
+    inserts.fold(inst, usize::saturating_add).min(MAX_LATENCY)
+}
+
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {

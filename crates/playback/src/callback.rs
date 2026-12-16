@@ -923,6 +923,8 @@ impl AudioState {
             if let Some(ring) = &self.input {
                 ring.clear();
             }
+            // Nothing is rendered: the delay compensation is still kept current for the readout.
+            self.shared.plugin_delay.store(self.mix.declared_latency(&self.session) as u64, Ordering::Relaxed);
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
