@@ -28,6 +28,31 @@ fn the_audio_device_choice_is_kept_only_when_it_is_applied() {
     assert!(r["device"].is_object(), "{r}");
 }
 
+#[test]
+fn the_reported_latency_is_null_until_an_open_stream_reports_one() {
+    // No player and no recorder: nothing is open, so nothing is reported (never a made-up zero).
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let r = app.run("ui.audio_device", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!(r["latency"], json!({"output": null, "input": null}), "{r}");
+}
+
+#[test]
+fn the_record_offset_is_set_by_command_within_its_range_without_reopening_the_device() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let before = app.ui.audio.clone();
+    let r = app.run("ui.audio_device", json!({"record_offset": -42})).unwrap();
+    assert_eq!((r["record_offset"].as_i64(), app.ui.record_offset), (Some(-42), -42));
+    assert_eq!(app.ui.audio, before, "the device choice is untouched");
+    for bad in [json!(96_001), json!(1.5), json!("12")] {
+        assert!(app.run("ui.audio_device", json!({"record_offset": bad})).is_err(), "{bad}");
+    }
+    assert_eq!(app.ui.record_offset, -42, "a refused value changes nothing");
+    let r = app.run("setup.playback_engine", json!({"record_offset": 128})).unwrap();
+    assert_eq!((r["record_offset"].as_i64(), app.ui.record_offset), (Some(128), 128));
+}
+
 fn new_app() -> SoundApp {
     SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
 }
@@ -84,7 +109,10 @@ fn playback_engine_applies_the_device_choice_and_reports_the_open_device() {
     let player = app.player.as_ref().unwrap();
     assert_eq!(r["applied"], !player.silent);
     assert_eq!(r["device"], json!(player.device_name));
-    assert_eq!(r["buffer_size"], json!(player.device_buffer));
+    // The buffer in use: the chosen size when the device took it, else (the device runs at its
+    // default, e.g. shared-mode WASAPI at its period) the size the stream runs at; null with no device.
+    assert_eq!(r["buffer_size"], json!(player.device_buffer.or(player.device_buffer_running)), "{r}");
+    assert_eq!(r["buffer_default"], json!(!player.silent && player.device_buffer.is_none()), "{r}");
     assert_eq!(r["sample_rate"], player.device_rate);
     assert_eq!(r["bit_depth"], json!(bit_depth));
 }
@@ -209,4 +237,42 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
     assert!(h.query_by_label(NOTE).is_none(), "no edit was replaced");
+}
+
+/// With the buffer on Device default, the window, `setup.playback_engine` and `audio.health` name
+/// the size the device runs at, not just "default" (or null): on Core Audio a device-default
+/// stream can run at the last size this process set (#1779).
+#[test]
+fn a_device_default_buffer_is_reported_at_the_size_the_device_runs_at() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = new_app().with_control(rx);
+    app.run("ui.audio_device", json!({"buffer_size": null})).unwrap();
+    let player = app.player.as_mut().unwrap();
+    (player.silent, player.device_buffer, player.device_buffer_running) = (false, None, Some(512));
+
+    let r = app.run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(512), &json!(true)), "{r}");
+    let (req, reply) = soundcraft_ui_egui::ControlRequest::new("audio.health", json!({}));
+    tx.send(req).unwrap();
+    soundcraft_ui_egui::control::drain(&mut app, &egui::Context::default());
+    let health = reply.try_recv().unwrap();
+    assert_eq!((&health["result"]["buffer_frames"], &health["result"]["buffer_default"]), (&json!(512), &json!(true)), "{health}");
+
+    app.ui.show_playback_engine = true;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Device default (512 samples)").is_some(), "the Output row names the running size");
+
+    // A chosen size is reported as chosen, not as the device default.
+    let player = h.state_mut().player.as_mut().unwrap();
+    (player.device_buffer, player.device_buffer_running) = (Some(64), Some(64));
+    let r = h.state_mut().run("setup.playback_engine", json!({})).unwrap();
+    assert_eq!((&r["buffer_size"], &r["buffer_default"]), (&json!(64), &json!(false)), "{r}");
 }
