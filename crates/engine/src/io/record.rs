@@ -62,8 +62,8 @@ pub const STOP_ON_DROPOUT: &str = "engine.stop_on_dropout";
 pub const DROPOUT_MARKER: &str = "Dropout";
 
 /// [`place_recording`], and a memory location named [`DROPOUT_MARKER`] at each of `dropouts`
-/// (timeline positions where the audio dropped out during the pass), in the same undo step.
-/// Nothing is marked when no clip is placed.
+/// (timeline positions where the audio dropped out during the pass), in the same undo step. The
+/// dropouts are marked even when no clip is placed.
 pub fn place_recording_noting_dropouts(
     e: &mut Engine,
     plan: &Recording,
@@ -123,9 +123,15 @@ fn add_recording_in(
         }
         out.extend(clips);
     }
-    if !out.is_empty() {
+    // A dropout is marked where it happened even when no take was kept (the pass stopped on it
+    // before any input came): the mark still tells where the audio dropped out.
+    if !out.is_empty() || !dropouts.is_empty() {
         let names: Vec<String> = out.iter().filter_map(|id| e.session().find_clip(*id).map(|(_, c)| c.name.clone())).collect();
-        let comments = format!("Audio dropout while recording {}", names.join(", "));
+        let comments = if names.is_empty() {
+            "Audio dropout while recording; no take was kept".to_string()
+        } else {
+            format!("Audio dropout while recording {}", names.join(", "))
+        };
         for &at in dropouts {
             let s = e.session_mut();
             let number = crate::free_marker_number(s);
@@ -340,8 +346,12 @@ mod record_tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().find_clip(clips[0]).is_none());
         assert_eq!(e.session().markers.len(), markers_before, "the marks go with the take");
-        // Nothing placed (an unreadable file): no marks.
+        // Nothing placed (an unreadable file, or a pass stopped before any input came): the
+        // dropout is still marked where it happened, in an undo step of its own.
         assert!(place_recording_noting_dropouts(&mut e, &plan, vec![(vox, dir.join("missing.wav"))], &[2_000]).is_empty());
+        let marks: Vec<_> = e.session().markers.iter().skip(markers_before).map(|m| (m.name.clone(), m.start, m.comments.clone())).collect();
+        assert_eq!(marks, vec![(DROPOUT_MARKER.to_string(), 2_000, "Audio dropout while recording; no take was kept".to_string())]);
+        e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.session().markers.len(), markers_before);
         let _ = std::fs::remove_dir_all(&dir);
     }
