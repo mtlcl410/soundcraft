@@ -14,7 +14,7 @@ mod files;
 mod input;
 mod midi;
 mod playback;
-pub(crate) use playback::{PunchPass, TrackPunchLook};
+pub(crate) use playback::{PassEnd, PunchPass, TrackPunchLook};
 mod plugins;
 
 #[cfg(test)]
@@ -40,9 +40,11 @@ impl SoundApp {
             player,
             recorder: None,
             record_start: 0,
+            record_heard_lag: 0,
             punch: None,
             punch_pass: None,
             recorder_failed: false,
+            input_problem: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
@@ -51,6 +53,7 @@ impl SoundApp {
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
+            take_tail: None,
             ui: UiState::default(),
             audio_health_report: None,
             services,
@@ -98,6 +101,10 @@ impl SoundApp {
             sample_reads: Vec::new(),
             synthetic_grace: 0,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input_roots: None,
+            remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -147,6 +154,32 @@ impl SoundApp {
         self
     }
 
+    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the AI Agents page of Preferences.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
+    }
+
+    /// The agents link, for `ui.agent_settings`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn agents_mut(&mut self) -> Option<&mut crate::agents::Agents> {
+        self.agents.as_mut()
+    }
+
+    /// Agent input has all been applied: what runs next is the person's again.
+    pub(crate) fn release_agent_input(&mut self) {
+        if self.agent_input_roots.is_some() && !crate::control::gesture_pending(self) {
+            self.agent_input_roots = None;
+        }
+    }
+
     /// Per-frame logic: control channel, transport, document sync.
     ///
     /// eframe calls this once per layout pass and also on logic-only ticks while hidden. Consumed
@@ -158,6 +191,9 @@ impl SoundApp {
         let _language = crate::localization::enter(self.ui.language);
         self.ui.undo_levels = self.ui.undo_levels.clamp(1, 64);
         self.engine.set_history_limit(self.ui.undo_levels);
+        // Saved preferences are read as they are: a record offset out of range would place every
+        // take that far off, and a punch would wait that long for it.
+        self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -215,10 +251,19 @@ impl SoundApp {
                 self.engine.end_merge();
             }
         }
+        // A punch's tail ends on a frame of its own: the input took in all the punch needs.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         self.watch_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
+        // A Stop just handled can have started a punch's tail: its frame is asked for now, or an
+        // idle or hidden window would finish the take only at the next idle tick, up to a second on.
+        if let Some(left) = self.poll_take_tail() {
+            ctx.request_repaint_after(left);
+        }
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {
@@ -263,8 +308,15 @@ impl SoundApp {
         (elapsed as f32).clamp(0.0, 0.25)
     }
 
-    /// Lay out the whole window.
+    /// Lay out the whole window. While an agent's queued input is applied, the commands it runs
+    /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let roots = self.agent_input_roots.clone();
+        soundcraft_engine::file_access::confine(roots.as_ref(), || self.ui_pass(ui));
+        self.release_agent_input();
+    }
+
+    fn ui_pass(&mut self, ui: &mut egui::Ui) {
         let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
         // egui just processed the scripted key events. A scripted release while the host still
@@ -365,7 +417,7 @@ impl SoundApp {
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
-        palette::show(self, &ctx);
+        palette::show(self, ui);
         dialogs::show(self, &ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
@@ -418,7 +470,7 @@ impl SoundApp {
         if self.meters_live() {
             let hz = if self.ui.window == MainWindow::Mix { 60 } else { 30 };
             ctx.request_repaint_after(std::time::Duration::from_millis(1000 / hz));
-        } else if self.meters.values().any(|m| m.level[0] > 0.0001) {
+        } else if self.main_meter.is_moving() || self.meters.values().any(MeterDisplay::is_moving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if !self.pending_shots.is_empty() || !self.synthetic.is_empty() {
             ctx.request_repaint();
