@@ -371,6 +371,9 @@ struct NewPiece {
 /// clips are one "Record" undo step. A take file nothing is placed from is removed.
 pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> DestructiveTake {
     let hz = e.session().sample_rate.hz();
+    // Where the take's first sample belongs on the timeline: its placement offset before the
+    // record start (after it when negative).
+    let origin = plan.start.saturating_sub(plan.placement_offset);
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
     for (tid, path) in takes {
         match tracks.iter_mut().find(|(t, _)| *t == tid) {
@@ -397,8 +400,11 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
                 }
             }
         }
-        let recorded = Range::new(plan.start, plan.start.saturating_add(len));
-        let range = match plan.punch {
+        let recorded = Range::new(origin, origin.saturating_add(len));
+        // A take that began before the record start was heard is cut at the start, as a normal
+        // take is (see `kept_spans`).
+        let crop = plan.punch.or_else(|| (plan.placement_offset > 0).then(|| Range::new(plan.start, Samples::MAX)));
+        let range = match crop {
             Some(p) => recorded.intersect(&p),
             None => Some(recorded).filter(|r| !r.is_empty()),
         };
@@ -434,7 +440,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
                 }
             };
             let n = usize::try_from(piece.len()).unwrap_or(0);
-            let frames = take_frames(&parts, channels, piece.start - plan.start, n);
+            let frames = take_frames(&parts, channels, piece.start - origin, n);
             let from = usize::try_from(offset.saturating_add(piece.start - clip_start).max(0)).unwrap_or(0);
             match write_source_at(e, src, &t, from, frames, piece.end > clip_end) {
                 Ok(written) if written > 0 => {
@@ -473,7 +479,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
         for part in parts {
             let (mut free, mut over) = (Vec::new(), Vec::new());
             for p in &pieces {
-                if let Some(r) = Range::new(p.range.start - plan.start, p.range.end - plan.start).intersect(&part.span) {
+                if let Some(r) = Range::new(p.range.start - origin, p.range.end - origin).intersect(&part.span) {
                     if p.over_clip { over.push((p.track, r)) } else { free.push((p.track, r)) }
                 }
             }
@@ -483,7 +489,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
             }
             let mut src = None;
             if !free.is_empty() {
-                let (id, clips) = place_part(e.session_mut(), &part, plan.start, &free);
+                let (id, clips) = place_part(e.session_mut(), &part, origin, &free);
                 let s = e.session();
                 let (Some(source), Some(audio)) = (s.source(id).cloned(), s.pool.get(id).cloned()) else { continue };
                 out.added.extend(clips.iter().map(|(_, c)| c.id));
@@ -527,8 +533,8 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
     for (part, src, over) in later {
         let s = e.session_mut();
         let ids = match src {
-            Some(src) => over.iter().map(|(tid, r)| place_piece(s, &part, src, plan.start, *tid, *r)).collect(),
-            None => place_part(s, &part, plan.start, &over).1.into_iter().map(|(_, c)| c.id).collect::<Vec<_>>(),
+            Some(src) => over.iter().map(|(tid, r)| place_piece(s, &part, src, origin, *tid, *r)).collect(),
+            None => place_part(s, &part, origin, &over).1.into_iter().map(|(_, c)| c.id).collect::<Vec<_>>(),
         };
         out.placed.extend(ids);
     }
@@ -965,6 +971,32 @@ mod tests {
         assert!(s.pool.get(clip.source().unwrap()).is_some(), "with its audio");
         e.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(e.session().track(vox).unwrap().clips().len(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_destructive_pass_is_placed_by_its_placement_offset() {
+        let d = dir("shift");
+        let take = d.join("Audio Files/Vox_01.wav");
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
+        // The take's sample 100 was heard at the record start: what came before it is cut.
+        let plan = Recording {
+            start: 2_000,
+            pass: None,
+            punch: None,
+            placement_offset: 100,
+            rate: 48_000,
+            takes: Vec::new(),
+            track_punches: Vec::new(),
+            punches: None,
+        };
+        let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
+        assert_eq!((done.written, done.added.len()), (0, 1), "{:?}", done.problems);
+        let clip = e.session().track(vox).unwrap().clips()[0].clone();
+        assert_eq!((clip.start, clip.length, clip.source_offset()), (2_000, 900, 100));
         let _ = std::fs::remove_dir_all(d);
     }
 
