@@ -451,6 +451,13 @@ impl Recorder {
     /// was armed, or after `wait` at most. A pass stopped in its first blocks (an overloaded
     /// device can hold the input back that long) still keeps what the input brings by then.
     pub fn finish_covering(&mut self, frames: u64, wait: Duration) -> Takes {
+        self.wait_for_input(frames, wait);
+        self.finish()
+    }
+
+    /// Wait, `wait` at most, until the input has taken in at least `frames` frames since the take
+    /// was armed; at once when no take is armed.
+    pub fn wait_for_input(&self, frames: u64, wait: Duration) {
         let samples = frames.saturating_mul(self.channels.max(1) as u64);
         let since = Instant::now();
         while self.writer.is_some()
@@ -460,7 +467,6 @@ impl Recorder {
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        self.finish()
     }
 
     pub fn finish(&mut self) -> Takes {

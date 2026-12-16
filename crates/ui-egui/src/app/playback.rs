@@ -3,8 +3,17 @@ use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 use crate::TakeTail;
 
-/// How long a stop waits at most for the input's first block of a pass.
+/// How long a stop waits at most for the input to reach the start of a pass (see `complete_take`).
 const INPUT_FIRST_BLOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Input frames (at the input's `device_hz`) a take must hold before it reaches the record start,
+/// plus one: the take's first `offset` session samples (at `session_hz`) were captured before the
+/// start was heard, and placing the take cuts them off.
+fn frames_to_reach_start(offset: Samples, session_hz: u32, device_hz: u32) -> u64 {
+    let before = u64::try_from(offset.max(0)).unwrap_or(0);
+    let frames = (u128::from(before) * u128::from(device_hz)).div_ceil(u128::from(session_hz.max(1)));
+    u64::try_from(frames).unwrap_or(u64::MAX).saturating_add(1)
+}
 
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
@@ -382,12 +391,26 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
+        // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
+        // pass start, which is stamped exactly.
+        let looped = if plan.as_ref().is_none_or(|p| p.pass.is_none()) { play_loop } else { None };
+        let start = plan.as_ref().map_or(self.record_start, |p| p.start);
+        // A pass stopped in its first blocks (an overloaded device can hold the input back that
+        // long) waits for the input's first block, which times the take's first sample; the take
+        // is then placed by it, and its first `placement_offset` samples, captured before the
+        // start was heard, are cut off. So the stop also waits for the input to reach past them,
+        // or the take would keep nothing.
+        let since = std::time::Instant::now();
+        if let Some(r) = &self.recorder {
+            r.wait_for_input(1, INPUT_FIRST_BLOCK_WAIT);
+        }
+        let placement_offset = self.placement_offset(start, looped, record_offset);
+        let session_hz = self.engine.session().sample_rate.hz();
+        let left = INPUT_FIRST_BLOCK_WAIT.saturating_sub(since.elapsed());
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            // A pass stopped in its first blocks (an overloaded device can hold the input back
-            // that long) waits for the input's first block, so the take is kept.
-            (Some(r), _) => r.finish_covering(1, INPUT_FIRST_BLOCK_WAIT),
+            (Some(r), _) => r.finish_covering(frames_to_reach_start(placement_offset, session_hz, r.sample_rate), left),
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -404,10 +427,7 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
-        // pass start, which is stamped exactly.
-        let looped = if plan.pass.is_none() { play_loop } else { None };
-        plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        plan.placement_offset = placement_offset;
         let ids = soundcraft_engine::io::place_recording_noting_dropouts(&mut self.engine, &plan, takes, &self.dropouts.at);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -925,6 +945,22 @@ mod tests {
         assert_eq!(punch_tail(Some(ms(600)), Some(ms(500)), 0, 48_000.0), None);
         assert_eq!(device_round_trip(Some(ms(6)), Some(ms(5))), Some(ms(11)));
         assert_eq!(device_round_trip(None, Some(ms(5))), None);
+    }
+
+    /// A stop in the first blocks waits for the input to reach past what placement cuts off before
+    /// the record start, not just for its first block: with a round trip longer than one block,
+    /// the first block alone holds nothing at or after the start.
+    #[test]
+    fn a_stop_in_the_first_blocks_waits_for_the_input_to_reach_the_start() {
+        // ASIO at 256 frames with a reported round trip of 1 000 samples: past them, one more.
+        assert_eq!(frames_to_reach_start(1_000, 48_000, 48_000), 1_001);
+        // A take placed later than it was captured (a positive record offset) holds the start
+        // from its first frame.
+        assert_eq!(frames_to_reach_start(-100, 48_000, 48_000), 1);
+        assert_eq!(frames_to_reach_start(0, 48_000, 48_000), 1);
+        // An input at another rate: its own frames, rounded up.
+        assert_eq!(frames_to_reach_start(1_000, 48_000, 44_100), 920);
+        assert_eq!(frames_to_reach_start(441, 44_100, 96_000), 961);
     }
 
     #[test]
