@@ -314,19 +314,16 @@ pub fn matches(s: &Session, id: ClipId) -> Option<Vec<Alternate>> {
     Some(out)
 }
 
-/// The take file that is `clip`'s own take: the file the clip plays, recorded where the clip
-/// lies (it plays the file from where the file was recorded), and holding only that take. A loop
-/// recording's file holds every pass, its clips each playing a different part from the same
-/// start, so it is no single clip's own take.
+/// The take file that is `clip`'s own take: the file the clip plays, when the file holds only
+/// that take. It is known by the file itself, not by where the clip lies, so a take placed later
+/// than its file's first sample (a file that starts before its clip) or moved since is still its
+/// own. A loop recording's file holds every pass, its clips playing different parts lined up at
+/// the same place, so it is no single clip's own take.
 fn own_take_file(s: &Session, clip: &Clip) -> Option<SourceId> {
     let ClipContent::Audio { source, offset } = clip.content else { return None };
-    let src = s.sources.iter().find(|x| x.id == source)?;
-    let origin = i64::try_from(src.time_reference).ok()?.saturating_sub(s.timecode_start);
-    if src.time_reference == 0 && s.timecode_start != 0 || clip.start.saturating_sub(offset) != origin {
-        return None;
-    }
+    let at = clip.start.saturating_sub(offset);
     let one_take = s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips).all(|c| match c.content {
-        ClipContent::Audio { source: other, offset } if other == source => c.start.saturating_sub(offset) == origin,
+        ClipContent::Audio { source: other, offset } if other == source => c.start.saturating_sub(offset) == at,
         _ => true,
     });
     one_take.then_some(source)
@@ -833,6 +830,31 @@ mod tests {
         let made: Vec<_> = s.tracks[at + 1..].iter().map(|t| (t.name.as_str(), t.clips()[0].name.as_str())).collect();
         assert_eq!(made, vec![("Vox.02", "Vox_02"), ("Vox.01", "Vox_01")]);
         assert_eq!(s.tracks.len(), tracks + 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The clip's own take is known by its file, not by where the clip lies: moved off where it
+    /// was recorded, the clip still lists its own take file once, as current, and expanding
+    /// leaves it out.
+    #[test]
+    fn a_moved_take_still_lists_its_own_file_once() {
+        let d = dir("moved");
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox");
+        for n in 1..=2 {
+            let path = d.join(format!("Audio Files/Vox_0{n}.wav"));
+            write_take(&path, 1_500);
+            add_recording(&mut e, 1_000, vec![(vox, path)], None);
+        }
+        let id = active_clip(&e, vox).id;
+        let moved = e.session_mut().find_clip_mut(id).unwrap();
+        (moved.start, moved.length) = (1_100, 1_000);
+        let list = matches(e.session(), id).unwrap();
+        let shown: Vec<_> = list.iter().map(|a| (a.name.as_str(), a.current)).collect();
+        assert_eq!(shown, vec![("Vox_02", true), ("Vox_01", false)], "its own file once, as current");
+        assert!(matches!(list[0].from, From::File { .. }));
+        let out = e.execute("clip.expand_alternates", &json!({"clip": id.0, "to": "playlists"})).unwrap();
+        assert_eq!(out["playlists"].as_array().unwrap().len(), 1, "only the other take");
         let _ = std::fs::remove_dir_all(&d);
     }
 
