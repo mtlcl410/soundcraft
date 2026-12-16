@@ -2,6 +2,9 @@ use super::audio::{age_meters, feed_meter};
 use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 
+/// How long a stop waits at most for the input's first block of a pass.
+const INPUT_FIRST_BLOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -54,15 +57,14 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
-    pub(crate) fn stop_play(&mut self) {
+    /// Stop playback and recording. Returns, for a record pass, how many clips it placed.
+    pub(crate) fn stop_play(&mut self) -> Option<usize> {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);
             p.stop();
         }
-        if self.engine.transport.recording {
-            self.finish_recording();
-        }
+        let placed = self.engine.transport.recording.then(|| self.finish_recording());
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.playing = false;
@@ -94,6 +96,7 @@ impl SoundApp {
             }
         }
         self.edit_layout.follow_hold = false;
+        placed
     }
 
     fn start_recording(&mut self) {
@@ -245,8 +248,9 @@ impl SoundApp {
     }
 
     /// Ends recording, clears the punch state and places the recorded takes
-    /// (from the recorder or the take plan when the recorder is already gone).
-    fn finish_recording(&mut self) {
+    /// (from the recorder or the take plan when the recorder is already gone). Returns how many
+    /// clips it placed.
+    fn finish_recording(&mut self) -> usize {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -265,7 +269,9 @@ impl SoundApp {
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
+            // A pass stopped in its first blocks (an overloaded device can hold the input back
+            // that long) waits for the input's first block, so the take is kept.
+            (Some(r), _) => r.finish_covering(1, INPUT_FIRST_BLOCK_WAIT),
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -318,6 +324,7 @@ impl SoundApp {
             log::warn!("recording: {note}");
             self.ui.status = format!("{} ({note})", self.ui.status);
         }
+        ids.len() + midi_clips
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -477,7 +484,9 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop | TransportRequest::Pause => {
+                    self.stop_play();
+                }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();

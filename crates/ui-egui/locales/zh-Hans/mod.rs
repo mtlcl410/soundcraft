@@ -321,6 +321,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{at} and {more} more places" => "{at} 以及另外 {more} 处",
         "Use a larger buffer size, or turn on Ignore errors during playback/record in Setup › Playback Engine." => "请使用更大的缓冲区大小，或在“设置 › 播放引擎”中开启“播放/录音时忽略错误”。",
         "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}" => "录音已停止：音频在 {when} 处中断。录音保留到该处。{then}",
+        "Recording stopped: the audio dropped out at {when}, before any input was recorded. {then}" => {
+            "录音已停止：音频在 {when} 处中断，尚未录到任何输入。{then}"
+        }
         "Playback stopped: the audio dropped out at {when}. {then}" => "播放已停止：音频在 {when} 处中断。{then}",
         "Audio dropout while recording at {when} ({count} in this take so far)." => "录音时在 {when} 处出现音频中断（本次录音目前共 {count} 次）。",
         "{count} audio dropout(s) during the take, at {at}; marked on the timeline" => "录音期间出现 {count} 次音频中断，位于 {at}；已在时间线上标记",

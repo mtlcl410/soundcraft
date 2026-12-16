@@ -107,6 +107,9 @@ struct Shared {
     beats: AtomicU64,
     /// Overruns (dropouts) the input device reported since it opened.
     xruns: AtomicU64,
+    /// Input samples (all channels) taken in since the take was armed, kept or not: a full ring
+    /// does not hide that the input is running.
+    captured: AtomicU64,
     /// Set from the input stream when it can't go on: `GONE` or `BROKEN`.
     fault: AtomicU8,
     /// The first failure writing a take, until it's reported.
@@ -116,7 +119,8 @@ struct Shared {
 impl Shared {
     fn new(ring: CaptureRing) -> Shared {
         let (beats, fault, failed) = (AtomicU64::new(0), AtomicU8::new(0), Mutex::new(None));
-        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, xruns: AtomicU64::new(0), fault, failed }
+        let (xruns, captured) = (AtomicU64::new(0), AtomicU64::new(0));
+        Shared { armed: AtomicBool::new(false), ring, dropped: AtomicUsize::new(0), beats, xruns, captured, fault, failed }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -135,6 +139,7 @@ impl Shared {
         let kept = if *owed == 0 { self.ring.push(data.len(), |i| data.get(i).copied().map_or(0.0, finite)) } else { 0 };
         *owed = owed.saturating_add(data.len() - kept);
         self.dropped.fetch_add(data.len() - kept, Ordering::Relaxed);
+        self.captured.fetch_add(data.len() as u64, Ordering::Release);
     }
 }
 
@@ -300,6 +305,7 @@ impl Recorder {
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
         let ring = &self.shared.ring;
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
+        self.shared.captured.store(0, Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
@@ -347,6 +353,22 @@ impl Recorder {
     pub fn lost_ms(&self) -> u64 {
         let frames = self.shared.dropped.load(Ordering::Relaxed) / self.channels.max(1);
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
+    }
+
+    /// [`Recorder::finish`], once the input has taken in at least `frames` frames since the take
+    /// was armed, or after `wait` at most. A pass stopped in its first blocks (an overloaded
+    /// device can hold the input back that long) still keeps what the input brings by then.
+    pub fn finish_covering(&mut self, frames: u64, wait: Duration) -> Takes {
+        let samples = frames.saturating_mul(self.channels.max(1) as u64);
+        let since = Instant::now();
+        while self.writer.is_some()
+            && self.shared.armed.load(Ordering::Acquire)
+            && self.shared.captured.load(Ordering::Acquire) < samples
+            && since.elapsed() < wait
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.finish()
     }
 
     pub fn finish(&mut self) -> Takes {
@@ -639,6 +661,34 @@ mod tests {
         assert_eq!(r.trouble(), None, "reported once");
         shared.armed.store(false, Ordering::Release);
         assert!(writer.join().unwrap().1.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pass stopped before the input's first block arrived (an overloaded device holds the
+    /// input back) still keeps a take: the stop waits for the input to cover the pass.
+    #[test]
+    fn a_stop_in_the_first_block_keeps_the_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-first-block-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        r.arm(vec![(TrackId(1), vec![0], dir.join("Vox_01.wav"))], ONE_FILE).unwrap();
+        let sh = Arc::clone(&shared);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            sh.capture(&[0.5; 256], &mut 0);
+        });
+        let (takes, problem) = r.finish_covering(1, Duration::from_secs(2));
+        late.join().unwrap();
+        assert_eq!(problem, None);
+        assert_eq!(takes.len(), 1, "the take is kept");
+        assert_eq!(decode(&takes[0].1), vec![vec![0.5; 256]]);
+        // An input that sends nothing keeps nothing, after the wait.
+        let mut r = recorder(&shared);
+        r.arm(vec![(TrackId(1), vec![0], dir.join("Vox_02.wav"))], ONE_FILE).unwrap();
+        let since = Instant::now();
+        assert!(r.finish_covering(1, Duration::from_millis(50)).0.is_empty());
+        assert!(since.elapsed() >= Duration::from_millis(50));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

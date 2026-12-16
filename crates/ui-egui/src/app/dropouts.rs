@@ -107,12 +107,19 @@ impl SoundApp {
         let rate = self.engine.session().sample_rate.hz();
         let when = clock(at, rate);
         if stop {
-            self.stop_play();
+            let placed = self.stop_play();
             let then =
                 crate::localization::text("Use a larger buffer size, or turn on Ignore errors during playback/record in Setup › Playback Engine.");
-            self.ui.status = if recording {
+            self.ui.status = if recording && placed.unwrap_or(0) > 0 {
                 crate::localized_format!(
                     "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}",
+                    when = when,
+                    then = then
+                )
+            } else if recording {
+                // The input brought nothing before the stop: there is no take to keep.
+                crate::localized_format!(
+                    "Recording stopped: the audio dropped out at {when}, before any input was recorded. {then}",
                     when = when,
                     then = then
                 )
