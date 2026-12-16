@@ -3254,8 +3254,8 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
 
-/// The clip's Matching Alternates menu lists the takes over its range on the track's other
-/// playlists; choosing one swaps it into the clip's place as one undo step. Match Criteria opens
+/// The clip's Matching Alternates menu lists the clip's own take (greyed) and the takes over its
+/// range on the track's other playlists; choosing one swaps it into the clip's place as one undo step. Match Criteria opens
 /// its dialog, Expand Alternates to New Playlists copies them to new playlists, and Expand
 /// Alternates to New Tracks › By Track Name to muted tracks below the original.
 #[test]
@@ -3276,6 +3276,11 @@ fn matching_alternates_menu_swaps_a_take_in_place() {
         .with_context_setup(|ctx| crate::fonts::install(ctx, true))
         .build_ui_state(|ui, app: &mut SoundApp| super::input::alternates_menu(app, ui, first), app);
     h.run();
+    use egui_kittest::kittest::NodeT;
+    assert!(
+        h.get_by_role_and_label(Role::Button, "Vox_01-01 (playlist Vox)").accesskit_node().is_disabled(),
+        "the clip's own take is listed, greyed"
+    );
     h.get_by_role_and_label(Role::Button, "Vox_01-02 (playlist Vox.02)").click();
     h.run();
     let clip = h.state().engine.session().find_clip(first).unwrap().1.clone();

@@ -180,6 +180,9 @@ pub struct Alternate {
     /// `None`: in place (the clip keeps its position and length). `Some((start, length))`: the
     /// clip moves to where the alternate was recorded and takes its length.
     pub placed: Option<(Samples, Samples)>,
+    /// The clip's own take: listed (first) so the list shows what the clip plays now, but not
+    /// swapped in and not expanded.
+    pub current: bool,
 }
 
 impl Alternate {
@@ -189,6 +192,7 @@ impl Alternate {
             From::File { source } => json!({"kind": "file", "source": source.0}),
         };
         v["name"] = json!(self.name);
+        v["current"] = json!(self.current);
         if let ClipContent::Audio { source, offset } = &self.content {
             v["source"] = json!(source.0);
             v["offset"] = json!(offset);
@@ -227,7 +231,14 @@ pub fn matches(s: &Session, id: ClipId) -> Option<Vec<Alternate>> {
     let within = if sel.is_empty() { range } else { (sel.start, sel.end) };
     let name = track_name_of(&clip.name);
     let mut out: Vec<Alternate> = Vec::new();
-    let push = |out: &mut Vec<Alternate>, alt: Alternate| {
+    let own = own_take_file(s, clip);
+    let mut current: Option<Alternate> = None;
+    let mut push = |out: &mut Vec<Alternate>, mut alt: Alternate| {
+        if own.is_some_and(|o| alt.from == From::File { source: o }) {
+            alt.current = true;
+            current = Some(alt);
+            return;
+        }
         let same_as_clip = alt.content == clip.content && alt.placed.is_none_or(|p| p == (clip.start, clip.length));
         if !same_as_clip && !out.iter().any(|a| a.content == alt.content && a.placed == alt.placed) {
             out.push(alt);
@@ -260,7 +271,7 @@ pub fn matches(s: &Session, id: ClipId) -> Option<Vec<Alternate>> {
                     other => (other.clone(), Some((c.start, c.length))),
                 };
                 let from = From::Clip { track: t.id, playlist: pl.name.clone(), clip: c.id };
-                push(&mut out, Alternate { name: c.name.clone(), from, content, placed });
+                push(&mut out, Alternate { name: c.name.clone(), from, content, placed, current: false });
             }
         }
     }
@@ -284,10 +295,41 @@ pub fn matches(s: &Session, id: ClipId) -> Option<Vec<Alternate>> {
             }
             // The whole file, from where its first sample was recorded.
             let content = ClipContent::Audio { source: src.id, offset: 0 };
-            push(&mut out, Alternate { name: src.name.clone(), from: From::File { source: src.id }, content, placed: Some((origin, frames)) });
+            push(
+                &mut out,
+                Alternate { name: src.name.clone(), from: From::File { source: src.id }, content, placed: Some((origin, frames)), current: false },
+            );
         }
     }
+    // The clip's own take comes first: its take file when it is one, else the clip itself (a
+    // loop pass, an edited or copied clip).
+    let current = current.unwrap_or_else(|| Alternate {
+        name: clip.name.clone(),
+        from: From::Clip { track: tid, playlist: track.playlist().map(|p| p.name.clone()).unwrap_or_default(), clip: clip.id },
+        content: clip.content.clone(),
+        placed: None,
+        current: true,
+    });
+    out.insert(0, current);
     Some(out)
+}
+
+/// The take file that is `clip`'s own take: the file the clip plays, recorded where the clip
+/// lies (it plays the file from where the file was recorded), and holding only that take. A loop
+/// recording's file holds every pass, its clips each playing a different part from the same
+/// start, so it is no single clip's own take.
+fn own_take_file(s: &Session, clip: &Clip) -> Option<SourceId> {
+    let ClipContent::Audio { source, offset } = clip.content else { return None };
+    let src = s.sources.iter().find(|x| x.id == source)?;
+    let origin = i64::try_from(src.time_reference).ok()?.saturating_sub(s.timecode_start);
+    if src.time_reference == 0 && s.timecode_start != 0 || clip.start.saturating_sub(offset) != origin {
+        return None;
+    }
+    let one_take = s.tracks.iter().flat_map(|t| &t.playlists).flat_map(|p| &p.clips).all(|c| match c.content {
+        ClipContent::Audio { source: other, offset } if other == source => c.start.saturating_sub(offset) == origin,
+        _ => true,
+    });
+    one_take.then_some(source)
 }
 
 /// The alternate a command's `alternate` param names, among the clip's matches.
@@ -321,6 +363,10 @@ fn apply(clip: &mut Clip, alt: &Alternate) {
 fn swap(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "clip.swap_alternate")?;
     let alt = chosen("clip.swap_alternate", e.session(), id, p)?;
+    if alt.current {
+        // What the clip plays already: nothing changes, and there is no undo step.
+        return Ok(json!({"clip": id.0, "name": alt.name}));
+    }
     let s = e.session_mut();
     let (tid, mut clip) = clip_on_track(s, id).map(|(t, c)| (t, c.clone())).ok_or_else(|| bad("clip.swap_alternate", "no such clip"))?;
     if clip.edit_locked {
@@ -397,7 +443,9 @@ fn expand(e: &mut Engine, p: &Value) -> Result<Value> {
             .filter(|n| ["track", "clip", "track_and_clip"].contains(n))
             .ok_or_else(|| bad("clip.expand_alternates", "`name_by` must be track, clip or track_and_clip"))?,
     };
-    let list = matches(e.session(), id).ok_or_else(|| bad("clip.expand_alternates", "no such clip on a track's playlist"))?;
+    let mut list = matches(e.session(), id).ok_or_else(|| bad("clip.expand_alternates", "no such clip on a track's playlist"))?;
+    // The clip's own take stays where it is: only the others are expanded.
+    list.retain(|a| !a.current);
     if list.is_empty() {
         return Err(bad("clip.expand_alternates", "the clip has no matching alternates"));
     }
@@ -470,6 +518,11 @@ mod tests {
         e.session().track(t).unwrap().clips()[0].clone()
     }
 
+    /// The clip's alternates other than its own take.
+    fn others(s: &Session, clip: ClipId) -> Vec<Alternate> {
+        matches(s, clip).unwrap().into_iter().filter(|a| !a.current).collect()
+    }
+
     fn placed(list: &[Alternate]) -> Vec<(String, Samples, Option<(Samples, Samples)>)> {
         list.iter()
             .map(|a| match &a.content {
@@ -492,7 +545,7 @@ mod tests {
         add_recording(&mut e, 1_000, vec![(vox, path)], Some(400));
         let clip = active_clip(&e, vox);
         assert_eq!((clip.start, clip.length, clip.source_offset()), (1_000, 250, 800), "the last pass is on the active playlist");
-        let list = matches(e.session(), clip.id).unwrap();
+        let list = others(e.session(), clip.id);
         assert_eq!(
             placed(&list),
             vec![("Vox_01".into(), 0, None), ("Vox_01".into(), 400, None), ("Vox_01".into(), 0, Some((1_000, 1_050)))],
@@ -570,7 +623,7 @@ mod tests {
         put(s, "Vox_04", 500, 2_000, true); // holds the clip, earlier start
         put(s, "Vox_05", 5_000, 1_000, true); // elsewhere
         s.track_mut(vox).unwrap().active_playlist = 0;
-        let names = |e: &Engine| matches(e.session(), main).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>();
+        let names = |e: &Engine| others(e.session(), main).into_iter().map(|a| a.name).collect::<Vec<_>>();
         assert_eq!(names(&e), vec!["Vox_02", "Vox_03", "Vox_04"], "None: recorded over the clip's range");
         e.execute("clip.match_criteria", &json!({"position": "clip_start"})).unwrap();
         assert_eq!(names(&e), vec!["Vox_02", "Vox_03"]);
@@ -581,7 +634,7 @@ mod tests {
         e.session_mut().edit.selection = soundcraft_time::Range::new(0, 3_000);
         assert_eq!(names(&e), vec!["Vox_02", "Vox_03", "Vox_04"]);
         e.execute("clip.match_criteria", &json!({"position": "all"})).unwrap();
-        let list = matches(e.session(), main).unwrap();
+        let list = others(e.session(), main);
         assert_eq!(list.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Vox_02", "Vox_03", "Vox_04", "Vox_05"]);
         assert_eq!(list[3].placed, Some((5_000, 1_000)), "a take recorded elsewhere is placed where it was recorded");
         assert!(e.execute("clip.match_criteria", &json!({"position": "nearby"})).is_err());
@@ -607,7 +660,7 @@ mod tests {
         let clips: Vec<_> = e.session().track(vox).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, vec![("Vox_01".into(), 500, 500), ("Vox_02".into(), 1_000, 1_000)]);
         let clip = e.session().track(vox).unwrap().clips()[1].clone();
-        let list = matches(e.session(), clip.id).unwrap();
+        let list = others(e.session(), clip.id);
         assert_eq!(placed(&list), vec![("Vox_01".into(), 0, Some((500, 1_500)))]);
         let source = match list[0].from {
             From::File { source } => source,
@@ -622,7 +675,7 @@ mod tests {
         assert!(e.execute("clip.swap_alternate", &json!({"clip": clip.id.0, "alternate": {"source": 999}})).is_err());
         // The time stamps are saved with the session.
         let back = Session::from_json(&e.session().to_json().unwrap()).unwrap();
-        assert_eq!(matches(&back, clip.id).unwrap().len(), 1, "after a save and open");
+        assert_eq!(others(&back, clip.id).len(), 1, "after a save and open");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -667,7 +720,7 @@ mod tests {
         put(s, gtr, "Gtr_02", 300, false, 3);
         // The active playlists stay the first.
         s.track_mut(vox).unwrap().active_playlist = 0;
-        let names = |e: &Engine| matches(e.session(), main).unwrap().into_iter().map(|a| a.name).collect::<Vec<_>>();
+        let names = |e: &Engine| others(e.session(), main).into_iter().map(|a| a.name).collect::<Vec<_>>();
         // Defaults: any track of the same kind; the file Vox_01 (stamped at 0) is the whole file.
         assert_eq!(names(&e), vec!["Vox_01", "Keys_04", "Gtr_02", "Vox_01"]);
         e.execute("clip.match_criteria", &json!({"track_id": true})).unwrap();
@@ -734,6 +787,75 @@ mod tests {
         assert_eq!(e.session().track(first).unwrap().name, "Vox.Vox_01");
         assert!(e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "lanes"})).is_err());
         assert!(e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "tracks", "name_by": "colour"})).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Three normal passes over one range, each its own take file a little longer than the clip
+    /// (the pass runs on past the range end): the clip's own take file is listed first and marked
+    /// current, the two earlier files are the alternates. Choosing the current one changes
+    /// nothing; expanding makes one playlist or track per other take, never the current one.
+    #[test]
+    fn the_current_take_is_listed_as_current_and_not_expanded() {
+        let d = dir("current");
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox");
+        let punch = soundcraft_time::Range::new(1_000, 2_000);
+        for n in 1..=3 {
+            let path = d.join(format!("Audio Files/Vox_0{n}.wav"));
+            write_take(&path, 1_100);
+            let plan = crate::io::Recording { start: 1_000, pass: None, punch: Some(punch), rate: 48_000, takes: Vec::new() };
+            crate::io::place_recording(&mut e, &plan, vec![(vox, path)]);
+        }
+        let clip = active_clip(&e, vox);
+        assert_eq!((clip.name.as_str(), clip.start, clip.length), ("Vox_03", 1_000, 1_000));
+        let list = matches(e.session(), clip.id).unwrap();
+        let shown: Vec<_> = list.iter().map(|a| (a.name.as_str(), a.current)).collect();
+        assert_eq!(shown, vec![("Vox_03", true), ("Vox_01", false), ("Vox_02", false)], "the clip's own take first, marked");
+        let out = e.execute("clip.matches", &json!({"clip": clip.id.0})).unwrap();
+        assert_eq!(out["alternates"][0]["current"], json!(true));
+        assert_eq!(out["alternates"][1]["current"], json!(false));
+        let own = match list[0].from {
+            From::File { source } => source,
+            From::Clip { .. } => panic!("its own take file"),
+        };
+        let undo = e.undo_label().map(str::to_owned);
+        e.execute("clip.swap_alternate", &json!({"clip": clip.id.0, "alternate": {"source": own.0}})).unwrap();
+        assert_eq!(active_clip(&e, vox), clip, "choosing the current take changes nothing");
+        assert_eq!(e.undo_label().map(str::to_owned), undo, "and makes no undo step");
+        let out = e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "playlists"})).unwrap();
+        assert_eq!(out["playlists"].as_array().unwrap().len(), 2);
+        e.execute("edit.undo", &json!({})).unwrap();
+        let tracks = e.session().tracks.len();
+        let out = e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "tracks"})).unwrap();
+        assert_eq!(out["tracks"].as_array().unwrap().len(), 2);
+        let s = e.session();
+        let at = s.track_index(vox).unwrap();
+        let made: Vec<_> = s.tracks[at + 1..].iter().map(|t| (t.name.as_str(), t.clips()[0].name.as_str())).collect();
+        assert_eq!(made, vec![("Vox.02", "Vox_02"), ("Vox.01", "Vox_01")]);
+        assert_eq!(s.tracks.len(), tracks + 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A loop pass's own pass is listed first and marked current; the other passes and the whole
+    /// file (which holds every pass, the current one too) are the alternates, and all of them expand.
+    #[test]
+    fn the_current_loop_pass_is_listed_as_current_and_the_whole_file_expands() {
+        let d = dir("current-loop");
+        let path = d.join("Audio Files/Vox_01.wav");
+        write_take(&path, 1_050);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox");
+        add_recording(&mut e, 1_000, vec![(vox, path)], Some(400));
+        let clip = active_clip(&e, vox);
+        let list = matches(e.session(), clip.id).unwrap();
+        let shown: Vec<_> = list.iter().map(|a| (a.current, a.placed, matches!(a.from, From::File { .. }))).collect();
+        assert_eq!(shown, vec![(true, None, false), (false, None, false), (false, None, false), (false, Some((1_000, 1_050)), true)]);
+        assert!(matches!(list[0].from, From::Clip { clip: c, .. } if c == clip.id));
+        let undo = e.undo_label().map(str::to_owned);
+        e.execute("clip.swap_alternate", &json!({"clip": clip.id.0, "alternate": {"clip": clip.id.0}})).unwrap();
+        assert_eq!((active_clip(&e, vox), e.undo_label().map(str::to_owned)), (clip.clone(), undo));
+        let out = e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "tracks"})).unwrap();
+        assert_eq!(out["tracks"].as_array().unwrap().len(), 3, "two passes and the whole file");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
