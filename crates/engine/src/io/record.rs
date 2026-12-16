@@ -203,9 +203,10 @@ fn place_take(
         // (its clips stay within what it holds, should the header have said more)
         let span = Range::new(span.start, span.start.saturating_add(i64::try_from(buf.frames()).unwrap_or(0).min(span.len())));
         let name = file.path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_string();
-        // The file's time stamp is where its first sample was recorded on the timeline, so its takes
-        // can be found again as matching alternates of a clip over the same range.
-        let stamp = u64::try_from(s.timecode_start.saturating_add(start).saturating_add(span.start)).unwrap_or(0);
+        // The file's time stamp is where its first sample was recorded on the timeline (`shift`
+        // before `start`), so its takes can be found again as matching alternates of a clip over
+        // the same range and placed with their audio where it was recorded.
+        let stamp = u64::try_from(s.timecode_start.saturating_add(start).saturating_sub(shift).saturating_add(span.start)).unwrap_or(0);
         let src = add_source(s, &name, buf, Some(&file.path.to_string_lossy()), FileFormat::Wav);
         if let Some(x) = s.sources.last_mut() {
             x.unsaved = file.resampled;

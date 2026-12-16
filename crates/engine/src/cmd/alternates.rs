@@ -858,6 +858,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Takes placed with a placement offset (each file starts 64 samples before its clip): the
+    /// clip lists its own take once, as current; another pass's file is placed from where its
+    /// first sample was recorded, so swapping it in or expanding it keeps the audio where it was
+    /// recorded.
+    #[test]
+    fn takes_with_a_placement_offset_keep_their_alignment() {
+        let d = dir("offset");
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox");
+        let punch = soundcraft_time::Range::new(1_000, 2_000);
+        for n in 1..=3 {
+            let path = d.join(format!("Audio Files/Vox_0{n}.wav"));
+            write_take(&path, 1_100);
+            let plan = crate::io::Recording { start: 1_000, pass: None, punch: Some(punch), placement_offset: 64, rate: 48_000, takes: Vec::new() };
+            crate::io::place_recording(&mut e, &plan, vec![(vox, path)]);
+        }
+        let clip = active_clip(&e, vox);
+        assert_eq!((clip.name.as_str(), clip.start, clip.length, clip.source_offset()), ("Vox_03", 1_000, 1_000, 64));
+        let list = matches(e.session(), clip.id).unwrap();
+        let shown: Vec<_> = list.iter().map(|a| (a.name.as_str(), a.current, a.placed)).collect();
+        assert_eq!(
+            shown,
+            vec![("Vox_03", true, Some((936, 1_100))), ("Vox_01", false, Some((936, 1_100))), ("Vox_02", false, Some((936, 1_100)))],
+            "its own take once; every file from its first sample"
+        );
+        let first = match list[1].from {
+            From::File { source } => source,
+            From::Clip { .. } => panic!("a file"),
+        };
+        e.execute("clip.swap_alternate", &json!({"clip": clip.id.0, "alternate": {"source": first.0}})).unwrap();
+        let now = active_clip(&e, vox);
+        assert_eq!(
+            (now.name.as_str(), now.start, now.length, now.source_offset()),
+            ("Vox_01", 936, 1_100, 0),
+            "the file's audio where it was recorded"
+        );
+        e.execute("edit.undo", &json!({})).unwrap();
+        let out = e.execute("clip.expand_alternates", &json!({"clip": clip.id.0, "to": "tracks"})).unwrap();
+        let made: Vec<_> = out["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let c = &e.session().track(TrackId(t.as_u64().unwrap())).unwrap().clips()[0];
+                (c.name.clone(), c.start - c.source_offset())
+            })
+            .collect();
+        assert_eq!(made, vec![("Vox_01".into(), 936), ("Vox_02".into(), 936)], "the other two, lined up as recorded");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A loop pass's own pass is listed first and marked current; the other passes and the whole
     /// file (which holds every pass, the current one too) are the alternates, and all of them expand.
     #[test]
