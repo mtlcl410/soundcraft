@@ -112,6 +112,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recording stopped: the audio dropped out at {when}. The take is kept up to there. {then}" => {
             "Gravação interrompida: o áudio falhou em {when}. A tomada é mantida até ali. {then}"
         }
+        "Recording stopped: the audio dropped out at {when}, before any input was recorded. {then}" => {
+            "Gravação interrompida: o áudio falhou em {when}, antes de qualquer entrada ser gravada. {then}"
+        }
         "Playback stopped: the audio dropped out at {when}. {then}" => "Reprodução interrompida: o áudio falhou em {when}. {then}",
         "Audio dropout while recording at {when} ({count} in this take so far)." => {
             "Falha de áudio durante a gravação em {when} ({count} nesta tomada até agora)."

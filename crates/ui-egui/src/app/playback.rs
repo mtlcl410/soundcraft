@@ -3,6 +3,9 @@ use super::plugins::failed_plugin_status;
 use super::{Gesture, MainWindow, MeterDisplay, Range, Samples, SoundApp, TrackId, TransportRequest, json};
 use crate::TakeTail;
 
+/// How long a stop waits at most for the input's first block of a pass.
+const INPUT_FIRST_BLOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Whether another automation-write pass is due: the transport moved at least
 /// `step` since `last` in either direction. `last == i64::MIN` marks "never
 /// written", so the first pass after (re)start is always due. Saturating
@@ -57,7 +60,9 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
-    pub(crate) fn stop_play(&mut self) {
+    /// Stop playback and recording. Returns, for a record pass, how many clips it placed (`None`
+    /// while a punch's tail still takes in).
+    pub(crate) fn stop_play(&mut self) -> Option<usize> {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             // Stop first: a callback that renders at the speed put back has the Stop to read, and
@@ -65,9 +70,7 @@ impl SoundApp {
             p.stop();
             p.set_speed(1.0);
         }
-        if self.engine.transport.recording {
-            self.finish_recording();
-        }
+        let placed = if self.engine.transport.recording { self.finish_recording() } else { None };
         self.sim = None;
         self.play_loop = None;
         self.engine.transport.playing = false;
@@ -99,6 +102,7 @@ impl SoundApp {
             }
         }
         self.edit_layout.follow_hold = false;
+        placed
     }
 
     pub(super) fn start_recording(&mut self) {
@@ -306,8 +310,9 @@ impl SoundApp {
     }
 
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then
-    /// `complete_take` clears the punch state and places the recorded takes.
-    fn finish_recording(&mut self) {
+    /// `complete_take` clears the punch state and places the recorded takes. Returns how many
+    /// clips it placed, or `None` while a punch's tail still takes in.
+    fn finish_recording(&mut self) -> Option<usize> {
         self.engine.transport.recording = false;
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
@@ -335,9 +340,9 @@ impl SoundApp {
             // The take is finished on a later frame instead (`poll_take_tail`), unchanged.
             let until = self.clock_now().checked_add(wait).unwrap_or_else(|| self.clock_now());
             self.take_tail = Some(TakeTail { until, midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset });
-            return;
+            return None;
         }
-        self.complete_take(midi_pass, self.play_loop, self.ui.record_offset);
+        Some(self.complete_take(midi_pass, self.play_loop, self.ui.record_offset))
     }
 
     /// Finish a punch whose tail is over; `Some` (time left) while it is still taking in.
@@ -363,13 +368,13 @@ impl SoundApp {
     /// would hold the frame and give the take nothing more.
     pub(crate) fn end_take_tail(&mut self) {
         if let Some(t) = self.take_tail.take() {
-            self.complete_take(t.midi_pass, t.play_loop, t.record_offset);
+            let _ = self.complete_take(t.midi_pass, t.play_loop, t.record_offset);
         }
     }
 
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by `record_offset`, the one in effect at the punch-out.
-    fn complete_take(&mut self, midi_pass: Option<u64>, play_loop: Option<Range>, record_offset: Samples) {
+    fn complete_take(&mut self, midi_pass: Option<u64>, play_loop: Option<Range>, record_offset: Samples) -> usize {
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -380,7 +385,9 @@ impl SoundApp {
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
         let (takes, problem) = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish(),
+            // A pass stopped in its first blocks (an overloaded device can hold the input back
+            // that long) waits for the input's first block, so the take is kept.
+            (Some(r), _) => r.finish_covering(1, INPUT_FIRST_BLOCK_WAIT),
             (None, Some(plan)) => (plan.takes.iter().map(|t| (t.track, t.path.clone())).collect(), None),
             (None, None) => (Vec::new(), None),
         };
@@ -438,6 +445,7 @@ impl SoundApp {
             log::warn!("recording: {note}");
             self.ui.status = format!("{} ({note})", self.ui.status);
         }
+        ids.len() + midi_clips
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -616,7 +624,9 @@ impl SoundApp {
                         self.start_play(at, None, None);
                     }
                 }
-                TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
+                TransportRequest::Stop | TransportRequest::Pause => {
+                    self.stop_play();
+                }
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
                         self.stop_play();
