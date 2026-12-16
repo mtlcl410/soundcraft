@@ -941,6 +941,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                             app.engine.media_catalog = ns.media_catalog.clone();
                             app.media.forget();
                         }
+                        if !(-crate::RECORD_OFFSET_LIMIT..=crate::RECORD_OFFSET_LIMIT).contains(&ns.record_offset) {
+                            let limit = crate::RECORD_OFFSET_LIMIT;
+                            return Some(Err(format!("`record_offset` must be a whole number of samples within ±{limit}")));
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;
