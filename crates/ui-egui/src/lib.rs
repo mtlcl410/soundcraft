@@ -34,6 +34,7 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -78,6 +79,9 @@ use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
+
+/// The record offset's range in session samples, either way: two seconds at 48 kHz.
+pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -124,8 +128,15 @@ pub struct UiState {
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
     pub track_tint: f32,
-    /// Open plugin windows (track, slot).
+    /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
+    /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
+    /// plugin in it instead of opening another window. The rest are kept (#2242).
+    #[serde(default)]
+    pub reusable_plugin_window: Option<(TrackId, usize)>,
+    /// Where focus and the front of the stack go next frame for plugin windows (#2242).
+    #[serde(skip)]
+    pub plugin_window_focus: plugin_windows::FocusRequests,
     /// The send in the Send window (track, slot).
     #[serde(skip)]
     pub send_window: Option<(TrackId, usize)>,
@@ -156,6 +167,10 @@ pub struct UiState {
     pub sends_default: preferences::SendsDefault,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
+    /// is placed, for a driver whose reported latency is off. Positive places takes later.
+    /// Within ±[`RECORD_OFFSET_LIMIT`].
+    pub record_offset: i64,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -212,6 +227,8 @@ impl Default for UiState {
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             plugin_windows: Vec::new(),
+            reusable_plugin_window: None,
+            plugin_window_focus: plugin_windows::FocusRequests::default(),
             send_window: None,
             output_window: None,
             audiosuite: None,
@@ -234,6 +251,7 @@ impl Default for UiState {
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -309,13 +327,7 @@ pub enum Gesture {
         anchor: Samples,
         tracks: Vec<TrackId>,
     },
-    MoveClips {
-        clips: Vec<soundcraft_model::ClipId>,
-        grab_at: Samples,
-        delta: Samples,
-        from_track: TrackId,
-        to_track: TrackId,
-    },
+    MoveClips(edit_window::ClipDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
@@ -393,6 +405,18 @@ pub enum Gesture {
     },
 }
 
+/// A punch whose transport stopped while its input still takes in what the output played up to the
+/// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
+struct TakeTail {
+    until: web_time::Instant,
+    /// The MIDI pass the stop ended, and the loop the transport was playing round.
+    midi_pass: Option<u64>,
+    play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The session path as of the last frame, and whether the recent list changed since the host
@@ -402,7 +426,9 @@ pub struct SoundApp {
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
-    /// Input capture, opened on first record.
+    /// Input capture: opened with the output where the input and output callbacks run in the
+    /// order the streams opened (ASIO, Core Audio) and both are one device, else on the next record
+    /// or input monitoring.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
@@ -412,6 +438,9 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
+    /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -429,6 +458,8 @@ pub struct SoundApp {
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
+    take_tail: Option<TakeTail>,
     pub ui: UiState,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
@@ -518,12 +549,15 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
-    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    /// Agents in the open window through the shared agent link ([`agents::Agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     agents: Option<agents::Agents>,
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
     agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
+    /// agents in (`ui.agent_settings`).
+    remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,

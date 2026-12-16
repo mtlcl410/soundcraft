@@ -1,6 +1,17 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF com áudio incorporado",
+        "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
+        "Cannot import: {}" => "Não é possível importar: {}",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} novas faixas • {sources} fontes de áudio",
+        "Multichannel" => "Multicanal",
+        "Unspecified" => "Não especificado",
+        "Copy full sources when saving" => "Copiar as fontes completas ao salvar",
+        "Clips retain all available audio before and after each edit." => "Os clipes mantêm todo o áudio disponível antes e depois de cada corte.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "O ganho estático dos clipes e as durações das transições são importados. Consulte os avisos de importação sobre efeitos e aproximações."
+        }
         "Expanded folder. Clips are shown on their tracks." => "Pasta expandida. Os clipes são exibidos em suas faixas.",
         "Collapsed folder. No clips on the active playlists." => "Pasta recolhida. Não há clipes nas listas de reprodução ativas.",
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
@@ -131,6 +142,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
             "Inclui tomadas alternativas e clipes silenciados. Atualize após editar."
         }
         "Input" => "Entrada",
+        "Latency" => "Latência",
+        "Record offset" => "Deslocamento de gravação",
+        "Moves recorded takes by this many samples: positive places them later, negative earlier." => {
+            "Desloca as tomadas gravadas por este número de amostras: positivo as coloca mais tarde, negativo mais cedo."
+        }
         "Input device" => "Dispositivo de entrada",
         "Instrument" => "Instrumento",
         "Interface scale" => "Escala da interface",
@@ -821,6 +837,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Sync Point" => "Ponto de sincronização",
         "Synchronization" => "Sincronização",
         "AI Agents" => "Agentes de IA",
+        "Let AI agents use this window" => "Permitir que agentes de IA usem esta janela",
         "These settings are saved as you change them; Cancel doesn't undo them." => {
             "Estas configurações são salvas assim que você as altera; Cancelar não as desfaz."
         }
@@ -1014,6 +1031,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "No sample" => "Nenhuma amostra",
         "{}: missing" => "{}: ausente",
         "none" => "nenhum",
+        "not reported" => "não informada",
         // Formatted messages. Placeholders mirror the English source so the same arguments fill
         // them; `localized_format!` selects the template at run time.
         "Active audio ends at {seconds:.2} seconds" => "O áudio ativo termina em {seconds:.2} segundos",
@@ -1060,6 +1078,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{} for {}" => "{} para {}",
         "{} @ {} Hz" => "{} a {} Hz",
         "{} samples" => "{} amostras",
+        "{:.1} ms ({} samples)" => "{:.1} ms ({} amostras)",
+        "output {} · input {}" => "saída {} · entrada {}",
         "{} · {} Hz · {} ch · {}" => "{} · {} Hz · {} canais · {}",
         "{} · {} Hz · {} ch" => "{} · {} Hz · {} canais",
         "{} audio clips checked · {} issues" => "{} clipes de áudio verificados · {} problemas",
@@ -1116,6 +1136,23 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Deselect All" => "Desmarcar tudo",
         "Duplicate Playlist" => "Duplicar playlist",
         "Edit Memory Location" => "Editar localização de memória",
+        "Marker" => "Marcador",
+        "Color" => "Cor",
+        "No color" => "Sem cor",
+        "Original color" => "Cor original",
+        "Ruler" => "Régua",
+        "Red" => "Vermelho",
+        "Orange" => "Laranja",
+        "Yellow" => "Amarelo",
+        "Green" => "Verde",
+        "Teal" => "Verde-azulado",
+        "Blue" => "Azul",
+        "Purple" => "Roxo",
+        "Pink" => "Rosa",
+        "Another memory location already has this number." => "Outra localização de memória já tem este número.",
+        "The start is not a position." => "O início não é uma posição.",
+        "The end is not a position." => "O fim não é uma posição.",
+        "The end is before the start." => "O fim está antes do início.",
         "Edit Mode" => "Modo de edição",
         "Edit Note" => "Editar nota",
         "Edit Tool" => "Ferramenta de edição",
