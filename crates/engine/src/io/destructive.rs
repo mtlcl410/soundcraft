@@ -5,7 +5,9 @@
 //! record pass that way: where an audio clip lies under the record range and its file can be
 //! written, the take replaces that part of the file (every clip that plays it now plays the new
 //! audio; past the clip's end the file and the clip grow) and no undo step is added; where no
-//! clip lies under the range a new file and clip are recorded, with no undo step either.
+//! clip lies under the range a new file and clip are recorded, with no undo step either. Where a
+//! clip under the range can't be written, that track's take is a normal take instead, in one
+//! undo step.
 
 use super::record::{Recording, decode_take};
 use super::{
@@ -21,9 +23,12 @@ pub struct DestructiveTake {
     pub written: usize,
     /// New clips where no clip lay under the range: part of the pass, with no undo step.
     pub added: Vec<soundcraft_model::ClipId>,
-    /// Clips placed as a normal take over clips whose file could not be written (one undo step,
-    /// "Record").
+    /// Clips of the takes placed as normal takes (one undo step, "Record"): over clips whose file
+    /// could not be written, and everywhere else on the same track the take was not written in
+    /// place.
     pub placed: Vec<soundcraft_model::ClipId>,
+    /// How many tracks' takes were placed as normal takes.
+    pub normal_takes: usize,
     /// Why parts of the range were placed as new clips instead, or not recorded at all.
     pub problems: Vec<String>,
 }
@@ -356,12 +361,26 @@ fn gaps(range: Range, mut covered: Vec<Range>) -> Vec<Range> {
     out
 }
 
-/// A new clip of a destructive pass: where it goes, and whether it lies over a clip that could
-/// not be written (an undoable normal take) or over nothing (part of the pass, not undoable).
+/// A new clip of a destructive pass: where it goes, and whether it is part of a normal take (a
+/// track where a clip could not be written: undoable) or lies over nothing (part of the pass, not
+/// undoable).
 struct NewPiece {
     track: TrackId,
     range: Range,
-    over_clip: bool,
+    normal: bool,
+}
+
+/// `ranges` sorted, with the ones that touch or overlap joined.
+fn joined(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by_key(|r| r.start);
+    let mut out: Vec<Range> = Vec::new();
+    for r in ranges.into_iter().filter(|r| !r.is_empty()) {
+        match out.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// Place a record pass destructively, as [`super::place_recording`] places a normal one: within
@@ -373,9 +392,10 @@ struct NewPiece {
 /// as in a normal take. None of this makes an undo step, and it reaches every Undo and Redo step
 /// too, so no step takes it back out. Where a clip's file can't be written (kept outside the
 /// session's folder, not saved there yet, compressed, at another rate or channel count, or
-/// played with a speed change), the file is left alone and the take is placed over the clip as a
-/// normal take: those clips are one "Record" undo step. A take file nothing is placed from is
-/// removed.
+/// played with a speed change), the file is left alone and the track's take is a normal take:
+/// over that clip, past its end and wherever else on the track it was not written in place, it is
+/// placed as in a normal recording, joined where it is continuous, and all of it is one "Record"
+/// undo step. A take file nothing is placed from is removed.
 pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> DestructiveTake {
     let hz = e.session().sample_rate.hz();
     let mut tracks: Vec<(TrackId, Vec<PathBuf>)> = Vec::new();
@@ -435,7 +455,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
             let t = match t {
                 Ok(t) => t,
                 Err(why) => {
-                    out.problems.push(format!("{name}: not overwritten ({why}); the take was placed over it as a new clip"));
+                    out.problems.push(format!("{name} wasn't overwritten: {why}"));
                     refused.push(Range::new(piece.start, piece.end.min(clip_end)));
                     continue;
                 }
@@ -456,14 +476,21 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    out.problems.push(format!("{name}: not overwritten ({err}); the take was placed over it as a new clip"));
+                    out.problems.push(format!("{name} wasn't overwritten: {err}"));
                     refused.push(Range::new(piece.start, piece.end.min(clip_end)));
                 }
             }
         }
-        covered.extend(refused.iter().copied());
-        let mut pieces: Vec<NewPiece> = gaps(range, covered).into_iter().map(|r| NewPiece { track: tid, range: r, over_clip: false }).collect();
-        pieces.extend(refused.into_iter().filter(|r| !r.is_empty()).map(|r| NewPiece { track: tid, range: r, over_clip: true }));
+        // A clip that could not be written makes the track's take a normal take: what is not
+        // written in place goes into the undo step, past the clip's end and over nothing too.
+        let normal = !refused.is_empty();
+        let free = gaps(range, covered);
+        let pieces: Vec<NewPiece> = if normal {
+            out.normal_takes += 1;
+            joined(free.into_iter().chain(refused).collect()).into_iter().map(|r| NewPiece { track: tid, range: r, normal: true }).collect()
+        } else {
+            free.into_iter().map(|r| NewPiece { track: tid, range: r, normal: false }).collect()
+        };
         if pieces.is_empty() {
             remove_parts(&paths);
         } else {
@@ -481,7 +508,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
             let (mut free, mut over) = (Vec::new(), Vec::new());
             for p in &pieces {
                 if let Some(r) = Range::new(p.range.start - plan.start, p.range.end - plan.start).intersect(&part.span) {
-                    if p.over_clip { over.push((p.track, r)) } else { free.push((p.track, r)) }
+                    if p.normal { over.push((p.track, r)) } else { free.push((p.track, r)) }
                 }
             }
             if free.is_empty() && over.is_empty() {
@@ -529,7 +556,7 @@ pub fn record_destructive(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId,
         });
     }
 
-    // Over clips whose file could not be written, the take is a normal take: one undo step.
+    // On tracks where a clip could not be written, the take is a normal take: one undo step.
     let before = e.session_arc();
     for (part, src, over) in later {
         let s = e.session_mut();
@@ -705,18 +732,18 @@ mod tests {
         let undo = e.undo_history().len();
         write_wav(&take, 1_000, 0.5, SampleFormat::Float32);
         let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() };
+        let kept = e.session().track(vox).unwrap().clips().to_vec();
         let done = record_destructive(&mut e, &plan, vec![(vox, take.clone())]);
-        assert_eq!(done.written, 0);
-        assert_eq!(done.placed.len(), 1, "a normal take over the clip that can't be written");
-        assert_eq!(done.added.len(), 1, "and a new clip where nothing lay under the range");
+        assert_eq!((done.written, done.added.len(), done.normal_takes), (0, 0, 1), "{:?}", done.problems);
+        assert_eq!(done.placed.len(), 1, "the whole take is one normal clip, over the kept clip and past it");
         assert_eq!(done.problems.len(), 1, "the clip that was kept is named: {:?}", done.problems);
         assert!(read(&outside).iter().all(|v| *v == 0.0), "a file outside the session's folder is never changed");
         assert!(take.exists(), "the take file is kept: a clip plays it");
-        assert_eq!(e.undo_history().len(), undo + 1, "the take over the kept clip is one undo step");
+        let clip = e.session().track(vox).unwrap().clips().iter().find(|c| c.id == done.placed[0]).cloned().unwrap();
+        assert_eq!((clip.start, clip.length), (0, 1_000));
+        assert_eq!(e.undo_history().len(), undo + 1, "the whole take is one undo step");
         e.execute("edit.undo", &json!({})).unwrap();
-        let clips = e.session().track(vox).unwrap().clips().to_vec();
-        assert_eq!(clips.len(), 2, "Undo brings the kept clip back and leaves the rest of the pass: {clips:?}");
-        assert_eq!((clips[1].start, clips[1].length), (500, 500));
+        assert_eq!(e.session().track(vox).unwrap().clips(), &kept[..], "one Undo takes all of it back out");
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(outside.parent().unwrap().parent().unwrap());
     }
@@ -898,13 +925,94 @@ mod tests {
         let mut e = Engine::default();
         let vox = armed_track(&mut e);
         e.execute("file.import_audio", &json!({"path": outside.join("F.wav").to_string_lossy(), "track": vox.0, "at": 0})).unwrap();
+        assert_fallback_is_one_undo_step(&mut e, &d, vox, "not saved");
+        assert!(read(&outside.join("F.wav")).iter().all(|v| *v == 0.0), "the imported file is never changed");
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    /// A pass from 700 to 1 300 over the clip at 0 on `vox`, whose file can't be written (`why`):
+    /// the whole take, over the clip and past its end, is one normal clip in one undo step, and
+    /// one Undo takes all of it back out.
+    fn assert_fallback_is_one_undo_step(e: &mut Engine, d: &Path, vox: TrackId, why: &str) {
+        let (kept, undo) = (e.session().track(vox).unwrap().clips().to_vec(), e.undo_history().len());
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].end() > 700 && kept[0].end() < 1_300, "{kept:?}");
+        let done = past_the_end(e, d, vox);
+        assert_eq!(
+            (done.written, done.added.len(), done.normal_takes),
+            (0, 0, 1),
+            "{why}: no part of the take is left out of the undo step: {done:?}"
+        );
+        assert_eq!(done.placed.len(), 1, "{why}: {done:?}");
+        assert!(
+            done.problems.len() == 1 && done.problems[0].starts_with(&format!("{} wasn't overwritten: ", kept[0].name)),
+            "{why}: {:?}",
+            done.problems
+        );
+        assert!(done.problems[0].contains(why), "{why}: {:?}", done.problems);
+        let clips = e.session().track(vox).unwrap().clips().to_vec();
+        let take = clips.iter().find(|c| c.id == done.placed[0]).unwrap();
+        assert_eq!((take.start, take.length), (700, 600), "{why}: one clip, over the kept clip and past its end");
+        assert_eq!(e.undo_history().len(), undo + 1, "{why}: one undo step");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().track(vox).unwrap().clips(), &kept[..], "{why}: one Undo takes all of the take back out");
+    }
+
+    /// A session saved in `d` with a clip at 0 on a new track, from the file `name` that `write`
+    /// makes in its audio folder.
+    fn saved_with_clip(e: &mut Engine, d: &Path, name: &str, write: impl FnOnce(&Path)) -> TrackId {
+        let vox = armed_track(e);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        let file = d.join("Audio Files").join(name);
+        write(&file);
+        super::super::add_recording(e, 0, vec![(vox, file)], None);
+        e.execute("session.save", &json!({})).unwrap();
+        vox
+    }
+
+    #[test]
+    fn every_fallback_puts_the_whole_take_in_one_undo_step() {
+        let encode = |path: &Path, rate: u32, frames: usize, format: craft_audio::EncodeFormat| {
+            let buf = AudioBuffer { sample_rate: rate, channels: vec![vec![0.0; frames]] };
+            std::fs::write(path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(format)).unwrap()).unwrap();
+        };
+        // A compressed file.
+        let d = dir("fallback-flac");
+        let mut e = Engine::default();
+        let vox = saved_with_clip(&mut e, &d, "F.flac", |p| encode(p, 48_000, 1_000, craft_audio::EncodeFormat::Flac));
+        assert_fallback_is_one_undo_step(&mut e, &d, vox, "not an uncompressed WAV");
+        let _ = std::fs::remove_dir_all(d);
+        // A saved file at another sample rate (changed on disk since).
+        let d = dir("fallback-rate");
+        let mut e = Engine::default();
+        let vox = saved_with_clip(&mut e, &d, "F.wav", |p| write_wav(p, 1_000, 0.0, SampleFormat::Int24));
+        let src = e.session().track(vox).unwrap().clips()[0].source().unwrap();
+        encode(&d.join(&e.session().source(src).unwrap().path), 44_100, 1_000, craft_audio::EncodeFormat::Wav);
+        assert_fallback_is_one_undo_step(&mut e, &d, vox, "another sample rate");
+        let _ = std::fs::remove_dir_all(d);
+        // A file kept outside the session's folder.
+        let (d, outside) = (dir("fallback-out"), dir("fallback-out-elsewhere"));
+        let mut e = Engine::default();
+        let vox = armed_track(&mut e);
+        e.execute("session.save_as", &json!({"path": d.join("Song.scraft").to_string_lossy()})).unwrap();
+        write_wav(&outside.join("F.wav"), 1_000, 0.0, SampleFormat::Int24);
+        super::super::add_recording(&mut e, 0, vec![(vox, outside.join("F.wav"))], None);
+        assert_fallback_is_one_undo_step(&mut e, &d, vox, "outside the session's folder");
+        assert!(read(&outside.join("F.wav")).iter().all(|v| *v == 0.0));
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn a_destructive_pass_past_the_end_of_a_writable_clip_adds_no_undo_step() {
+        let (d, outside) = (dir("writable-undo"), dir("writable-undo-outside"));
+        let mut e = Engine::default();
+        let (vox, _, _) = imported_and_saved(&mut e, &d, &outside, false);
         let undo = e.undo_history().len();
         let done = past_the_end(&mut e, &d, vox);
-        assert_eq!((done.written, done.placed.len()), (0, 1), "not in place: a normal take over the clip: {:?}", done.problems);
-        assert_eq!(done.added.len(), 1, "and a new clip past its end");
-        assert!(done.problems.len() == 1 && done.problems[0].contains("not overwritten"), "{:?}", done.problems);
-        assert_eq!(e.undo_history().len(), undo + 1, "the take over the clip is one undo step");
-        assert!(read(&outside.join("F.wav")).iter().all(|v| *v == 0.0), "the imported file is never changed");
+        assert_eq!((done.written, done.normal_takes, done.placed.len(), done.added.len()), (1, 0, 0, 0), "{done:?}");
+        assert_eq!(e.undo_history().len(), undo, "lengthened in place: no undo step");
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(outside);
     }

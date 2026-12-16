@@ -2045,6 +2045,10 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{status}; {count} new clip(s) where there was nothing to record over" => {
             "{status}; {count} clipe(s) novo(s) onde não havia nada por cima do que gravar"
         }
+        "Recorded {count} take(s) as new clips in one undo step" => "Gravado(s) {count} take(s) como clipes novos, em um só passo de desfazer",
+        "{status}; {count} clip(s) recorded over in place: Destructive Record can't be undone" => {
+            "{status}; {count} clipe(s) gravado(s) por cima no próprio arquivo: a Gravação destrutiva não pode ser desfeita"
+        }
         "Shift (seconds)" => "Deslocamento (segundos)",
         "Store Plugin State" => "Armazenar estado do plugin",
         "Tempo Sync" => "Sincronia de andamento",
