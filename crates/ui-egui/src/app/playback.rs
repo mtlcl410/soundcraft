@@ -1196,6 +1196,47 @@ mod tests {
         let _ = std::fs::remove_file(&take);
     }
 
+    /// Destructive Record over a clip whose audio is not saved in the session's folder yet (an
+    /// import not saved since) can't write in place: the status line says so and names the clip,
+    /// instead of reporting the pass as recorded in place.
+    #[test]
+    fn a_destructive_pass_that_cannot_write_in_place_says_so() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-destructive-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |path: &std::path::Path, value: f32, frames: usize| {
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![value; frames]] };
+            std::fs::write(path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav)).unwrap()).unwrap();
+        };
+        let (imported, take) = (dir.join("F.wav"), dir.join("Take.wav"));
+        wav(&imported, 0.0, 48_000);
+        wav(&take, 0.5, 48_000);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("file.import_audio", json!({"path": imported.to_string_lossy(), "track": track.0, "at": 0})).unwrap();
+        app.run("options.destructive_record", json!({"value": true})).unwrap();
+        app.record_start = 24_000;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 24_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            punches: None,
+            track_punches: Vec::new(),
+        });
+        app.destructive_pass = true;
+        app.start_play(72_000, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.ui.status.contains("in place"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("F: not overwritten"), "{}", app.ui.status);
+        let decoded = craft_audio::decode(&std::fs::read(&imported).unwrap(), None).unwrap().1;
+        assert!(decoded.channels[0].iter().all(|v| *v == 0.0), "the imported file is never changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Record press while recording but not playing (a player that died mid-take, say)
     /// still stops everything, from where it was.
     #[test]
