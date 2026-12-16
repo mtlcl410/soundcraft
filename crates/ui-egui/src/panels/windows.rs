@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
-use crate::SoundApp;
 use crate::theme::{Tokens, mono, rgb};
+use crate::{RECORD_OFFSET_LIMIT, SoundApp};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -447,6 +447,9 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.preferences_window_pos = app.ui.preferences_window_pos;
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
+    // The record offset calibrates this machine's interface, not a window layout.
+    st.record_offset = app.ui.record_offset;
+    st.sends_default = app.ui.sends_default;
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -484,7 +487,7 @@ fn chosen_device<'a>(devices: &'a [DeviceInfo], name: Option<&str>) -> Option<&'
 fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<String>, devices: &[DeviceInfo]) {
     let default = devices.iter().find(|d| d.is_default).map_or_else(|| crate::localization::text("none").to_string(), |d| d.name.clone());
     let shown = value.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = default));
-    let combo = craft_ui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
             ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
@@ -499,7 +502,7 @@ fn number_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<u32>
         || crate::localization::text("Device default").to_string(),
         |v| crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)),
     );
-    let combo = craft_ui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
+    let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localization::text("Device default"));
         for v in options {
             ui.selectable_value(value, Some(*v), crate::localized_format!("{v} {unit}", v = v, unit = crate::localization::text(unit)));
@@ -592,14 +595,50 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(debug_id, debug));
 }
 
+/// What the Playback Engine says when a change made elsewhere replaced its unapplied edits.
+const REPLACED_EDITS: &str = "The audio settings were changed outside this window; your unapplied changes were replaced.";
+
+/// Drop the replacement notice from the status line when it is still this notice, so a later edit
+/// or closing the window does not leave it there. Leave any other status message alone.
+fn clear_replaced_edits_status(app: &mut SoundApp) {
+    if app.ui.status == crate::localization::text(REPLACED_EDITS) {
+        app.ui.status.clear();
+    }
+}
+
 /// Setup › Playback Engine / Hardware: choose the audio system, devices, rate and buffer size.
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_playback_engine;
+    // The window's unapplied edits, with the choice they started from. A choice changed elsewhere
+    // (`ui.audio_device`, `setup.playback_engine`) replaces them, so the window never shows, or
+    // applies, an earlier choice. A reconnect reopens the same choice and leaves them alone.
+    let draft_id = egui::Id::unique("audio_draft");
+    // Set while the window shows a choice made elsewhere that replaced its unapplied edits.
+    let replaced_id = egui::Id::unique("audio_draft_replaced");
     if !open {
+        // Closed from the menu or by command: unapplied edits go, as with the close button.
+        clear_replaced_edits_status(app);
+        ctx.data_mut(|d| {
+            d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
+            d.remove_temp::<bool>(replaced_id);
+        });
         return;
     }
-    let draft_id = egui::Id::unique("audio_draft");
-    let mut draft = ctx.data(|d| d.get_temp::<AudioConfig>(draft_id)).unwrap_or_else(|| app.ui.audio.clone());
+    // Pro Tools' Playback Engine is modal, so nothing else changes the device under its edits
+    // (Reference Guide p. 109). This window is not: a change made elsewhere wins, and when it
+    // replaces unapplied edits the window and the status line say so.
+    let mut draft = match ctx.data(|d| d.get_temp::<(AudioConfig, AudioConfig)>(draft_id)) {
+        Some((from, draft)) if from == app.ui.audio => draft,
+        Some((from, draft)) => {
+            if draft != from && draft != app.ui.audio {
+                let note = crate::localization::text(REPLACED_EDITS);
+                app.ui.status = note.to_string();
+                ctx.data_mut(|d| d.insert_temp(replaced_id, true));
+            }
+            app.ui.audio.clone()
+        }
+        None => app.ui.audio.clone(),
+    };
     let mut refresh = false;
     let mut apply = false;
     let systems = audio_systems(ctx, false);
@@ -609,7 +648,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             let system_label = ui.label(crate::localization::text("Audio system"));
             let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
             let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
-            let system = craft_ui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 let before = draft.system.clone();
                 ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
                 for s in systems.iter() {
@@ -658,6 +697,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 draft = app.ui.audio.clone();
             }
         });
+        if draft != app.ui.audio {
+            // A new edit: the replaced ones are no longer the news.
+            ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
+            clear_replaced_edits_status(app);
+        } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
+            ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
+        }
         ui.separator();
         egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
             ui.label(crate::localization::text("Output"));
@@ -665,17 +711,40 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
-                    let buf = p
-                        .device_buffer
-                        .map_or(crate::localization::text("default buffer").to_string(), |b| crate::localized_format!("{} samples", b));
+                    // On the device default, the size it runs at: on Core Audio not always the size
+                    // it started with, so "default" alone would not say what the device does.
+                    let buf = match (p.device_buffer, p.device_buffer_running) {
+                        (Some(b), _) => crate::localized_format!("{} samples", b),
+                        (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
+                        (None, None) => crate::localization::text("default buffer").to_string(),
+                    };
                     crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
                 }
             }));
             ui.end_row();
+            if let Some(note) = buffer_note(app) {
+                ui.label("");
+                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                ui.end_row();
+            }
             ui.label(crate::localization::text("Input"));
             ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
                 crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
             }));
+            ui.end_row();
+            ui.label(crate::localization::text("Latency"));
+            ui.label(latency_line(app));
+            ui.end_row();
+            ui.label(crate::localization::text("Record offset"));
+            ui.horizontal(|ui| {
+                let mut offset = app.ui.record_offset;
+                let hint = crate::localization::text("Moves recorded takes by this many samples: positive places them later, negative earlier.");
+                let field = ui.add(egui::DragValue::new(&mut offset).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)).on_hover_text(hint);
+                if field.accessible_name(crate::localization::text("Record offset")).changed() {
+                    app.ui.record_offset = offset;
+                }
+                ui.label(crate::localization::text("samples"));
+            });
             ui.end_row();
             ui.label(crate::localization::text("Session rate"));
             let sr = app.engine.session().sample_rate.hz();
@@ -709,11 +778,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         app.ui.status = e;
     }
     if open {
-        ctx.data_mut(|d| d.insert_temp(draft_id, draft));
+        ctx.data_mut(|d| d.insert_temp(draft_id, (app.ui.audio.clone(), draft)));
     } else {
         // Closing discards unapplied edits and the device list (re-read on the next open).
+        clear_replaced_edits_status(app);
         ctx.data_mut(|d| {
-            d.remove_temp::<AudioConfig>(draft_id);
+            d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
+            d.remove_temp::<bool>(replaced_id);
             d.remove_temp::<Arc<Vec<AudioSystem>>>(egui::Id::unique("audio_systems"));
         });
     }
@@ -722,9 +793,22 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// `ui.audio_device`: `{list?: bool}` returns the audio systems and their devices;
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
-/// the choice and reopens the devices. Always returns the choice and the open device.
+/// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
+/// record offset without reopening them. Always returns the choice, the open device (with the
+/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
+/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
+/// the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
+/// nothing was reported, the report was zero, or the stream was lost) and the `record_offset`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
+    let record_offset = match p.get("record_offset") {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT).contains(n))
+                .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))?,
+        ),
+    };
     let mut changed = false;
     let mut cfg = app.ui.audio.clone();
     for (key, slot) in [("system", &mut cfg.system), ("output", &mut cfg.output), ("input", &mut cfg.input)] {
@@ -746,21 +830,95 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
         app.apply_audio_config(cfg)?;
     }
     let device = app.player.as_ref().map(|pl| {
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "silent": pl.silent})
+        let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
+        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
     });
-    let mut out = json!({"config": app.ui.audio, "device": device});
+    if let Some(offset) = record_offset {
+        app.ui.record_offset = offset;
+    }
+    let mut out = json!({
+        "config": app.ui.audio,
+        "device": device,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
+    });
     if p.get("list").and_then(Value::as_bool).unwrap_or(false) {
         out["systems"] = json!(soundcraft_playback::devices::audio_systems());
     }
     Ok(out)
 }
 
-/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name and
-/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
-/// both go through [`audio_device_command`]. Delay compensation still goes through the engine
-/// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`device_buffer`, null for the device default), its sample
-/// rate, and delay compensation. `applied` is true only when an audio device is open.
+/// The latency the backend reports for the open output and input, each as (frames at that
+/// device's rate, milliseconds). `None` where nothing is open, nothing was reported yet, the
+/// report was zero (the backend did not know) or the stream was lost.
+fn reported_latency(app: &SoundApp) -> (Option<(u64, f64)>, Option<(u64, f64)>) {
+    let measure = |latency: Option<std::time::Duration>, rate: u32| {
+        soundcraft_playback::latency::shown(latency).map(|l| (soundcraft_playback::latency::frames(l, rate), l.as_secs_f64() * 1000.0))
+    };
+    let output = app.player.as_ref().filter(|p| !p.silent).and_then(|p| measure(p.output_latency(), p.device_rate));
+    let input = app.recorder.as_ref().and_then(|r| measure(r.input_latency(), r.sample_rate));
+    (output, input)
+}
+
+/// The Playback Engine's latency row: output and input as the audio backend reports them.
+fn latency_line(app: &SoundApp) -> String {
+    let show = |m: Option<(u64, f64)>| {
+        m.map_or(crate::localization::text("not reported").to_string(), |(frames, ms)| crate::localized_format!("{:.1} ms ({} samples)", ms, frames))
+    };
+    let (output, input) = reported_latency(app);
+    crate::localized_format!("output {} · input {}", show(output), show(input))
+}
+
+/// The reported latencies for `ui.audio_device` and `setup.playback_engine`.
+fn latency_json(app: &SoundApp) -> serde_json::Value {
+    let (output, input) = reported_latency(app);
+    let part = |m: Option<(u64, f64)>| m.map_or(serde_json::Value::Null, |(frames, ms)| json!({"samples": frames, "ms": ms}));
+    json!({"output": part(output), "input": part(input)})
+}
+
+/// Why the open output does not run at the chosen buffer, when it does not (#1757).
+fn buffer_note(app: &SoundApp) -> Option<soundcraft_playback::devices::BufferNote> {
+    let player = app.player.as_ref().filter(|p| !p.silent)?;
+    soundcraft_playback::devices::buffer_note(
+        app.ui.audio.buffer_size,
+        player.device_buffer,
+        player.device_buffer_range,
+        player.device_buffer_running,
+    )
+}
+
+/// The window's wording of a [`soundcraft_playback::devices::BufferNote`].
+fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
+    use soundcraft_playback::devices::BufferNote;
+    match note {
+        BufferNote::OutsideRange { min, max, .. } if min == max => crate::localized_format!("The device runs only at {} samples.", min),
+        BufferNote::OutsideRange { min, max, running: Some(n) } => {
+            crate::localized_format!("The device allows {}–{} samples; it runs at its default buffer, {} samples.", min, max, n)
+        }
+        BufferNote::OutsideRange { min, max, running: None } => {
+            crate::localized_format!("The device allows {}–{} samples; it runs at its default buffer.", min, max)
+        }
+        BufferNote::Refused { want, running: Some(n) } => {
+            crate::localized_format!("The device did not take {} samples; it runs at its default buffer, {} samples.", want, n)
+        }
+        BufferNote::Refused { want, running: None } => {
+            crate::localized_format!("The device did not take {} samples; it runs at its default buffer.", want)
+        }
+        BufferNote::Rounded { want, running } => crate::localized_format!("The device runs at {} samples, not {}.", running, want),
+    }
+}
+
+/// Programmatic `setup.playback_engine` / `setup.hardware`. `device` is the output name,
+/// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list)
+/// and `record_offset` is whole samples within ±96000 (no reopen); all go through
+/// [`audio_device_command`]. Delay compensation still goes through the engine command, and only
+/// after the device change has been accepted. The result is the open device: its name, the buffer
+/// actually in use (`buffer_size`: the chosen size, or on the device default the size the open
+/// stream runs at, null when it reports none), `buffer_default` (true when the output is open in
+/// Device default mode, with no fixed size chosen), a `buffer_note` when that is not the chosen
+/// size, its sample rate, the reported output and input `latency`, the `record_offset`, and delay
+/// compensation. `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let mut audio = serde_json::Map::new();
@@ -773,6 +931,9 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
     if let Some(buffer) = p.get("buffer_size") {
         audio.insert("buffer_size".to_string(), buffer.clone());
     }
+    if let Some(offset) = p.get("record_offset") {
+        audio.insert("record_offset".to_string(), offset.clone());
+    }
     if !audio.is_empty() {
         audio_device_command(app, &Value::Object(audio))?;
     }
@@ -782,22 +943,25 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
     let applied = app.player.as_ref().is_some_and(|player| !player.silent);
-    let (device, buffer_size, sample_rate) = match app.player.as_ref() {
-        Some(player) => {
-            let buffer = match player.device_buffer {
-                Some(n) => json!(n),
-                None => Value::Null,
-            };
-            (json!(player.device_name), buffer, json!(player.device_rate))
-        }
-        None => (Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
+    let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
+        Some(player) => (
+            json!(player.device_name),
+            json!(player.device_buffer.or(player.device_buffer_running)),
+            json!(!player.silent && player.device_buffer.is_none()),
+            json!(player.device_rate),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
     };
     Ok(json!({
         "applied": applied,
         "device": device,
         "buffer_size": buffer_size,
+        "buffer_default": buffer_default,
+        "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
+        "latency": latency_json(app),
+        "record_offset": app.ui.record_offset,
         "delay_compensation": app.engine.session().edit.delay_compensation,
     }))
 }
@@ -836,7 +1000,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             let main_label = ui.label(crate::localization::text("Main output"));
             let format =
-                craft_ui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("main_output_format").selected_text(crate::localization::text(main.label())).show_ui(ui, |ui| {
                     for f in soundcraft_model::ChannelFormat::ALL.into_iter().filter(|f| (2..=16).contains(&f.channels())) {
                         if ui.selectable_label(f == main, crate::localization::text(f.label())).clicked() && f != main {
                             let _ = app.run("setup.main_format", json!({"format": f.label()}));
@@ -925,13 +1089,17 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                             .show(col);
                         v = wide as f32;
                         if (v - before).abs() > f32::EPSILON {
+                            let gesture = format!("cfx:{}:{key}", cid.0);
+                            // An Alt-click that resets the value is its own undo step, even
+                            // right after typing in the value box, which keeps the merge open.
+                            // During an automation pass the merge holds the pass's key, and the
+                            // reset joins the pass's undo step.
+                            if col.input(|i| i.modifiers.alt && i.pointer.any_released()) && app.engine.merge_key() == Some(gesture.as_str()) {
+                                app.engine.end_merge();
+                            }
                             let mut m = serde_json::Map::new();
                             m.insert(key.clone(), json!(v));
-                            let _ = app.engine.execute_merged(
-                                "clip.effects_set",
-                                &json!({"clips": [cid.0], "params": m}),
-                                &format!("cfx:{}:{key}", cid.0),
-                            );
+                            let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": m}), &gesture);
                         }
                     }
                 }
@@ -945,8 +1113,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 .show(ui);
             g = wide as f32;
             if (g - before).abs() > f32::EPSILON {
-                let _ =
-                    app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &format!("cfx:{}:gain", cid.0));
+                let gesture = format!("cfx:{}:gain", cid.0);
+                // An Alt-click that resets the gain is its own undo step, as on the parameters above.
+                if ui.input(|i| i.modifiers.alt && i.pointer.any_released()) && app.engine.merge_key() == Some(gesture.as_str()) {
+                    app.engine.end_merge();
+                }
+                let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
         });
     });

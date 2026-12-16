@@ -2,7 +2,7 @@
 //! shortcuts, MIDI setup) and File › Import › Session Data.
 use super::{CommandSpec, always, bad, command_specs, i64_or, str_param, track_param, tracks_param};
 
-use super::more_util::{set_text, store_value, text, toggle_flag, values_with_prefix};
+use super::more_util::{set_text, store_value, text, text_value, toggle_flag, values_with_prefix};
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{BusId, ChannelFormat, ClipContent, OutputPath, Route, Session, SourceId, TrackId, TrackKind};
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hardware...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null} — output device and buffer. Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device. Headless stores the request and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000} — output device and buffer, and the record offset (desktop app only; no reopen). Applied only in the desktop app (Playback Engine window / ui.audio_device), which returns the open device, its latency and the record offset. Headless stores the device and buffer size (not record_offset) and returns applied: false; buffer_size is null when unset. Any integer in range, not rounded to the window's power-of-two sizes. Sample rate is the session's",
             always,
             |e, p| engine_settings(e, p, "setup.hardware")
         ),
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, record_offset?: whole samples within ±96000, delay_compensation?: bool} — device, buffer and record offset as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation is applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
@@ -242,8 +242,16 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.disk_allocation";
     let t = track_param(e, id, p, "track")?;
+    // The path that is checked is the path that is stored. `text_value` trims, cuts to 200
+    // characters, and trims again, which is what `set_text` keeps.
+    // An empty one clears the setting and names no folder, so it isn't checked.
+    let path = str_param(p, "path").map(text_value);
+    // Checked before `session_mut` so a refused path leaves the session untouched.
+    if let Some(path) = path.as_deref().filter(|v| !v.is_empty()) {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    }
     let s = e.session_mut();
-    if let Some(path) = str_param(p, "path") {
+    if let Some(path) = path.as_deref() {
         let key = t.map_or_else(|| "disk.root".to_string(), |t| format!("disk.track.{}", t.0));
         set_text(&mut s.edit, &key, Some(path));
     }
@@ -476,7 +484,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "file.import_session_data";
     let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(id, "`path` required"))?.to_string();
     let text_v = crate::io::read_session_text(&path)?;
-    let other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    let mut other = Session::from_json(&text_v).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    crate::no_input::upgrade_legacy_inputs(&mut other);
     let names: Option<Vec<String>> =
         p.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
     let picked: Vec<soundcraft_model::Track> = match &names {
@@ -496,7 +505,8 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         picked.iter().flat_map(|t| t.playlists.iter().flat_map(|pl| pl.clips.iter().filter_map(|c| c.source()))).collect();
     // A Sampler's sample is session audio too.
     needed.extend(picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)));
-    needed.sort_by_key(|x| x.0);
+    let samples: Vec<SourceId> = picked.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+    needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
     let s = e.session_mut();
@@ -509,9 +519,9 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
         match crate::io::stored_path(&src.path, Path::new(&path)) {
             Ok(abs) => {
                 ns.path = abs.to_string_lossy().into_owned();
-                match crate::io::decode_file(&mut files, &abs, sr) {
+                match crate::io::decode_file(&mut files, &abs, sr, samples.contains(&src.id)) {
                     Ok(audio) => {
-                        ns.frames = audio.buffer.frames() as u64;
+                        ns.frames = soundcraft_mix::source_frames(&audio) as u64;
                         ns.sample_rate = sr;
                         ns.unsaved = true;
                         s.pool.insert(ns.id, audio);
