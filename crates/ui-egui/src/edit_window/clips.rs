@@ -5,6 +5,8 @@ use super::{
     Align2, AutoParam, Clip, ClipContent, Color32, CornerRadius, Gesture, GridValue, NoteValue, Pos2, Range, Rect, Samples, Session, Shape, SoundApp,
     Stroke, StrokeKind, TimeFormat, Tokens, Tool, Track, bold, clip_colors, format_position, pos2, regular, vec2,
 };
+use soundcraft_time::{FrameRate, GridScale, SampleRate, Timecode};
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 /// The outline of the Strip Silence rectangles.
@@ -46,11 +48,8 @@ impl GridLines {
             lines.bars = bar.lines(view.start, view.end, sr, &s.tempo, s.frame_rate, 600).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         if s.edit.grid_lines {
-            let step_px = s.edit.grid.step_samples(view.start, sr, &s.tempo, s.frame_rate) as f64 / s.edit.zoom.samples_per_px;
-            if s.edit.grid_clips_markers || step_px > 7.0 {
-                let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
-                lines.grid = s.grid_lines(view.start, view.end, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
-            }
+            let visible_columns = tl.width().ceil().clamp(1.0, 16_384.0) as usize;
+            lines.grid = visible_grid(s, view, visible_columns).into_iter().map(|at| x_of(s, tl, at)).collect();
         }
         lines
     }
@@ -64,6 +63,157 @@ impl GridLines {
                 painter.line_segment([pos2(x, lane.min.y), pos2(x, lane.max.y)], Stroke::new(1.0, col));
             }
         }
+    }
+}
+
+/// Narrowest spacing, in points, at which Grid lines are drawn.
+pub(super) const GRID_MIN_PX: f64 = 7.0;
+/// Spacings, in seconds, for a Grid still too dense at its largest value of its kind.
+const COARSE_SECONDS: [f64; 13] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0];
+
+/// Grid lines across `view`, at most `max`. A Grid too dense to draw shows the nearest coarser spacing
+/// that is not, so a Grid stays visible at every zoom: larger plain values of the same kind, then
+/// every 2nd, 4th, 8th… bar for a musical Grid, every 2nd, 4th… foot for Feet+Frames, every 2nd,
+/// 4th… timecode second for Timecode, or whole seconds otherwise. A coarser spacing is used only if
+/// every gap between its lines is wide enough.
+pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples> {
+    let (sr, map, rate, spp) = (s.sample_rate, &s.tempo, s.frame_rate, s.edit.zoom.samples_per_px.max(0.01));
+    let wide = |g: GridValue| g.step_samples(view.start, sr, map, rate) as f64 / spp > GRID_MIN_PX;
+    let grid = s.edit.grid;
+    if s.edit.grid_clips_markers || wide(grid) {
+        return s.grid_lines(view.start, view.end, max);
+    }
+    // The Session's own Grid origin: Timecode lines count from the session's timecode start.
+    let origin = if grid.scale() == GridScale::Timecode { s.timecode_start } else { 0 };
+    let lines_up_to = |g: GridValue, max: usize| match g {
+        GridValue::FeetFrames(v) => v.lines(view.start, view.end, sr, rate, s.feet_frames_start(), max),
+        _ => g
+            .lines(view.start.saturating_add(origin), view.end.saturating_add(origin), sr, map, rate, max)
+            .into_iter()
+            .map(|at| at.saturating_sub(origin))
+            .collect(),
+    };
+    let lines = |g: GridValue| lines_up_to(g, max);
+    // Dotted and triplet lines restart at each bar, so their gaps are uneven: step through plain values.
+    let mut g = match grid {
+        GridValue::Note { value, .. } => GridValue::Note { value, dotted: false, triplet: false },
+        g => g,
+    };
+    loop {
+        // A musical value's step at the view's start can be a short bar before a tempo change while
+        // the lines actually drawn are far enough apart, so when the quick check fails it is judged
+        // by its first two visible lines; any narrow gap still fails the full check below.
+        if wide(g) || (g.scale() == GridScale::BarsBeats && spaced(&lines_up_to(g, 2), spp)) {
+            let candidate = lines(g);
+            if spaced(&candidate, spp) {
+                return candidate;
+            }
+        }
+        let up = g.stepped(true);
+        if up == g {
+            break;
+        }
+        g = up;
+    }
+    match grid {
+        GridValue::Note { .. } => {
+            let at_start = map.bar_beat_at_tick(map.samples_to_ticks(view.start, sr)).bar;
+            let bar_start = |b| map.tick_to_samples(map.bar_start_tick(b), sr);
+            every_nth(view, max, spp, map.bar_beat_at_tick(0).bar, at_start, bar_start)
+        }
+        GridValue::FeetFrames(_) => {
+            // Foot `i` starts at frame 16 i less the counter's frame origin, so the feet count from
+            // the same origin as the ruler's labels (the lines need not sit on the ruler's ticks).
+            let ff_origin = s.feet_frames_start();
+            let (num, den) = rate.rational();
+            let frame = (i128::from(view.start) * i128::from(num)).div_euclid((i128::from(sr.hz()) * i128::from(den)).max(1));
+            let foot = (frame + i128::from(ff_origin)).div_euclid(16);
+            let at_start = i64::try_from(foot).unwrap_or(if foot < 0 { i64::MIN } else { i64::MAX });
+            let foot_start = |i: i64| rate.samples_at_frame(i.saturating_mul(16).saturating_sub(ff_origin), sr);
+            every_nth(view, max, spp, 0, at_start, foot_start)
+        }
+        GridValue::Timecode(_) | GridValue::Frames(_) => {
+            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero, the same origin as
+            // the ruler's labels (the lines need not sit on the ruler's ticks).
+            // Second `k` is the label k seconds after zero, mapped to its frame and sample exactly,
+            // and the index at the view's start is read from the label there, so nothing is divided
+            // by a rounded second and late positions do not drift at fractional rates.
+            let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
+            every_nth(view, max, spp, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
+        }
+        _ => COARSE_SECONDS.iter().map(|&sec| GridValue::Seconds(sec)).filter(|g| wide(*g)).map(lines).find(|l| spaced(l, spp)).unwrap_or_default(),
+    }
+}
+
+/// The frame at which timecode second `k` (counted from timecode zero, negative before it) begins:
+/// its label with zero frames, or the first label of a drop-frame minute that skips frames 0 and 1
+/// (0 to 3 at 59.94).
+///
+/// This and [`timecode_second_at`] repeat craft-time's drop-frame second rule, which is private
+/// there; they should move into craft-time once it offers a public second-to-line mapping.
+fn timecode_second_frame(k: i64, rate: FrameRate) -> i64 {
+    let seconds = k.unsigned_abs();
+    let minutes = seconds / 60;
+    let dropped = rate.is_drop() && seconds.is_multiple_of(60) && !minutes.is_multiple_of(10);
+    Timecode {
+        negative: k < 0,
+        hours: i64::try_from(seconds / 3600).unwrap_or(i64::MAX),
+        minutes: i64::try_from(minutes % 60).unwrap_or(0),
+        seconds: i64::try_from(seconds % 60).unwrap_or(0),
+        frames: if dropped { if rate.nominal() >= 60 { 4 } else { 2 } } else { 0 },
+    }
+    .to_frames(rate)
+}
+
+/// The index of the last timecode second whose `line` is at or before `pos`, read from the timecode
+/// label at `pos` and corrected by at most a step either way at a second's edge.
+fn timecode_second_at(pos: Samples, line: impl Fn(i64) -> Samples, rate: FrameRate, sr: SampleRate, origin: Samples) -> i64 {
+    let tc = Timecode::from_frames(rate.frames_at(pos.saturating_add(origin), sr), rate);
+    let magnitude = tc.hours.saturating_mul(3600).saturating_add(tc.minutes * 60).saturating_add(tc.seconds);
+    let mut k = if tc.negative { magnitude.saturating_neg() } else { magnitude };
+    for _ in 0..2 {
+        if line(k) > pos {
+            k = k.saturating_sub(1);
+        } else if line(k.saturating_add(1)) <= pos {
+            k = k.saturating_add(1);
+        }
+    }
+    k
+}
+
+/// Whether every gap between neighbouring `lines` is wider than [`GRID_MIN_PX`].
+fn spaced(lines: &[Samples], spp: f64) -> bool {
+    lines.windows(2).all(|pair| pair[1].saturating_sub(pair[0]) as f64 / spp > GRID_MIN_PX)
+}
+
+/// The lines at `at(i)` across `view` for every `n`th index `i` counted from `first`, with `n` the
+/// smallest power of two that keeps every gap wider than [`GRID_MIN_PX`]; `at_start` is the index at
+/// `view.start`. Gaps are measured, not taken from a nominal length, since bars change length with
+/// the tempo; a stride is dropped at its first narrow gap, so trying the finer ones costs little.
+fn every_nth(view: Range, max: usize, spp: f64, first: i64, at_start: i64, at: impl Fn(i64) -> Samples) -> Vec<Samples> {
+    const LIMIT: i64 = 1 << 40;
+    let mut n: i64 = 2;
+    'stride: loop {
+        let mut i = first.saturating_add(at_start.saturating_sub(first).div_euclid(n).saturating_mul(n));
+        let mut out: Vec<Samples> = Vec::new();
+        while out.len() < max {
+            let line = at(i);
+            if line >= view.end {
+                break;
+            }
+            if line >= view.start {
+                if n < LIMIT && out.last().is_some_and(|&last| line.saturating_sub(last) as f64 / spp <= GRID_MIN_PX) {
+                    n *= 2;
+                    continue 'stride;
+                }
+                out.push(line);
+            }
+            match i.checked_add(n) {
+                Some(next) => i = next,
+                None => break,
+            }
+        }
+        return out;
     }
 }
 
@@ -122,6 +272,38 @@ fn clip_preview_fades(clip: &Clip, gesture: Option<&Gesture>) -> (soundcraft_mod
     (fade_in, fade_out)
 }
 
+/// The clip a trim drag of `clip` would leave if released now, from the same calculation the
+/// release runs, so the clip follows the dragged edge and does not jump on release.
+pub(super) fn trim_drag_preview(s: &Session, clip: &Clip, gesture: Option<&Gesture>) -> Option<Clip> {
+    let shuffle = s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    match gesture {
+        Some(Gesture::TrimStart { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, Some((*to).min(clip.end().saturating_sub(1))), None, shuffle)
+        }
+        Some(Gesture::TrimEnd { clip: id, to, .. }) if *id == clip.id => {
+            soundcraft_engine::edit::trimmed_clip(s, clip.id, None, Some((*to).max(clip.start.saturating_add(1))), shuffle)
+        }
+        _ => None,
+    }
+}
+
+/// The clip of `track` a trim drag is changing, as the release would leave it, and whether it is
+/// drawn over its neighbours: only in Shuffle, where an extended edge runs over the clips the
+/// release will push along. Elsewhere the lane keeps its usual stacking.
+pub(super) fn trim_lane_preview(app: &SoundApp, s: &Session, track: &Track) -> Option<(Clip, bool)> {
+    let (Some(Gesture::TrimStart { clip, track: on, .. }) | Some(Gesture::TrimEnd { clip, track: on, .. })) = &app.gesture else {
+        return None;
+    };
+    if *on != track.id {
+        return None;
+    }
+    let original = track.clips().iter().find(|c| c.id == *clip)?;
+    let preview = trim_drag_preview(s, original, app.gesture.as_ref())?;
+    let grows = preview.start < original.start || preview.end() > original.end();
+    let on_top = grows && s.edit.edit_mode == soundcraft_model::EditMode::Shuffle;
+    Some((preview, on_top))
+}
+
 /// The take `track` is recording, drawn in red as it grows, as in Pro Tools.
 pub(super) fn draw_live_take(app: &SoundApp, painter: &egui::Painter, s: &Session, track: &Track, tl: Rect, lane: Rect) {
     let Some(rec) = &app.recorder else { return };
@@ -165,7 +347,12 @@ pub(super) struct ClipLane<'a> {
     pub(super) painter: &'a egui::Painter,
     pub(super) s: &'a Session,
     pub(super) track: &'a Track,
-    /// Whether `track.clips()` is sorted by start (worked out once per track and frame).
+    /// The clips of the lane being drawn, sorted by start where the playlist is: a playlist's, or
+    /// during a trim drag the same with the previewed clip in place.
+    pub(super) clips: &'a [&'a Clip],
+    /// A clip drawn over its neighbours (a Shuffle trim's extension), which no later clip shades.
+    pub(super) on_top: Option<soundcraft_model::ClipId>,
+    /// Whether `clips` is sorted by start (worked out once per lane and frame).
     pub(super) sorted: bool,
     pub(super) tl: Rect,
     pub(super) lane: Rect,
@@ -222,7 +409,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let vis = body_r.intersect(lane);
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
-    let prev = crossfade_partner(track, clip);
+    let prev = crossfade_partner(cl.clips, clip);
     let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
     draw_clip_content(cl, clip, &g);
     draw_crossfade_tail(cl, &g);
@@ -256,7 +443,7 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                         body_r,
                         wave,
                     );
-                    let n = track.channels().min(audio.peaks.len()).max(1);
+                    let n = track.channels().min(crate::waveform::lanes(audio)).max(1);
                     for k in 1..n {
                         let y = body_r.min.y + body_r.height() / n as f32 * k as f32;
                         painter.line_segment([pos2(vis.min.x, y), pos2(vis.max.x, y)], Stroke::new(1.0, body.gamma_multiply(0.7)));
@@ -333,6 +520,8 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if show_gain && body_r.height() > 12.0 {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
+        // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
+        let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
         for p in pts.iter().skip(1).take(clip.gain_env.len()) {
             painter.circle_filled(*p, 2.5, col);
         }
@@ -377,7 +566,7 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 
 /// Optional clip overlays (View › Clip).
 fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, track, sorted, tl, lane, .. } = *cl;
+    let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
     let ClipGeom { r, cut, .. } = *g;
     // Optional clip overlays (View › Clip).
     let ov = Color32::from_rgb(16, 16, 16);
@@ -399,10 +588,9 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
         painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
     }
-    if s.edit.flag("view.clip.overlap_shadows") {
+    if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
         // start inside this one can: on a sorted track, find them instead of checking every clip.
-        let clips = track.clips();
         let later = if sorted {
             let from = clips.partition_point(|o| o.start <= clip.start);
             clips.get(from..clips.partition_point(|o| o.start < clip.end()).max(from)).unwrap_or_default()
@@ -535,7 +723,7 @@ fn draw_clip_pills(painter: &egui::Painter, lane: Rect, r: Rect, name: Option<&s
 }
 
 /// The 1 pt outline around a clip.
-const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
+pub(super) const CLIP_OUTLINE: Color32 = Color32::from_rgb(10, 10, 10);
 
 /// How a clip meets its neighbours in the playlist. Two clips butted at a cut share ONE 1 pt line, as in
 /// the incumbent: the later clip draws it (its left edge), the earlier one drops its right edge, and both
@@ -576,17 +764,17 @@ pub(super) fn clip_cut(start: Samples, end: Samples, others: impl IntoIterator<I
 }
 
 /// [`clip_cut`] for `clip` among its playlist's `clips`, scanning them all.
-pub(super) fn clip_cut_in(clips: &[Clip], clip: &Clip) -> ClipCut {
-    clip_cut(clip.start, clip.end(), clips.iter().filter(|c| c.id != clip.id).map(|c| (c.start, c.end())))
+pub(super) fn clip_cut_in<C: Borrow<Clip>>(clips: &[C], clip: &Clip) -> ClipCut {
+    clip_cut(clip.start, clip.end(), clips.iter().map(C::borrow).filter(|c| c.id != clip.id).map(|c| (c.start, c.end())))
 }
 
 /// [`clip_cut`] for each clip of a playlist. Sorted by start (the usual case), one pass over the playlist and two
 /// binary searches per clip, so large sessions do no per-clip scan every frame; unsorted, a scan per clip.
-pub(super) fn clip_cuts(clips: &[Clip]) -> impl Fn(&Clip) -> ClipCut + '_ {
+pub(super) fn clip_cuts<C: Borrow<Clip>>(clips: &[C]) -> impl Fn(&Clip) -> ClipCut + '_ {
     // reach[k]: the furthest end of the first k clips (empty clips reach nothing).
-    let reach: Option<Vec<Samples>> = clips.is_sorted_by_key(|c| c.start).then(|| {
+    let reach: Option<Vec<Samples>> = clips.is_sorted_by_key(|c| c.borrow().start).then(|| {
         std::iter::once(Samples::MIN)
-            .chain(clips.iter().scan(Samples::MIN, |far, c| {
+            .chain(clips.iter().map(C::borrow).scan(Samples::MIN, |far, c| {
                 if c.end() > c.start {
                     *far = (*far).max(c.end());
                 }
@@ -603,18 +791,16 @@ pub(super) fn clip_cuts(clips: &[Clip]) -> impl Fn(&Clip) -> ClipCut + '_ {
         let reached = |k: usize| reach.get(k).copied().unwrap_or(Samples::MIN);
         // Butted and uncovered on the left: the clips starting before it reach exactly its start. On the right: the
         // clips starting before its end (itself included) reach exactly its end, and a clip starts there.
-        let before = clips.partition_point(|c| c.start < start);
-        let upto = clips.partition_point(|c| c.start < end);
-        let next = clips.get(upto..).unwrap_or_default().iter().take_while(|c| c.start == end).any(|c| c.end() > c.start);
+        let before = clips.partition_point(|c| c.borrow().start < start);
+        let upto = clips.partition_point(|c| c.borrow().start < end);
+        let next = clips.get(upto..).unwrap_or_default().iter().map(C::borrow).take_while(|c| c.start == end).any(|c| c.end() > c.start);
         ClipCut { left: reached(before) == start, right: next && reached(upto) == end }
     }
 }
 
 /// The earlier clip of a crossfade pair: the one before `clip` in its playlist, overlapping its start.
-fn crossfade_partner<'a>(track: &'a Track, clip: &Clip) -> Option<&'a Clip> {
-    let (p, i) = track.playlists.iter().find_map(|p| {
-        let i = p.clips.partition_point(|c| c.start < clip.start);
-        p.clips.get(i).is_some_and(|c| c.id == clip.id).then_some((p, i))
-    })?;
-    p.clips.get(i.checked_sub(1)?).filter(|c| c.end() > clip.start)
+fn crossfade_partner<'a>(clips: &[&'a Clip], clip: &Clip) -> Option<&'a Clip> {
+    let i = clips.partition_point(|c| c.start < clip.start);
+    clips.get(i).filter(|c| c.id == clip.id)?;
+    clips.get(i.checked_sub(1)?).copied().filter(|c| c.end() > clip.start)
 }
