@@ -831,6 +831,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "DestructivePunch can't play: {why}. Prepare DPE Tracks, then play again." => "DestructivePunch 无法播放：{why}。请准备 DPE 轨道，然后再次播放。",
         "The shortest file a track can punch into with DestructivePunch, and the length Options › Prepare DPE Tracks makes." => "轨道用 DestructivePunch 穿插录入时所需的最短文件，也是“选项 › 准备 DPE 轨道”生成的长度。",
         "DestructivePunch wrote {n} punch(es) into the tracks' files: it can't be undone" => "DestructivePunch 已将 {n} 次穿插写入轨道文件：无法撤销",
+        "Recorded {count} take(s) as new clips in one undo step" => "已将 {count} 条录音录为新片段，可一步撤销",
+        "{status}; {count} clip(s) recorded over in place: Destructive Record can't be undone" => "{status}；已在原文件中覆盖录制 {count} 个片段：破坏性录音无法撤销",
         "Quad" => "四声道",
         "Quantize" => "量化",
         "Quantize strength" => "量化强度",

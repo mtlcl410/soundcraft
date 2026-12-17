@@ -1470,3 +1470,5 @@ automation	trim	微调
 	not reported	未报告
 	{:.1} ms ({} samples)	{:.1} 毫秒（{} 个采样）
 	output {} · input {}	输出 {} · 输入 {}
+	Recorded {count} take(s) as new clips in one undo step	已将 {count} 条录音录为新片段，可一步撤销
+	{status}; {count} clip(s) recorded over in place: Destructive Record can't be undone	{status}；已在原文件中覆盖录制 {count} 个片段：破坏性录音无法撤销
