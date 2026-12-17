@@ -1110,7 +1110,16 @@ mod tests {
     fn past_the_end(e: &mut Engine, d: &Path, vox: TrackId) -> DestructiveTake {
         let take = d.join("Audio Files/Vox_09.wav");
         write_wav(&take, 600, 0.5, SampleFormat::Float32);
-        let plan = Recording { start: 700, pass: None, punch: Some(Range::new(700, 1_300)), placement_offset: 0, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
+        let plan = Recording {
+            start: 700,
+            pass: None,
+            punch: Some(Range::new(700, 1_300)),
+            placement_offset: 0,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+        };
         record_destructive(e, &plan, vec![(vox, take)])
     }
 
@@ -1120,7 +1129,16 @@ mod tests {
         let take = d.join("Audio Files/Vox_10.wav");
         let samples: Vec<f32> = std::iter::repeat_n(0.25, 100).chain(std::iter::repeat_n(0.5, 600)).collect();
         std::fs::write(&take, craft_audio::pcm_export::write_wav(&samples, 1, 48_000, SampleFormat::Float32).unwrap()).unwrap();
-        let plan = Recording { start: 700, pass: None, punch: None, placement_offset: 100, rate: 48_000, takes: Vec::new(), punches: None, track_punches: Vec::new() };
+        let plan = Recording {
+            start: 700,
+            pass: None,
+            punch: None,
+            placement_offset: 100,
+            rate: 48_000,
+            takes: Vec::new(),
+            punches: None,
+            track_punches: Vec::new(),
+        };
         record_destructive(e, &plan, vec![(vox, take)])
     }
 
