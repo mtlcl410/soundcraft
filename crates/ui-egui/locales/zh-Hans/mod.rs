@@ -820,6 +820,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Recorded over {count} clip(s) in place: Destructive Record can't be undone" => "已在原文件中覆盖录制 {count} 个片段：破坏性录音无法撤销",
         "Recorded {count} new clip(s) where there was nothing to record over: Destructive Record can't be undone" => "在没有可覆盖内容的地方新录制了 {count} 个片段：破坏性录音无法撤销",
         "{status}; {count} new clip(s) where there was nothing to record over" => "{status}；在没有可覆盖内容的地方新建了 {count} 个片段",
+        "Recorded {count} take(s) as new clips in one undo step" => "已将 {count} 条录音录为新片段，可一步撤销",
+        "{status}; {count} clip(s) recorded over in place: Destructive Record can't be undone" => "{status}；已在原文件中覆盖录制 {count} 个片段：破坏性录音无法撤销",
         "Quad" => "四声道",
         "Quantize" => "量化",
         "Quantize strength" => "量化强度",

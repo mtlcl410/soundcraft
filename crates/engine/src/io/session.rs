@@ -16,6 +16,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         return save_session_bundle(e, path);
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
+    keep_saved_in_history(e, &fresh);
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
@@ -39,6 +40,39 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
             s.pool.insert(src.id, audio);
         }
     }
+}
+
+/// Name the files `saved` (the session just saved) now keeps its audio in, in every Undo and Redo
+/// step that holds the same audio for a source, as `saved` does: an Undo past a Save must not bring
+/// back audio that only lives in memory (or in a file outside the session), which the next Save
+/// would write again as a new file, leaving the saved one unused. Steps kept for another folder
+/// (before a Save As) are left alone: their paths are read from that folder.
+fn keep_saved_in_history(e: &mut Engine, saved: &Session) {
+    let Some(folder) = saved.folder.clone() else { return };
+    let files: Vec<_> = saved
+        .sources
+        .iter()
+        .filter(|src| !src.unsaved)
+        .filter_map(|src| Some((src.id, Arc::clone(saved.pool.get(src.id)?), src.path.clone(), src.format)))
+        .collect();
+    e.apply_to_history(|doc| {
+        if doc.folder.as_deref().is_some_and(|f| !super::same_path(f, &folder)) {
+            return;
+        }
+        let mut named = false;
+        for (id, audio, path, format) in &files {
+            let same = doc.pool.get(*id).is_some_and(|a| Arc::ptr_eq(a, audio));
+            if let Some(src) = doc.sources.iter_mut().find(|s| s.id == *id).filter(|_| same) {
+                src.path.clone_from(path);
+                src.unsaved = false;
+                src.format = *format;
+                named = true;
+            }
+        }
+        if named {
+            doc.folder = Some(folder.clone());
+        }
+    });
 }
 
 /// Write a copy of the session (and any audio it needs) without touching the open document —
