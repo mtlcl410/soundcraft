@@ -415,7 +415,6 @@ pub(crate) fn device_shares_stream_clock(device: &cpal::Device) -> bool {
 ///
 /// With `device_latency` (Core Audio, see [`coreaudio_device_latency`]) the time is the callback's
 /// host time less that latency; otherwise it is cpal's capture time.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn capture_clock(info: &cpal::InputCallbackInfo, device_latency: Option<Duration>, shared: bool) -> Option<f64> {
     let t = info.timestamp();
     shared.then(|| device_latency.map_or_else(|| clock_seconds(t.capture), |l| from_host_time(clock_seconds(t.callback), l, true)))
@@ -485,7 +484,6 @@ pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration>
 }
 
 /// Input latency of one callback: from when its first frame was captured to the callback.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn input_report(info: &cpal::InputCallbackInfo) -> Option<Duration> {
     let t = info.timestamp();
     t.callback.checked_duration_since(t.capture)
@@ -797,7 +795,6 @@ mod tests {
     /// the round trip of the callbacks, that clock would place the take 240 samples late; the
     /// callbacks place it there instead. Where one clock serves both streams it still decides.
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn streams_that_count_from_their_own_start_are_placed_by_the_callbacks() {
         let rate = 48_000.0;
         let t = Instant::now() + Duration::from_secs(1);
@@ -878,7 +875,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn input_latency_is_from_capture_to_the_callback() {
         // ASIO: capture = callback - the driver's input latency (283 frames at 48 kHz here).
         let info = InputCallbackInfo::new(InputStreamTimestamp { callback: at(2_000_000), capture: at(1_994_104) });

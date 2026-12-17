@@ -35,6 +35,11 @@ impl SoundApp {
         self.settle_take_tail();
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
+            // One round for both places: a second call would replace the first one's cues.
+            match looped {
+                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
+                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
+            }
             p.play(from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
@@ -96,7 +101,7 @@ impl SoundApp {
         self.edit_layout.follow_hold = false;
     }
 
-    fn start_recording(&mut self) {
+    pub(super) fn start_recording(&mut self) {
         // The input cannot arm the next takes while it still takes in the last punch's tail.
         self.settle_take_tail();
         let armed = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm);
@@ -133,6 +138,10 @@ impl SoundApp {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    // For want of an input: said until one opens (`input_back`).
+                    if self.recorder.is_none() {
+                        self.input_problem = Some(self.ui.status.clone());
+                    }
                     return;
                 }
             }
@@ -151,9 +160,13 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.record_heard_lag = 0;
         if already_playing {
-            // Punch in on the fly at the current playhead.
+            // Punch in on the fly at the current playhead. The player hears it one output
+            // latency later: MIDI played from the press on is heard from that much before it.
             self.record_start = self.position();
+            let rate = self.engine.session().sample_rate.hz();
+            self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
             self.plan_recording(takes, None);
             return;
@@ -402,8 +415,9 @@ impl SoundApp {
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
+        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
         let (midi_range, midi_kind) =
-            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
+            super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
@@ -531,37 +545,46 @@ impl SoundApp {
         }
     }
 
+    /// A `ResetSession` request: the replaced document's take, capture, gesture and meter state go
+    /// with it, and the player stops where the new document's transport stands.
+    fn reset_session_transport(&mut self) {
+        // Nothing of the old document's take is placed in the new one.
+        self.take_plan = None;
+        // The take belongs to the document it was recorded in, which is gone: the
+        // commands that replace it finish the take first (`ask_to_save`).
+        self.take_tail = None;
+        if let Some(p) = &self.player {
+            p.stop();
+            p.set_recording(false);
+            p.set_speed(1.0);
+            p.locate(self.engine.transport.position);
+        }
+        self.sim = None;
+        // The old capture belongs to the replaced document, never to the new one. The
+        // input stream stays open: reopened now it would open after the output and,
+        // where callbacks run in open order, monitor a device cycle late (see
+        // `open_audio_devices`).
+        match &mut self.recorder {
+            Some(r) => drop(r.finish()),
+            None => self.recorder_failed = false,
+        }
+        self.punch = None;
+        self.gesture = None;
+        self.touched.clear();
+        self.touched_sends.clear();
+        self.last_write_at = i64::MIN;
+        self.edit_layout.follow_hold = false;
+        self.meters.clear();
+        self.main_meter = MeterDisplay::default();
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
-                TransportRequest::ResetSession => {
-                    // Nothing of the old document's take is placed in the new one.
-                    self.take_plan = None;
-                    // The take belongs to the document it was recorded in, which is gone: the
-                    // commands that replace it finish the take first (`ask_to_save`).
-                    self.take_tail = None;
-                    if let Some(p) = &self.player {
-                        p.stop();
-                        p.set_recording(false);
-                        p.set_speed(1.0);
-                        p.locate(self.engine.transport.position);
-                    }
-                    self.sim = None;
-                    // The old capture belongs to the replaced document, never to the new one.
-                    self.recorder = None;
-                    self.recorder_failed = false;
-                    self.punch = None;
-                    self.gesture = None;
-                    self.touched.clear();
-                    self.touched_sends.clear();
-                    self.last_write_at = i64::MIN;
-                    self.edit_layout.follow_hold = false;
-                    self.meters.clear();
-                    self.main_meter = MeterDisplay::default();
-                }
+                TransportRequest::ResetSession => self.reset_session_transport(),
                 TransportRequest::Play => {
                     if !self.is_playing() {
                         self.play_from_selection();
@@ -576,6 +599,7 @@ impl SoundApp {
                         self.settle_take_tail();
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
+                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {
@@ -615,6 +639,11 @@ impl SoundApp {
                         // As for PlayFrom: a punch in its tail is finished before the jump.
                         self.settle_take_tail();
                         if let Some(p) = &self.player {
+                            // One round for both places, so the loop start keeps the destination's cue.
+                            match self.play_loop.filter(|looped| looped.start != at) {
+                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                            }
                             p.locate(at);
                         }
                         if let Some(sim) = &mut self.sim {
@@ -625,8 +654,11 @@ impl SoundApp {
                     self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
+                    // A range plays once and stops at its end; an insertion point plays on from
+                    // there, as Play does.
                     let sel = self.engine.session().edit.selection;
-                    self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
+                    let end = (!sel.is_empty()).then_some(sel.end);
+                    self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
@@ -658,7 +690,7 @@ impl SoundApp {
             let snap = &self.meter_snapshot;
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
-                feed_meter(d, m.peak, m.gain_reduction_db, dt);
+                feed_meter(d, m.peak, &m.peaks, m.gain_reduction_db, dt);
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -666,8 +698,7 @@ impl SoundApp {
                     }
                 }
             }
-            let main = snap.main.peak;
-            feed_meter(&mut self.main_meter, main, 0.0, dt);
+            feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
                 self.stop_play();
             }
@@ -687,9 +718,9 @@ impl SoundApp {
         }
         if !self.meters_live() {
             for d in self.meters.values_mut() {
-                feed_meter(d, [0.0, 0.0], 0.0, dt);
+                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
-            feed_meter(&mut self.main_meter, [0.0, 0.0], 0.0, dt);
+            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }
