@@ -752,6 +752,57 @@ mod tests {
         assert!((placed - 320).abs() <= 1, "placed {placed}, want 420 - 100");
     }
 
+    /// On a driver whose stream clock ticks in milliseconds and runs a little apart from the
+    /// sample clock (ASIO4ALL), a take after a count-off is still placed to the sample: the record
+    /// start is projected over the count-off by counting frames from a stamp taken as the count-off
+    /// starts, in the device cycle the take's capture was latched in, as the take's skip counts
+    /// them. Timed from a stamp taken after the count-off it was a millisecond (48 samples) off.
+    #[test]
+    fn a_take_after_a_count_off_is_placed_to_the_sample_on_a_millisecond_stream_clock() {
+        use std::time::Duration;
+        let ms = |x: f64| ((x * 1000.0) + 1e-9).floor() / 1000.0;
+        // The stream clock in callback `k` (256 frames at 48 kHz): ticks in ms, runs 300 ppm fast.
+        let clock = |k: u32| ms(100.0004 + f64::from(k) * 256.0 / 48_000.0 * 1.0003);
+        // Recording from stop (armed before the count-off), and Record pressed 100 callbacks into
+        // a Play count-off (armed with what is left of it).
+        for punch in [None, Some(100u32)] {
+            let (mut st, tx) = crate::tests::audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+            st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+            let countoff = crate::CountOff::at(&soundcraft_model::Session::default(), 48_000, 1);
+            let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+            let mut r = recorder(&shared);
+            let t0 = Instant::now();
+            let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+            let mut arm = |st: &mut crate::callback::AudioState, k: u32| {
+                // As `start_recording`: the input is armed to skip the rest of the count-off, then
+                // the pass begins. Its first armed frame is captured in the device cycle of
+                // callback `k`, 2 ms (the input latency) before it, on the same clock reading.
+                let left = if punch.is_some() { st.shared.countoff_left.load(Ordering::Relaxed) } else { countoff.length() };
+                r.arm_after(Vec::new(), ONE_FILE, usize::try_from(left).unwrap()).unwrap();
+                shared.latch_first_capture(at(k) - Duration::from_micros(2_000), Some(clock(k) - 0.002), true);
+                st.shared.heard.begin_record();
+                tx.send(crate::Cmd::Recording(true, 0)).unwrap();
+            };
+            if punch.is_none() {
+                arm(&mut st, 0);
+            }
+            tx.send(crate::Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(countoff) }).unwrap();
+            for k in 0..400 {
+                if punch == Some(k) {
+                    arm(&mut st, k);
+                }
+                st.callback_at = Some(at(k));
+                st.playback_clock = Some(clock(k) + 0.006_75);
+                st.fill(&mut [0.0; 512], 2);
+            }
+            let (heard, _) = st.shared.heard.take_start_heard(48_000.0, 48_000.0, None, None).unwrap();
+            let captured = r.first_capture().unwrap();
+            let _ = r.finish();
+            let placed = crate::latency::placement_offset(heard, captured, 48_000.0, Some(Duration::from_micros(8_750)));
+            assert_eq!(placed, 420, "{punch:?}: heard 8.75 ms after the take's first sample was captured");
+        }
+    }
+
     /// A take whose first sample was latched before the input reported its latency gets no
     /// capture moment, even once a later callback reports one: the latched moment lacks it.
     #[test]

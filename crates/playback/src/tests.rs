@@ -451,7 +451,7 @@ fn recording_from(
 }
 
 /// A record pass from stop with a count-off is timed from where the transport starts, when the
-/// count-off ends, not from its first click: the stamps wait for the first frame after it.
+/// count-off ends, not from its first click: the count-off's frames come before the start point.
 #[test]
 fn a_counted_off_pass_is_heard_from_its_start_when_the_count_off_ends() {
     use std::time::{Duration, Instant};
