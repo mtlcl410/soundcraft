@@ -717,6 +717,41 @@ mod tests {
         assert!(moment.clock.is_some_and(|c| (c - 10.5).abs() < 1e-6), "{moment:?}");
     }
 
+    /// A pulse take recorded after a 1-bar count-off, on a device whose input captures 420
+    /// samples before the record start is heard, with a record offset of 100: the take is placed
+    /// by the device timing less the record offset (320), as without a count-off, not by the record
+    /// offset alone (a count-off early stamp is a second or more off and would be thrown away).
+    #[test]
+    fn a_take_after_a_count_off_is_placed_by_the_device_timing_and_the_record_offset() {
+        use std::time::Duration;
+        let (mut st, tx) = crate::tests::audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+        let countoff = crate::CountOff::at(&soundcraft_model::Session::default(), 48_000, 1);
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        // `start_recording`: the input is armed with the count-off's length to skip, then the
+        // pass begins and the counted Play is sent.
+        r.arm_after(Vec::new(), ONE_FILE, usize::try_from(countoff.length()).unwrap()).unwrap();
+        st.shared.heard.begin_record();
+        tx.send(crate::Cmd::Recording(true, 0)).unwrap();
+        tx.send(crate::Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(countoff) }).unwrap();
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+        // The first armed input frame: 2.25 ms before the first output callback.
+        shared.latch_first_capture(t0 - Duration::from_micros(2_000), None, true);
+        for k in 0..400 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        let (heard, _) = st.shared.heard.take_start_heard(48_000.0, 48_000.0, None, None).unwrap();
+        let captured = r.first_capture().unwrap();
+        let _ = r.finish();
+        let record_offset = 100;
+        let placed = crate::latency::placement_offset(heard, captured, 48_000.0, None) - record_offset;
+        // Heard 8.75 ms (420 samples) after the take's first sample was captured.
+        assert!((placed - 320).abs() <= 1, "placed {placed}, want 420 - 100");
+    }
+
     /// A take whose first sample was latched before the input reported its latency gets no
     /// capture moment, even once a later callback reports one: the latched moment lacks it.
     #[test]
