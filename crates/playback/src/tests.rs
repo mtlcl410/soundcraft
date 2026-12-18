@@ -3011,3 +3011,52 @@ fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
     let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
     assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
 }
+
+/// A punch pass: the take records from the pass start, its punches switch recording on later. The
+/// take is timed by the stamp latched as the pass began, on the callbacks that also captured its
+/// first sample, not by one latched at a punch: a callback whose times are off by part of a buffer
+/// (here 64 samples late, as some drivers' are) would move every clip of the pass by as much.
+#[test]
+fn a_punch_pass_is_timed_from_its_start_not_from_its_punches() {
+    use std::time::{Duration, Instant};
+    let rate = 48_000.0;
+    let t0 = Instant::now();
+    // 256 frames a callback; callback 430 (the punch, 110 080 samples in) is stamped 64 samples late.
+    let late = |k: u32| if k == 430 { 64.0 / rate } else { 0.0 };
+    let at = |k: u32| t0 + Duration::from_secs_f64(f64::from(k) * 256.0 / rate + late(k));
+    let clock = |k: u32| 100.0 + f64::from(k) * 256.0 / rate + late(k);
+    let run = |in_pass: bool| {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 240_000]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_millis(5)));
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        if in_pass {
+            // `Player::begin_record_pass` as the pass starts with the transport.
+            st.shared.heard.begin_record();
+            tx.send(Cmd::RecordPass).unwrap();
+        }
+        for k in 0..430 {
+            (st.callback_at, st.playback_clock) = (Some(at(k)), Some(clock(k)));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // The punch in at sample 110 080, which is not where any earlier buffer starts.
+        if in_pass {
+            tx.send(Cmd::PunchIn).unwrap();
+        } else {
+            st.shared.heard.begin_record();
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+        }
+        for k in 430..440 {
+            (st.callback_at, st.playback_clock) = (Some(at(k)), Some(clock(k)));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        st.shared.heard.take_start_heard(0.0, rate, None, None).unwrap().0
+    };
+    // (the stream clock says when a buffer is heard; the callback's time needs the output latency)
+    let off = |got: Option<f64>| ((got.unwrap() - 100.0) * rate).round() as i64;
+    let heard = run(true);
+    assert_eq!(off(heard.clock), 0, "the pass start is heard where it was played");
+    let want = t0 + Duration::from_millis(5);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?}");
+    // Timed from the punch instead, the take would be placed 64 samples off.
+    assert_eq!(off(run(false).clock), 64, "a stamp latched at the punch carries that callback's error");
+}

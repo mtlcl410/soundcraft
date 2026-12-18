@@ -339,35 +339,9 @@ impl AudioState {
                     }
                     self.forget_meters();
                 }
-                Cmd::Recording(r, pass) => {
-                    self.recording = r;
-                    // Only the pass `MidiOnlyPass` announced is MIDI only.
-                    self.midi_only = r && std::mem::take(&mut self.next_midi_only);
-                    // The heard moment of the record start is latched as the pass begins: once
-                    // the loop has gone round, the record start is heard again in later rounds.
-                    self.record_begun = r.then(|| self.shared.heard.latest_record());
-                    // Rounds a pass that ends here owes the take (rendered, not heard yet), and
-                    // how far its take reached, are still settled by the capture that ends it
-                    // (`fill` kept them). A pass begun while the transport runs may have written
-                    // to the take before this command was read: it keeps how far that reached.
-                    if r {
-                        self.midi_wraps = 0;
-                    } else {
-                        self.midi_reach = Samples::MIN;
-                    }
-                    self.midi_stopped = None;
-                    // The pass has begun here: its start is no longer waited for.
-                    if r && let Some(feed) = &self.midi {
-                        self.midi_started = self.playing && feed.begin_pending();
-                        feed.pass_begun();
-                    }
-                    // The UI thread waits for this pass before it builds the clips. It is told
-                    // once the callback has also taken what arrived since it last looked at the
-                    // MIDI queue (see `fill`).
-                    if !r && pass != 0 {
-                        self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
-                    }
-                }
+                Cmd::RecordPass => self.record_begun = Some(self.shared.heard.latest_record()),
+                Cmd::Recording(r, pass) => self.set_recording(r, pass, true),
+                Cmd::PunchIn => self.set_recording(true, 0, false),
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -797,6 +771,41 @@ impl AudioState {
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
             self.unsent.reset_levels();
+        }
+    }
+
+    /// Recording on or off (`Cmd::Recording`; `Cmd::PunchIn` with `stamp` false). Switching it off
+    /// carries the number of the pass that ends (0: nobody waits for it).
+    fn set_recording(&mut self, r: bool, pass: u64, stamp: bool) {
+        self.recording = r;
+        // Only the pass `MidiOnlyPass` announced is MIDI only.
+        self.midi_only = r && std::mem::take(&mut self.next_midi_only);
+        // The heard moment of the record start is latched as the pass begins: once
+        // the loop has gone round, the record start is heard again in later rounds.
+        // A punch in a pass begun by `RecordPass` keeps the stamp that pass latched.
+        if stamp {
+            self.record_begun = r.then(|| self.shared.heard.latest_record());
+        }
+        // Rounds a pass that ends here owes the take (rendered, not heard yet), and
+        // how far its take reached, are still settled by the capture that ends it
+        // (`fill` kept them). A pass begun while the transport runs may have written
+        // to the take before this command was read: it keeps how far that reached.
+        if r {
+            self.midi_wraps = 0;
+        } else {
+            self.midi_reach = Samples::MIN;
+        }
+        self.midi_stopped = None;
+        // The pass has begun here: its start is no longer waited for.
+        if r && let Some(feed) = &self.midi {
+            self.midi_started = self.playing && feed.begin_pending();
+            feed.pass_begun();
+        }
+        // The UI thread waits for this pass before it builds the clips. It is told
+        // once the callback has also taken what arrived since it last looked at the
+        // MIDI queue (see `fill`).
+        if !r && pass != 0 {
+            self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
         }
     }
 

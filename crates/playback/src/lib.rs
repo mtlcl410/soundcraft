@@ -137,6 +137,12 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// A record pass begins whose take records before its tracks switch to their input (a punch
+    /// pass: the take records from the pass start, its punches switch recording on later): the
+    /// next fill that plays latches the pass's record stamp, as `Recording(true, _)` does.
+    RecordPass,
+    /// Recording on within the pass [`Cmd::RecordPass`] began: its stamp is kept.
+    PunchIn,
     /// The next `Recording(true, _)` starts a MIDI-only pass ([`Player::set_recording_midi_only`]).
     MidiOnlyPass,
     Play {
@@ -647,6 +653,21 @@ impl Player {
             self.shared.heard.begin_record();
         }
         let _ = self.tx.send(Cmd::Recording(on, 0));
+    }
+
+    /// Begin a record pass whose take records from here on while its tracks keep playing: the
+    /// first sample heard from here on times the take (see [`Player::take_start_heard`]), as it
+    /// would when recording started here. Its punches switch recording on with
+    /// [`Player::punch_in`], which keeps that timing: the take's first sample was captured as the
+    /// pass began, so a moment latched at a punch, on a later callback, would not time it.
+    pub fn begin_record_pass(&self) {
+        self.shared.heard.begin_record();
+        let _ = self.tx.send(Cmd::RecordPass);
+    }
+
+    /// Switch recording on in the pass [`Player::begin_record_pass`] began, keeping its timing.
+    pub fn punch_in(&self) {
+        let _ = self.tx.send(Cmd::PunchIn);
     }
 
     /// Switch recording on for a pass that records MIDI only: the record-enabled audio tracks are
