@@ -6793,6 +6793,7 @@ dependencies = [
  "midir",
  "serde",
  "serde_json",
+ "soundcraft-au-host",
  "soundcraft-clap-host",
  "soundcraft-dsp",
  "soundcraft-mix",

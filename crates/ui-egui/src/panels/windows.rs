@@ -780,8 +780,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// `{system?, output?, input?, sample_rate?, buffer_size?}` (a `null` value means "default") sets
 /// the choice and reopens the devices; `record_offset?` (whole samples within ±96000) sets the
 /// record offset without reopening them. Always returns the choice, the open device (with the
-/// driver's `buffer_range`, null when it reports none, and `buffer_running`, the size the stream
-/// reports it runs at), a `buffer_note` when the device does not run at the chosen buffer size,
+/// driver's `buffer_range`, null when it reports none, `buffer_running`, the size the stream
+/// reports it runs at, and the names the interface gives its output and input channels, Core Audio
+/// only, empty elsewhere), a `buffer_note` when the device does not run at the chosen buffer size,
 /// the `latency` the backend reports for the output and input (`{samples, ms}` each; null when
 /// nothing was reported, the report was zero, or the stream was lost) and the `record_offset`.
 pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -816,7 +817,11 @@ pub fn audio_device_command(app: &mut SoundApp, p: &serde_json::Value) -> Result
     }
     let device = app.player.as_ref().map(|pl| {
         let range = pl.device_buffer_range.map(|(min, max)| json!({"min": min, "max": max}));
-        json!({"name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer, "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent})
+        json!({
+            "name": pl.device_name, "sample_rate": pl.device_rate, "channels": pl.device_channels, "buffer_size": pl.device_buffer,
+            "buffer_range": range, "buffer_running": pl.device_buffer_running, "silent": pl.silent,
+            "output_channel_names": pl.device_channel_names, "input_channel_names": app.available_input_channel_names(),
+        })
     });
     if let Some(offset) = record_offset {
         app.ui.record_offset = offset;
@@ -1012,6 +1017,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
 fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     use soundcraft_model::ChannelFormat;
     let paths = app.engine.session().outputs.clone();
+    let names = app.player.as_ref().map(|player| player.device_channel_names.clone()).unwrap_or_default();
     let (new_output, default) = ui
         .horizontal(|ui| {
             let new_output = ui.button(crate::localization::text("New Output")).clicked();
@@ -1087,10 +1093,19 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 let mut first = usize::from(path.first_channel) + 1;
                 let max_first = if channels == 0 { 1024 } else { channels.saturating_sub(format.channels()).saturating_add(1) };
                 let upper = max_first.max(first);
-                let channel = crate::widgets::named_text_field(
-                    ui.add(egui::DragValue::new(&mut first).range(1..=upper).update_while_editing(false)),
-                    &crate::localized_format!("First channel: {name}", name = path.name),
-                );
+                let channel = ui
+                    .horizontal(|ui| {
+                        let channel = crate::widgets::named_text_field(
+                            ui.add(egui::DragValue::new(&mut first).range(1..=upper).update_while_editing(false)),
+                            &crate::localized_format!("First channel: {name}", name = path.name),
+                        );
+                        // The interface's own name for the path's channels, when it gives one.
+                        if let Some(name) = crate::mix_window::channel_span(&names, first.saturating_sub(1), format.channels()) {
+                            ui.label(egui::RichText::new(name).small());
+                        }
+                        channel
+                    })
+                    .inner;
                 if (channel.changed() || (index != 0 && format != path.format)) && first > 0 {
                     let mut args = json!({"action": "set_output", "name": row_name, "first_channel": first - 1});
                     if index != 0 {
