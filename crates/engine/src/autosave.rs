@@ -875,6 +875,7 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
+            placement_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };

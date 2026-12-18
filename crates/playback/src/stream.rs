@@ -148,9 +148,10 @@ pub(crate) fn open_device(
     found: Option<&cpal::Device>,
 ) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
     use cpal::traits::DeviceTrait;
+    let host = devices::host(cfg);
     let device = match found {
         Some(d) => d.clone(),
-        None => devices::device(&devices::host(cfg), cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
+        None => devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
     };
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate, all channels on Core Audio at the rate

@@ -40,7 +40,7 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -300,8 +300,9 @@ impl Player {
         let open_input = |d: &cpal::Device| {
             record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
-        let (player, input) =
-            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, &StateGenerations::new(), cfg, d));
+        let (player, input) = devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| {
+            Player::with_device(session, &StateGenerations::new(), cfg, d)
+        });
         let input = input.filter(|_| {
             let kept = input_survives_output_open(host.id().name(), player.output_retried);
             if !kept {

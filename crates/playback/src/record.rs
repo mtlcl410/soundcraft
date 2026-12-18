@@ -333,7 +333,7 @@ impl Recorder {
     /// (see `devices::open_in_order`).
     #[cfg(not(target_os = "freebsd"))]
     pub(crate) fn open_on(audio: &crate::AudioConfig, found: Option<&cpal::Device>) -> Result<Recorder, String> {
-        use cpal::traits::{DeviceTrait, StreamTrait};
+        use cpal::traits::StreamTrait;
         let device = match found {
             Some(d) => d.clone(),
             None => input_device(audio)?,
@@ -1032,15 +1032,6 @@ impl InputRing {
             while s.data.len() > self.cap {
                 s.data.pop_front();
             }
-        }
-    }
-
-    /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
-    /// of up to half a second of stale frames. Skipped if the input callback holds the lock.
-    pub fn clear(&self) {
-        if let Ok(mut s) = self.state.try_lock() {
-            s.data.clear();
-            s.phase = 0.0;
         }
     }
 
