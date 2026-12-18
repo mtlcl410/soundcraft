@@ -186,6 +186,12 @@ impl SoundApp {
             self.lost_shown = 0;
             self.record_start = from;
             self.punch = None;
+            // The take's first sample is captured now: the output stamps the pass here too, so
+            // the two moments that place the take come from the same callbacks. A stamp taken
+            // at a punch, seconds later, would carry that callback's timing error into every clip.
+            if let Some(p) = &self.player {
+                p.begin_record_pass();
+            }
             self.plan_recording(takes, None);
         }
     }
@@ -619,8 +625,9 @@ impl SoundApp {
     /// and the punch starts here. Nothing is armed again.
     fn punch_in(&mut self) {
         self.begin_midi_take();
+        // The pass keeps the stamp it took as it began (`begin_punch_pass`).
         if let Some(p) = &self.player {
-            p.set_recording(true);
+            p.punch_in();
         }
         self.engine.transport.recording = true;
         let at = self.position();
@@ -1700,6 +1707,33 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "one Undo removes every punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Every clip of a punch pass points into the pass's file by the same placement offset, at
+    /// punches that fall between buffers too: its offset in the file less its start is that offset
+    /// (here the record offset alone, no device timing it), whatever the record offset is.
+    #[test]
+    fn a_punch_pass_places_every_punch_by_the_placement_offset() {
+        for record_offset in [0, -664] {
+            let (mut app, track, take) = punch_pass_playing(&format!("punch-pass-offset{record_offset}"));
+            app.ui.record_offset = record_offset;
+            for p in [Range::new(48_123, 96_789), Range::new(120_001, 150_777)] {
+                record_at(&mut app, p.start);
+                record_at(&mut app, p.end);
+            }
+            record_at(&mut app, 200_017);
+            app.engine.transport.position = 230_000;
+            app.stop_play();
+            while app.poll_take_tail().is_some() {
+                app.advance_test_clock(std::time::Duration::from_millis(100));
+            }
+            let clips = app.engine.session().track(track).unwrap().clips().to_vec();
+            assert_eq!(clips.len(), 3, "{record_offset}");
+            for c in &clips {
+                assert_eq!(c.source_offset() - c.start, -record_offset, "{} with record offset {record_offset}", c.name);
+            }
+            let _ = std::fs::remove_file(&take);
+        }
     }
 
     /// Stopping while punched in ends the last punch at the stop; a pass played through without a
