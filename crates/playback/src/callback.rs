@@ -175,6 +175,9 @@ pub(crate) struct AudioState {
     record_begun: Option<u64>,
     /// That record stamp, until the UI's lock lets it be published.
     pending_record: Option<(u64, super::latency::Heard)>,
+    /// The rendered frames waiting in `pending` are the count-off's: the transport stands at
+    /// `pos` while they are heard, so they tell nothing about when a session sample is heard.
+    pending_counted: bool,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
     /// holds may be older than the device period, so the first callback that reads it again keeps
@@ -296,6 +299,7 @@ impl AudioState {
             pass_started: false,
             pending_pass: None,
             record_begun: None,
+            pending_counted: false,
             pending_record: None,
             input: None,
             input_unread: false,
@@ -765,6 +769,7 @@ impl AudioState {
             let left = c.length().saturating_sub(elapsed).max(1);
             n = n.min(usize::try_from(left).unwrap_or(BLOCK));
             self.render_block(n, Some((c, elapsed)));
+            self.pending_counted = true;
             let elapsed = elapsed.saturating_add(n as i64);
             self.countoff = (elapsed < c.length()).then_some((c, elapsed));
             self.publish_countoff();
@@ -806,6 +811,7 @@ impl AudioState {
             return;
         }
         self.render_block(n, None);
+        self.pending_counted = false;
         if self.playing {
             self.pos += n as i64;
             self.shared.position.store(self.pos, Ordering::Relaxed);
@@ -866,7 +872,13 @@ impl AudioState {
     /// output latency the stream reports, plus where in the device buffer this fill starts; and
     /// the same on the stream clock where the output has one (see
     /// [`super::latency::playback_clock`]).
+    ///
+    /// Not while the next frame out is the count-off's: the pass and record stamps wait for the
+    /// first frame after it, the start point, where the take and the transport start.
     fn stamp_heard(&mut self, speed: f64) {
+        if self.counting_heard() {
+            return;
+        }
         let pass_started = std::mem::take(&mut self.pass_started);
         let Some(heard) = self.next_heard(speed) else { return };
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
@@ -876,9 +888,18 @@ impl AudioState {
         self.shared.heard.record_begun(&mut self.pending_record);
     }
 
+    /// Whether the next output frame is still the count-off's: it is running, or the device has
+    /// not played all it rendered yet.
+    fn counting_heard(&self) -> bool {
+        self.countoff.is_some() || (self.pending_counted && self.read < self.pending_len as f64)
+    }
+
     /// When the next output frame of this fill is heard, and which session sample it is (see
-    /// `stamp_heard`); `None` while stopped or untimed.
+    /// `stamp_heard`); `None` while stopped or untimed, or during a count-off.
     fn next_heard(&self, speed: f64) -> Option<super::latency::Heard> {
+        if self.counting_heard() {
+            return None;
+        }
         let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
         // Without a report yet the stamp is the callback's time alone, and says so: a take it
