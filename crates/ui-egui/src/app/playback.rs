@@ -164,10 +164,11 @@ impl SoundApp {
             self.ensure_input();
         }
         let layout = self.pass_layout();
+        let span = self.take_span(&layout);
         let takes = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
-            match self.arm_recorder(layout.kept()) {
+            match self.arm_recorder(span) {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
@@ -217,10 +218,27 @@ impl SoundApp {
                     p.set_punch(self.punch);
                 }
                 self.start_play(from, end, None);
-                // The take files start at the punch-in: the recorder keeps nothing before it.
-                self.plan_recording(takes, punch.map_or(from, |p| p.start), None);
+                // The take files start where their span does: at the punch-in, less a positive
+                // record offset. The recorder keeps nothing before it.
+                self.plan_recording(takes, from + span.map_or(0, |(skip, _)| skip), None);
             }
         }
+    }
+
+    /// The part of a pass laid out as `layout` its audio takes keep ([`PassLayout::kept`]), in
+    /// session frames from the start of playback, widened for where the take is placed: the
+    /// input's frame `k` was captured as the timeline played `k` less the take's placement offset,
+    /// which is known only once the take ends. That offset is under a second of device timing
+    /// (`placement_offset` trusts no more) less the record offset. So the span starts earlier by a
+    /// positive record offset, which places the take later, and runs on by a second and a negative
+    /// record offset; once the offset is known the take's files are cut back to end where its clip
+    /// does (`takes_cut_to_their_clips`). With no offset the files hold the punch range alone.
+    fn take_span(&self, layout: &PassLayout) -> Option<(Samples, Option<Samples>)> {
+        let (from, len) = layout.kept()?;
+        let record_offset = self.ui.record_offset;
+        let lead = record_offset.clamp(0, from);
+        let after = i64::from(self.engine.session().sample_rate.hz()).saturating_add(record_offset.min(0).saturating_neg());
+        Some((from - lead, len.map(|len| len.saturating_add(lead).saturating_add(after))))
     }
 
     /// How a pass started now runs, from the transport and the selection.
@@ -457,6 +475,7 @@ impl SoundApp {
         // timeline, so the offset found there holds for the file's start at `plan.start` too.
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(self.record_start, looped, record_offset);
+        let takes = self.takes_cut_to_their_clips(&plan, stopped_at, takes);
         // A punch keeps no audio past where the transport stopped. The input starts taking in
         // before playback does, so a take holds a little more than was played: going by its
         // length alone, it would run past the stop. Stopped before the punch-in, the pass
@@ -500,6 +519,45 @@ impl SoundApp {
             log::warn!("recording: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
+    }
+
+    /// The files of a punch's `takes`, cut back to end where their clips will (at the punch-out, or
+    /// at `stopped_at` before it) now that the placement offset is known: the recorder kept more of
+    /// the input than the punch (`take_span`). Takes recorded without a punch, a loop pass, and a
+    /// take that places nothing are left as they are; a file that cannot be cut keeps all it holds,
+    /// and its clip is still trimmed to the punch.
+    fn takes_cut_to_their_clips(
+        &self,
+        plan: &soundcraft_engine::io::Recording,
+        stopped_at: Samples,
+        takes: Vec<(TrackId, std::path::PathBuf)>,
+    ) -> Vec<(TrackId, std::path::PathBuf)> {
+        let Some(punch) = plan.punch.filter(|_| plan.pass.is_none() && plan.rate > 0) else { return takes };
+        // Session samples from the take's first frame, which is placed at `start - placement_offset`.
+        let kept = punch.end.min(stopped_at).saturating_sub(plan.start.saturating_sub(plan.placement_offset));
+        let Ok(kept) = u64::try_from(kept) else { return takes };
+        if kept == 0 {
+            return takes;
+        }
+        let session = u64::from(self.engine.session().sample_rate.hz().max(1));
+        let frames = u64::try_from((u128::from(kept) * u128::from(plan.rate)).div_ceil(u128::from(session))).unwrap_or(u64::MAX);
+        let mut tracks: Vec<(TrackId, Vec<std::path::PathBuf>)> = Vec::new();
+        for (track, path) in takes {
+            match tracks.iter_mut().find(|(t, _)| *t == track) {
+                Some((_, files)) => files.push(path),
+                None => tracks.push((track, vec![path])),
+            }
+        }
+        let mut out = Vec::new();
+        for (track, mut files) in tracks {
+            let channels = plan.takes.iter().find(|t| t.track == track).map_or(1, |t| t.channels);
+            match soundcraft_playback::record::keep_take_frames(&files, channels, plan.rate, frames) {
+                Ok(left) => files.truncate(left),
+                Err(err) => log::warn!("recording: the take is kept whole: {err}"),
+            }
+            out.extend(files.into_iter().map(|path| (track, path)));
+        }
+        out
     }
 
     /// While playing, record volume automation from fader positions for tracks in Write mode, and
@@ -1302,6 +1360,94 @@ mod tests {
         let w = take_window(48_000, Some(96_000), 44_100, 48_000);
         assert_eq!((w.from, w.len), (44_100, Some(88_200)));
         assert_eq!(take_window(48_000, None, 48_000, 48_000), soundcraft_playback::record::Window { from: 48_000, len: None });
+    }
+
+    /// What the recorder writes for a pass laid out as `layout` that the devices and the record
+    /// offset place `offset` samples early: the take's input frame `k` was captured as the
+    /// timeline played `from - offset + k`, and holds that position as its value. The input runs
+    /// from the pass's start to `input_end` on the timeline (the stop and the punch's tail).
+    fn take_as_recorded(app: &SoundApp, layout: &PassLayout, offset: Samples, input_end: Samples, name: &str) -> std::path::PathBuf {
+        let PassLayout::Line { from, .. } = *layout else { panic!("a pass in a line") };
+        let (skip, len) = app.take_span(layout).unwrap_or((0, None));
+        let captured = |k: Samples| from - offset + k;
+        let last = input_end - captured(0);
+        let end = len.map_or(last, |len| (skip + len).min(last));
+        let frames: Vec<f32> = (skip..end).map(|k| captured(k) as f32).collect();
+        let path = std::env::temp_dir().join(format!("soundcraft-{name}-{}.wav", std::process::id()));
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, frames.len() as u64).unwrap();
+        bytes.extend(frames.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A punch with pre- and post-roll keeps its window of the input, but the input reaches the
+    /// take `offset` samples late or early, as the devices and the record offset place it: the
+    /// recorded clip still covers exactly the punch, holds what was played there, and its file ends
+    /// where the clip does. So does a pass from an insertion point stopped by hand. With no offset
+    /// the file is the clip.
+    #[test]
+    fn a_take_shifted_by_its_placement_offset_covers_exactly_its_punch() {
+        use soundcraft_playback::midi::MidiInputs;
+        // (punch-in, punch-out or none for an insertion point, where the transport stops)
+        let passes: [(Samples, Option<Samples>, Samples); 3] =
+            [(192_000, Some(288_000), 336_000), (192_000, None, 288_000), (192_000, Some(288_000), 260_000)];
+        for record_offset in [0, -664, 664, -2_048] {
+            for (n, (punch_in, punch_out, stop)) in passes.into_iter().enumerate() {
+                let what = format!("record offset {record_offset}, pass {n}");
+                let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                app.run("track.new", json!({"name": "Mic", "format": "mono"})).unwrap();
+                app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+                let (mic, keys) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+                app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+                app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+                let base = take_file(&format!("window-offset-base-{n}"), 480_000);
+                record_pass(&mut app, mic, &base, &[], 480_000);
+                app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+                app.engine.session_mut().edit.pre_roll = 48_000;
+                app.engine.session_mut().edit.post_roll = 48_000;
+                app.ui.record_offset = record_offset;
+                app.advance_test_clock(std::time::Duration::ZERO);
+                app.run("edit.select", json!({"start": punch_in, "end": punch_out.unwrap_or(punch_in)})).unwrap();
+                let layout = app.pass_layout();
+                app.run("transport.record", json!({})).unwrap();
+                app.handle_transport(0.0);
+                assert!(app.engine.transport.recording, "{what}");
+                // Without devices the record offset alone places the take (see `placement_offset`).
+                let offset = -record_offset;
+                let tail = record_offset.min(0).abs();
+                let take = take_as_recorded(&app, &layout, offset, stop + tail, &format!("window-offset-take-{n}"));
+                if let Some(plan) = &mut app.take_plan {
+                    plan.rate = 48_000;
+                    plan.takes.push(soundcraft_engine::io::Take { track: mic, path: take.clone(), channels: 1 });
+                }
+                let now = app.engine.transport.position;
+                app.handle_transport((stop - now) as f32 / 48_000.0);
+                app.run("transport.stop", json!({})).unwrap();
+                app.handle_transport(0.0);
+                app.advance_test_clock(std::time::Duration::from_secs(1));
+                assert_eq!(app.poll_take_tail(), None, "{what}");
+                assert!(app.take_plan.is_none(), "{what}: the take is placed");
+                let end = punch_out.unwrap_or(Samples::MAX).min(stop);
+                let s = app.engine.session();
+                let clips: Vec<_> = s.track(mic).unwrap().clips().iter().map(|c| (c.start, c.end(), c.content.clone())).collect();
+                let new = clips.iter().find(|c| c.0 >= punch_in - 1_000 && c.0 < end).unwrap_or_else(|| panic!("{what}: a new clip: {clips:?}"));
+                assert_eq!(new.0, punch_in, "{what}: the take starts at the punch-in: {clips:?}");
+                assert!(new.1.abs_diff(end) <= 1, "{what}: and ends at the punch-out or the stop: {clips:?}");
+                if punch_out.is_some_and(|out| out <= stop) {
+                    assert!(clips.iter().any(|c| c.0 == end && c.2 != new.2), "{what}: the material after the punch resumes there: {clips:?}");
+                }
+                let soundcraft_model::ClipContent::Audio { offset: at, .. } = new.2 else { panic!("{what}: an audio clip") };
+                let held = craft_audio::decode(&std::fs::read(&take).unwrap(), None).unwrap().1.channels.remove(0);
+                let at = usize::try_from(at).unwrap();
+                assert_eq!(held[at], punch_in as f32, "{what}: the clip plays what was played at the punch-in");
+                assert_eq!(held.len() - at, usize::try_from(new.1 - new.0).unwrap(), "{what}: the take file ends where its clip does");
+                if record_offset == 0 {
+                    assert_eq!(at, 0, "{what}: with no offset the file is the clip");
+                }
+                let _ = std::fs::remove_file(&base);
+                let _ = std::fs::remove_file(&take);
+            }
+        }
     }
 
     /// Stopped inside the pre-roll before the insertion point: nothing is recorded and no take

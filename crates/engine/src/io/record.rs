@@ -719,7 +719,14 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         let take = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
         write_take(&take, 1_000);
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
         assert!(!take.exists(), "the take of the deleted track is removed");
@@ -745,7 +752,14 @@ mod record_tests {
         let before = std::sync::Arc::new(e.session().clone());
         e.session_mut().sources.retain(|src| src.id != linked);
         e.push_undo("Clear", before);
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
         assert!(take.exists(), "the file a source in the undo history names stays");
@@ -818,7 +832,14 @@ mod record_tests {
             Some(&named.to_string_lossy()),
             FileFormat::Wav,
         );
-        let plan = Recording { start: 0, pass: None, punch: None, placement_offset: 0, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+        };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
         let stayed = take.exists();
@@ -1049,7 +1070,8 @@ mod record_tests {
         assert_eq!(heard, soundcraft_mix::render_range(decoded.session(), range, 1_024));
 
         e.execute("edit.undo", &json!({})).unwrap();
-        let plan = Recording { start: 1_000, pass: None, punch: Some(Range::new(5_000, 9_000)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan =
+            Recording { start: 1_000, pass: None, punch: Some(Range::new(5_000, 9_000)), placement_offset: 0, rate: 48_000, takes: Vec::new() };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
         assert!(last_take(&e).1, "a punched take plays from its file too");
         assert_eq!(passes(&e, vox), [vec![("Vox_01".into(), 5_000, 4_000, 4_000)]]);

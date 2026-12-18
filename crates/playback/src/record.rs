@@ -452,6 +452,45 @@ impl Recorder {
     }
 }
 
+/// Shorten a finished take to its first `frames` frames: `files` are its files in order, as the
+/// recorder wrote them at `rate` with `channels` channels. The file that holds the last frame kept
+/// is cut after it, and the files after that one are removed. Returns how many files are left. A
+/// file that is not as the recorder writes it is an error, and it and the files after it are left
+/// as they are.
+pub fn keep_take_frames(files: &[PathBuf], channels: usize, rate: u32, frames: u64) -> Result<usize, String> {
+    use std::io::Read;
+    let ch = u16::try_from(channels).map_err(|e| e.to_string())?;
+    let header = |n: u64| craft_audio::wav_float_header(rate, ch, n).map_err(|e| e.to_string());
+    let header_len = header(0)?.len();
+    let frame_bytes = 4 * u64::from(ch.max(1));
+    let mut left = frames;
+    for (n, path) in files.iter().enumerate() {
+        let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+        if left == 0 {
+            for later in &files[n..] {
+                std::fs::remove_file(later).map_err(|e| format!("{}: {e}", later.display()))?;
+            }
+            return Ok(n);
+        }
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(fail)?;
+        let held = file.metadata().map_err(fail)?.len().saturating_sub(header_len as u64) / frame_bytes;
+        let mut found = vec![0; header_len];
+        file.read_exact(&mut found).map_err(fail)?;
+        if found != header(held)? {
+            return Err(format!("{}: not a take file as recorded", path.display()));
+        }
+        if held > left {
+            file.set_len(header_len as u64 + left * frame_bytes).map_err(fail)?;
+            let cut = header(left)?;
+            file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(&cut)).map_err(fail)?;
+            left = 0;
+        } else {
+            left -= held;
+        }
+    }
+    Ok(files.len())
+}
+
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.finish();
@@ -841,6 +880,33 @@ mod tests {
         assert!(!dir.join("Late_01.wav").exists(), "its file is gone");
         assert_eq!(decode(&done[0].1), [input[1_000..1_500].to_vec()], "the punch keeps only its window");
         assert_eq!(decode(&done[1].1), [input[1_000..].to_vec()], "without a length, everything from the window on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_take_is_cut_to_the_frames_it_keeps() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, from: usize, n: usize| {
+            let path = dir.join(name);
+            let mut bytes = craft_audio::wav_float_header(48_000, 1, n as u64).unwrap();
+            bytes.extend((from..from + n).flat_map(|v| (v as f32).to_le_bytes()));
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let files = [file("Keep_01.wav", 0, 1_000), file("Keep_01-2.wav", 1_000, 1_000), file("Keep_01-3.wav", 2_000, 500)];
+        assert_eq!(keep_take_frames(&files, 1, 48_000, 1_250), Ok(2));
+        assert_eq!(decode(&files[0]), [(0..1_000).map(|v| v as f32).collect::<Vec<_>>()]);
+        assert_eq!(decode(&files[1]), [(1_000..1_250).map(|v| v as f32).collect::<Vec<_>>()], "cut after the last frame kept");
+        assert!(!files[2].exists(), "the file after it is gone");
+        assert_eq!(keep_take_frames(&files[..2], 1, 48_000, 5_000), Ok(2), "a take shorter than that stays whole");
+        assert_eq!(decode(&files[1]).concat().len(), 250);
+        // A file the recorder did not write that way is left alone.
+        let other = dir.join("Other.wav");
+        std::fs::write(&other, b"RIFF....WAVEnot a take").unwrap();
+        assert!(keep_take_frames(std::slice::from_ref(&other), 1, 48_000, 1).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"RIFF....WAVEnot a take");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
