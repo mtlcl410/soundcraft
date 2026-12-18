@@ -873,12 +873,10 @@ impl AudioState {
     /// the same on the stream clock where the output has one (see
     /// [`super::latency::playback_clock`]).
     ///
-    /// Not while the next frame out is the count-off's: the pass and record stamps wait for the
-    /// first frame after it, the start point, where the take and the transport start.
+    /// During a count-off the next frame out is a count-off frame: it is stamped as the timeline
+    /// position that many frames before the start point (see `next_heard`), so a record start is
+    /// projected over the count-off by counting frames, as the take's skip counts them.
     fn stamp_heard(&mut self, speed: f64) {
-        if self.counting_heard() {
-            return;
-        }
         let pass_started = std::mem::take(&mut self.pass_started);
         let Some(heard) = self.next_heard(speed) else { return };
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
@@ -888,18 +886,16 @@ impl AudioState {
         self.shared.heard.record_begun(&mut self.pending_record);
     }
 
-    /// Whether the next output frame is still the count-off's: it is running, or the device has
-    /// not played all it rendered yet.
-    fn counting_heard(&self) -> bool {
-        self.countoff.is_some() || (self.pending_counted && self.read < self.pending_len as f64)
-    }
-
     /// When the next output frame of this fill is heard, and which session sample it is (see
-    /// `stamp_heard`); `None` while stopped or untimed, or during a count-off.
+    /// `stamp_heard`); `None` while stopped or untimed.
+    ///
+    /// A count-off frame is the timeline position before the start point by the count-off frames
+    /// still to be heard (those not rendered yet, and those waiting in `pending`): the transport
+    /// starts on the frame after the last of them. Stamping the first frame heard after the
+    /// count-off instead would time the take by two moments taken seconds apart (the capture as
+    /// it was armed, the output after the count-off), each on its own callback's clock: on a
+    /// driver whose stream clock ticks in milliseconds that put takes a millisecond off.
     fn next_heard(&self, speed: f64) -> Option<super::latency::Heard> {
-        if self.counting_heard() {
-            return None;
-        }
         let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
         // Without a report yet the stamp is the callback's time alone, and says so: a take it
@@ -912,11 +908,15 @@ impl AudioState {
         // that block is used up at the loop end, the next one starts at the loop start
         // (`render_next`), so that is where the frame is.
         let unread = self.read - self.pending_len as f64;
+        // Count-off frames not rendered yet: the transport stands at `pos` until they are played.
+        let unrendered = self.countoff.map_or(0, |(c, elapsed)| c.length().saturating_sub(elapsed).max(0));
+        let counting = unrendered > 0 || (self.pending_counted && unread < 0.0);
         let sample = match self.looped {
-            Some(l) if unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
-            _ => self.pos as f64 + unread,
+            Some(l) if !counting && unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
+            _ => self.pos as f64 + unread - unrendered as f64,
         };
-        let round = self.looped.map(|l| l.len() as f64);
+        // A count-off stamp lies before the loop's first round: it is not one of its rounds.
+        let round = self.looped.filter(|_| !counting).map(|l| l.len() as f64);
         Some(super::latency::Heard { sample, when, speed, output_latency, round })
     }
 
