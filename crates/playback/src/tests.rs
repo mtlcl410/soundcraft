@@ -658,6 +658,26 @@ fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
     assert!(later.at > want + Duration::from_millis(100), "{later:?}");
 }
 
+/// A callback that starts where the loop wraps outputs the loop start first, so that is the
+/// sample its stamp names, not the loop end (#1737 review).
+#[test]
+fn a_callback_at_the_loop_end_stamps_the_loop_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
+    // 256 frames a callback at 48 kHz: four play the whole loop, the fifth starts at its start.
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, _) = st.shared.heard.heard_at(128.0, 48_000.0).unwrap();
+    let want = at(4) + Duration::from_micros(6_750) + Duration::from_secs_f64(128.0 / 48_000.0);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
+}
+
 #[test]
 fn the_output_callback_notes_when_the_play_start_and_later_samples_are_heard() {
     use std::time::{Duration, Instant};
@@ -1537,6 +1557,48 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
         assert!(out.iter().all(|x| x.abs() < 1e-6), "on again with a silent input: none of the old 0.5 replayed");
+    }
+}
+
+/// A monitor input that piled up before the output's first callback is trimmed by that callback
+/// to one buffer (plus the frame the reader interpolates toward), also where a callback renders
+/// in two blocks (1024 frames, 512 at a time); and it stays there (#1737: an Apply while
+/// monitoring kept 8 to 28 buffers of input in line).
+#[test]
+fn the_output_trims_a_monitor_backlog_to_one_buffer() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    for n in [64usize, 256, 1024] {
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().mixer.input_monitor = true;
+        s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+            heard: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let ring = record::InputRing::new(1, 48_000);
+        // What the input opened first brought in its periods (the output's buffer) before the
+        // output read.
+        for _ in 0..20_000 / n {
+            ring.push(&vec![0.25; n]);
+        }
+        ring.push(&vec![0.25; 20_000 % n]);
+        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+        let mut out = vec![0.0f32; 2 * n];
+        for k in 0..50 {
+            // The input runs first in each device cycle.
+            ring.push(&vec![0.25; n]);
+            st.fill(&mut out, 2);
+            assert_eq!((ring.depth(), ring.target()), (n + 1, n + 1), "{n}: callback {k}");
+        }
+        assert_eq!(ring.trimmed(false), 20_000 - 1, "{n}");
+        assert!(out.iter().any(|x| x.abs() > 0.1), "{n}: the input is heard");
     }
 }
 
@@ -3413,4 +3475,15 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+/// An input opened first asks for the rate the output opens at: on Core Audio with Device default
+/// chosen it opened at the device's rate, and the output opened next at the session's rate
+/// changed the device's rate under it (a reset as soon as the devices opened).
+#[test]
+fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    let cfg = AudioConfig { sample_rate: None, ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
+    let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
 }

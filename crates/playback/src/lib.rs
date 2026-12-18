@@ -206,6 +206,36 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// The output stream that runs is not the first one tried, or none runs: a build or start
+    /// failed first. On ASIO that failed build took the buffers of an input opened first (see
+    /// [`Player::with_input`]).
+    output_retried: bool,
+}
+
+/// Whether an input opened first under audio system `host` still captures once the output opened,
+/// `output_retried` saying whether an output build or start failed first. cpal 0.18's ASIO host
+/// runs both on one set of driver buffers: the output build takes the input's buffers to make
+/// them (`get_or_create_output_stream`), and when that build fails they are gone, so the input
+/// stream stays open but is never called again. Elsewhere each stream has its own.
+fn input_survives_output_open(host: &str, output_retried: bool) -> bool {
+    !(host == "ASIO" && output_retried)
+}
+
+#[test]
+fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
+    assert!(input_survives_output_open("ASIO", false));
+    assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
+    assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
+}
+
+/// The configuration an input opened first (see [`Player::with_input`]) asks for: `cfg` at the
+/// rate the output opens at first (`rates`: the chosen one, then the session's). With Device
+/// default chosen the input would open at the device's own rate, and on Core Audio an output
+/// opened next at the session's rate changes the device's rate under it, which invalidates the
+/// input stream as soon as it opened. Where the device offers no such input rate, the input still
+/// opens at its own (see `Recorder::open_on_device`).
+fn input_first_config(cfg: &AudioConfig, rates: &[u32]) -> AudioConfig {
+    AudioConfig { sample_rate: rates.first().copied().or(cfg.sample_rate), ..cfg.clone() }
 }
 
 impl Player {
@@ -223,7 +253,51 @@ impl Player {
     /// [`Player::with_config`] for a session whose plugin slots have state generations already
     /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
     pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg);
+        Player::with_device(session, gens, cfg, None)
+    }
+
+    /// Open the output `cfg` chooses as [`Player::with_config`] does and, where the audio system
+    /// calls a device's callbacks in the order its streams opened (ASIO, Core Audio) and the input
+    /// is the output's device, its input first, feeding the player: the output callback then
+    /// mixes the input of the same device cycle. Both devices are looked up before either opens,
+    /// because cpal's ASIO host lists no other driver while one is loaded (see
+    /// `devices::open_in_order`). Elsewhere, on two devices, or when the input does not open, the
+    /// player opens alone. On ASIO an input whose buffers a failed output build took is closed
+    /// again (see `input_survives_output_open`); it opens on the next record or monitor.
+    ///
+    /// On ASIO the driver is brought to the rate about to open before the input opens first, and
+    /// the devices are listed again: cpal's ASIO host keeps what a driver offered when it was
+    /// listed, and a driver can offer other channels and buffer sizes at another rate (see
+    /// `devices::open_in_order` and `stream::set_driver_rate`).
+    pub fn with_input(session: Arc<Session>, cfg: &AudioConfig) -> (Player, Option<record::Recorder>) {
+        let host = devices::host(cfg);
+        let find = |output| devices::device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output);
+        // The rates `stream::open_device` tries: the chosen one, then the session's.
+        let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
+        let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let first = input_first_config(cfg, &rates);
+        let open_input = |d: &cpal::Device| {
+            record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+        };
+        let (player, input) = devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| {
+            Player::with_device(session, &StateGenerations::new(), cfg, d)
+        });
+        let input = input.filter(|_| {
+            let kept = input_survives_output_open(host.id().name(), player.output_retried);
+            if !kept {
+                log::info!("audio input opened first lost its driver buffers to a failed output build; it opens again on the next record or monitor");
+            }
+            kept
+        });
+        if let Some(r) = &input {
+            player.set_input(Arc::clone(&r.monitor));
+        }
+        (player, input)
+    }
+
+    /// [`Player::with_config`] on the output device `found` when the caller already looked it up.
+    fn with_device(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
+        let p = Player::open(Arc::clone(&session), cfg, found);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
         p.update_session(session, gens);
@@ -263,7 +337,7 @@ impl Player {
     /// Open the output device for `session`, trying the requested buffer size before the device default, then build
     /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
     /// the session rate.
-    fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+    fn open(session: Arc<Session>, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
@@ -280,13 +354,14 @@ impl Player {
             side.gone_tracks(&session);
             Mutex::new(side)
         };
-        match open_device(want, want_ch, cfg) {
+        match open_device(want, want_ch, cfg, found) {
             Ok((device, config, format, name, buffer_range)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
                     attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
                 }
+                let first = config;
                 let opened = first_started(
                     attempts,
                     |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -334,13 +409,16 @@ impl Player {
                             device_buffer_range: buffer_range,
                             device_buffer_running: running,
                             silent: false,
+                            output_retried: config != first,
                         }
                     }
                     None => {
                         log::warn!("no usable audio stream; using a silent clock");
                         let (tx, rx) = channel();
                         let (gtx, grx) = channel();
-                        Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
+                        let mut p = Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx);
+                        p.output_retried = true;
+                        p
                     }
                 }
             }
@@ -413,6 +491,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
@@ -438,6 +517,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
