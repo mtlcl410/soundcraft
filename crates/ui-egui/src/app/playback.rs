@@ -1149,6 +1149,7 @@ mod tests {
                 start: 0,
                 pass: None,
                 punch: None,
+                placement_offset: 0,
                 rate: 48_000,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
@@ -1395,6 +1396,7 @@ mod tests {
             start: 0,
             pass: None,
             punch: app.punch,
+            placement_offset: 0,
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });

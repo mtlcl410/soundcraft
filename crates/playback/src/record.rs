@@ -1119,15 +1119,6 @@ impl InputRing {
         }
     }
 
-    /// Drop everything buffered, so monitoring that starts later begins with fresh input instead
-    /// of up to half a second of stale frames. Skipped if the input callback holds the lock.
-    pub fn clear(&self) {
-        if let Ok(mut s) = self.state.try_lock() {
-            s.data.clear();
-            s.phase = 0.0;
-        }
-    }
-
     /// Drop all but the newest input for `frames` session frames at `session_rate` (rounded up to
     /// whole input frames), so monitoring that starts again begins with fresh input. Works in place, no
     /// allocation. False, changing nothing, if the input callback holds the lock.

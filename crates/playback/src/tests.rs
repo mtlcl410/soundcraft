@@ -1188,6 +1188,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         meters: Mutex::new(MeterSnapshot::default()),
         event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1217,6 +1218,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1255,6 +1257,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         meters: Mutex::new(MeterSnapshot::default()),
         event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1291,6 +1294,7 @@ fn monitor_session(
         meters: Mutex::new(MeterSnapshot::default()),
         event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -1389,6 +1393,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         meters: Mutex::new(MeterSnapshot::default()),
         event_start: AtomicI64::new(i64::MIN),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -1469,6 +1474,7 @@ fn the_output_trims_a_monitor_backlog_to_one_buffer() {
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
+            event_start: AtomicI64::new(i64::MIN),
             output_latency: Default::default(),
             heard: Default::default(),
         });
