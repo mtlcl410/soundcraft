@@ -1063,6 +1063,42 @@ mod tests {
         assert_eq!(app.take_plan.as_ref().map(|r| r.start), Some(100_256), "the take is planned from there");
     }
 
+    /// A take punched in on the fly is placed from the audio engine's playhead at the punch, moved
+    /// by the record offset: later by a positive one, and with a negative one its first samples
+    /// fall before the punch and are left out (the clip still starts at the punch).
+    #[test]
+    fn a_punch_on_the_fly_take_is_placed_at_the_punch_plus_the_record_offset() {
+        let take = std::env::temp_dir().join(format!("soundcraft-otf-offset-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 48_000]] };
+        std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+        for (record_offset, start, source_offset) in [(480, 100_736, 0), (-480, 100_256, 480)] {
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            // The pass is begun by a stand-in keyboard (no audio input device here); the audio
+            // take it would have recorded is handed to its plan.
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+            app.run("track.new", json!({"kind": "midi"})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let (keys, vox) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+            app.run("mix.record_arm", json!({"tracks": [keys], "value": true})).unwrap();
+            app.ui.record_offset = record_offset;
+            // The position read back a callback ago; the audio engine is at 100_256 now.
+            app.engine.transport.playing = true;
+            app.engine.transport.position = 100_000;
+            app.player.as_ref().unwrap().locate(100_256);
+            app.start_recording();
+            assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+            let plan = app.take_plan.as_mut().expect("the pass is planned");
+            plan.takes.push(soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1 });
+            app.stop_play();
+            let clips: Vec<_> = app.engine.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.source_offset())).collect();
+            assert_eq!(clips, vec![(start, source_offset)], "record offset {record_offset}: the take is at the punch plus the offset");
+        }
+        let _ = std::fs::remove_file(&take);
+    }
+
     /// The tail is sized by the record offset at the punch-out, and the take is placed by that
     /// one: a more negative offset set during the tail would place the take earlier than the input
     /// it took in covers, and clip the end of the punch.
