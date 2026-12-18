@@ -363,7 +363,10 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
 }
 
 /// [`audio_output_state`], with the sender of its commands.
-fn audio_output_state_and_commands(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+pub(crate) fn audio_output_state_and_commands(
+    format: soundcraft_model::ChannelFormat,
+    channels: Vec<Vec<f32>>,
+) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
     use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
     let mut s = Session::default();
     s.edit.click = false;
