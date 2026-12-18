@@ -225,6 +225,7 @@ impl SoundApp {
         }
         // At the rate the takes are recorded at.
         let Some(r) = &self.recorder else { return };
+        self.loop_lead = lead;
         let hz = i128::from(self.engine.session().sample_rate.hz());
         let frames = (i128::from(lead) * i128::from(plan.rate) + hz / 2).checked_div(hz).unwrap_or(0);
         r.lead(u64::try_from(frames).unwrap_or(0));

@@ -29,6 +29,7 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod latency;
 pub mod midi;
 pub mod record;
 
@@ -39,7 +40,7 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -166,25 +167,20 @@ struct Shared {
     /// How far past its start point the audio engine started the playhead of the last
     /// [`Cmd::PlayFromEvent`], once it has (`i64::MIN` until then).
     event_start: AtomicI64,
-    /// What the output stream's callbacks report (see [`OutputLatency`]).
+    /// What the output stream's callbacks report (see [`Player::output_latency`] and
+    /// [`OutputLatency::report_of`]).
     output_latency: OutputLatency,
+    /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
+    heard: latency::HeardStamps,
 }
 
 /// The output latency the stream's callbacks report: from a callback to when its first frame is
 /// heard (cpal's playback instant less its callback instant: Core Audio the I/O buffer plus the
 /// safety offset and device latency, ASIO the driver's output latency). WASAPI's is not taken (see
 /// [`OutputLatency::report_of`]). Written by the audio callback, read by it and the UI.
-#[derive(Debug, Default)]
-struct OutputLatency(
-    /// Nanoseconds + 1; 0 before the first plausible report (and for the silent clock and
-    /// WASAPI), so a zero report stays a report.
-    AtomicU64,
-);
+type OutputLatency = latency::ReportedLatency;
 
 impl OutputLatency {
-    /// A report longer than this is treated as missing: it would come from a mismatched clock.
-    const PLAUSIBLE: std::time::Duration = std::time::Duration::from_secs(1);
-
     /// The report of one callback of a stream of the audio system `host` (cpal's host name), as it
     /// is taken: `None` (not reported) on WASAPI and where the system is not known.
     ///
@@ -196,22 +192,6 @@ impl OutputLatency {
     /// position where the engine rendered it, as before.
     fn report_of(host: Option<&str>, report: Option<std::time::Duration>) -> Option<std::time::Duration> {
         host.filter(|h| *h != "WASAPI").and(report)
-    }
-
-    /// Record one callback's report. A missing or implausible one keeps the last valid report.
-    fn observe(&self, report: Option<std::time::Duration>) {
-        if let Some(l) = report.filter(|l| *l <= Self::PLAUSIBLE) {
-            let nanos = u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1);
-            self.0.store(nanos + 1, Ordering::Relaxed);
-        }
-    }
-
-    /// The last plausible report, `None` before the first.
-    fn get(&self) -> Option<std::time::Duration> {
-        match self.0.load(Ordering::Relaxed) {
-            0 => None,
-            v => Some(std::time::Duration::from_nanos(v - 1)),
-        }
     }
 }
 
@@ -251,6 +231,36 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// The output stream that runs is not the first one tried, or none runs: a build or start
+    /// failed first. On ASIO that failed build took the buffers of an input opened first (see
+    /// [`Player::with_input`]).
+    output_retried: bool,
+}
+
+/// Whether an input opened first under audio system `host` still captures once the output opened,
+/// `output_retried` saying whether an output build or start failed first. cpal 0.18's ASIO host
+/// runs both on one set of driver buffers: the output build takes the input's buffers to make
+/// them (`get_or_create_output_stream`), and when that build fails they are gone, so the input
+/// stream stays open but is never called again. Elsewhere each stream has its own.
+fn input_survives_output_open(host: &str, output_retried: bool) -> bool {
+    !(host == "ASIO" && output_retried)
+}
+
+#[test]
+fn an_asio_input_whose_buffers_a_failed_output_build_took_is_not_kept() {
+    assert!(input_survives_output_open("ASIO", false));
+    assert!(!input_survives_output_open("ASIO", true), "the failed build took the input's buffers");
+    assert!(input_survives_output_open("CoreAudio", true), "Core Audio streams have buffers of their own");
+}
+
+/// The configuration an input opened first (see [`Player::with_input`]) asks for: `cfg` at the
+/// rate the output opens at first (`rates`: the chosen one, then the session's). With Device
+/// default chosen the input would open at the device's own rate, and on Core Audio an output
+/// opened next at the session's rate changes the device's rate under it, which invalidates the
+/// input stream as soon as it opened. Where the device offers no such input rate, the input still
+/// opens at its own (see `Recorder::open_on_device`).
+fn input_first_config(cfg: &AudioConfig, rates: &[u32]) -> AudioConfig {
+    AudioConfig { sample_rate: rates.first().copied().or(cfg.sample_rate), ..cfg.clone() }
 }
 
 impl Player {
@@ -262,7 +272,50 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
-        let p = Player::open(Arc::clone(&session), cfg);
+        Player::with_device(session, cfg, None)
+    }
+
+    /// Open the output `cfg` chooses as [`Player::with_config`] does and, where the audio system
+    /// calls a device's callbacks in the order its streams opened (ASIO, Core Audio) and the input
+    /// is the output's device, its input first, feeding the player: the output callback then
+    /// mixes the input of the same device cycle. Both devices are looked up before either opens,
+    /// because cpal's ASIO host lists no other driver while one is loaded (see
+    /// `devices::open_in_order`). Elsewhere, on two devices, or when the input does not open, the
+    /// player opens alone. On ASIO an input whose buffers a failed output build took is closed
+    /// again (see `input_survives_output_open`); it opens on the next record or monitor.
+    ///
+    /// On ASIO the driver is brought to the rate about to open before the input opens first, and
+    /// the devices are listed again: cpal's ASIO host keeps what a driver offered when it was
+    /// listed, and a driver can offer other channels and buffer sizes at another rate (see
+    /// `devices::open_in_order` and `stream::set_driver_rate`).
+    pub fn with_input(session: Arc<Session>, cfg: &AudioConfig) -> (Player, Option<record::Recorder>) {
+        let host = devices::host(cfg);
+        let find = |output| devices::device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output);
+        // The rates `stream::open_device` tries: the chosen one, then the session's.
+        let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
+        let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let first = input_first_config(cfg, &rates);
+        let open_input = |d: &cpal::Device| {
+            record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+        };
+        let (player, input) =
+            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+        let input = input.filter(|_| {
+            let kept = input_survives_output_open(host.id().name(), player.output_retried);
+            if !kept {
+                log::info!("audio input opened first lost its driver buffers to a failed output build; it opens again on the next record or monitor");
+            }
+            kept
+        });
+        if let Some(r) = &input {
+            player.set_input(Arc::clone(&r.monitor));
+        }
+        (player, input)
+    }
+
+    /// [`Player::with_config`] on the output device `found` when the caller already looked it up.
+    fn with_device(session: Arc<Session>, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
+        let p = Player::open(Arc::clone(&session), cfg, found);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
         p.update_session(session);
@@ -302,14 +355,15 @@ impl Player {
     /// Open the output device for `session`, trying the requested buffer size before the device default, then build
     /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
     /// the session rate.
-    fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+    fn open(session: Arc<Session>, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             event_start: AtomicI64::new(i64::MIN),
-            output_latency: Default::default(),
+            output_latency: OutputLatency::default(),
+            heard: latency::HeardStamps::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -319,13 +373,14 @@ impl Player {
             side.gone_tracks(&session);
             Mutex::new(side)
         };
-        match open_device(want, want_ch, cfg) {
+        match open_device(want, want_ch, cfg, found) {
             Ok((device, config, format, name, buffer_range)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
                     attempts.push(cpal::StreamConfig { buffer_size: cpal::BufferSize::Default, ..config });
                 }
+                let first = config;
                 let opened = first_started(
                     attempts,
                     |config: &cpal::StreamConfig| -> Result<Opened, cpal::Error> {
@@ -373,13 +428,16 @@ impl Player {
                             device_buffer_range: buffer_range,
                             device_buffer_running: running,
                             silent: false,
+                            output_retried: config != first,
                         }
                     }
                     None => {
                         log::warn!("no usable audio stream; using a silent clock");
                         let (tx, rx) = channel();
                         let (gtx, grx) = channel();
-                        Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx)
+                        let mut p = Player::silent_clock(shared, tx, rx, want, new_side(grx), gtx);
+                        p.output_retried = true;
+                        p
                     }
                 }
             }
@@ -452,6 +510,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
@@ -477,6 +536,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            output_retried: false,
         }
     }
 
@@ -605,7 +665,12 @@ impl Player {
         let _ = self.tx.send(Cmd::Midi(feed));
     }
 
+    /// Switch recording on or off. A record pass begun here gets its record stamp from the first
+    /// output callback that plays after it (see [`Player::record_start_heard`]).
     pub fn set_recording(&self, on: bool) {
+        if on {
+            self.shared.heard.begin_record();
+        }
         let _ = self.tx.send(Cmd::Recording(on, 0));
     }
 
@@ -636,7 +701,9 @@ impl Player {
 
     pub fn set_speed(&self, speed: f32) {
         let v = if speed.is_finite() { (speed.clamp(0.1, 4.0) * 1000.0) as u32 } else { 1000 };
-        self.shared.speed.store(v, Ordering::Relaxed);
+        // Release: the callback that renders at this speed also sees what was sent before it,
+        // so a Stop sent first stops that callback before it publishes a stamp at this speed.
+        self.shared.speed.store(v, Ordering::Release);
     }
 
     /// Playback rate last requested, 1.0 at full speed.
@@ -664,6 +731,46 @@ impl Player {
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).
     pub fn heard_lag(&self, rate: u32) -> Samples {
         self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * f64::from(rate) * f64::from(self.speed())).round() as Samples)
+    }
+
+    /// The output latency the audio backend reports: from an output callback to when its first
+    /// frame is heard. `None` for the silent clock, before the stream reported one, or after the
+    /// stream was lost.
+    pub fn output_latency(&self) -> Option<std::time::Duration> {
+        self.shared.output_latency.get()
+    }
+
+    /// When the session sample `sample` was (or will be) heard at the output, at the session's
+    /// `rate`: exact for the first sample of the latest Play, projected from the latest output
+    /// callback otherwise. With it, the transport speed of the stamp it comes from, read in the
+    /// same look (stamps are published only while playing, so a Stop that puts the speed back
+    /// leaves the speed a pass played). `None` until an output callback with a device has run.
+    pub fn heard_at(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.heard_at(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// in the round of the loop played then that pass began in, and the speed then: from the
+    /// moment latched as the pass began, not from a later callback. `None` until that moment is
+    /// published.
+    pub fn record_start_heard(&self, sample: Samples, rate: f64) -> Option<(latency::Moment, f64)> {
+        self.shared.heard.record_start_heard(sample as f64, rate)
+    }
+
+    /// When the record start `sample` of the latest record pass was heard, at the session's `rate`,
+    /// to place the take whose first sample was `captured`: the moment latched as the pass began
+    /// ([`Player::record_start_heard`], in the round it began in), which a PlayFrom, a Locate or
+    /// a loop round since does not move; projected only while there is none yet, then in the
+    /// round of `looped` nearest `captured` (see [`latency::HeardStamps::take_start_heard`]).
+    /// With it, the output latency that moment includes (`None`: the stream had reported none).
+    pub fn take_start_heard(
+        &self,
+        sample: Samples,
+        rate: f64,
+        looped: Option<Range>,
+        captured: Option<latency::Moment>,
+    ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in
