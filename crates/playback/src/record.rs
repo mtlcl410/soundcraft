@@ -209,6 +209,9 @@ pub struct Recorder {
     writer: Option<(std::thread::JoinHandle<Takes>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
     seen: (u64, Instant),
+    /// Seconds of input the armed take lets go before it starts (a count-off, see
+    /// [`Recorder::arm_after`]).
+    skip_secs: f64,
 }
 
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
@@ -371,7 +374,17 @@ impl Recorder {
         };
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
-        Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+        Ok(Recorder {
+            monitor,
+            shared,
+            _stream: Some(stream),
+            device_name: name,
+            sample_rate: config.sample_rate,
+            channels,
+            writer: None,
+            seen,
+            skip_secs: 0.0,
+        })
     }
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
@@ -385,8 +398,11 @@ impl Recorder {
     /// not share the output's clock, see [`crate::latency::shares_stream_clock`]). `None` until
     /// the first armed input callback, and for a take whose first callback came before the input
     /// reported its latency (a later report does not tell when that sample was captured).
+    ///
+    /// A take armed after a count-off starts the count-off's length after the first armed frame
+    /// (see [`Recorder::arm_after`]): its first sample was captured that much later.
     pub fn first_capture(&self) -> Option<crate::latency::Moment> {
-        self.shared.first_capture()
+        self.shared.first_capture()?.shifted(self.skip_secs)
     }
 
     /// The input latency [`Recorder::first_capture`] was moved back by: what the input reported
@@ -418,6 +434,7 @@ impl Recorder {
         ring.tail.store(ring.head.load(Ordering::Acquire), Ordering::Release);
         *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.shared.clear_first_capture();
+        self.skip_secs = skip as f64 / f64::from(self.sample_rate.max(1));
         self.shared.armed.store(true, Ordering::Release);
         let (shared, channels) = (Arc::clone(&self.shared), self.channels);
         let skip = skip.saturating_mul(channels.max(1));
@@ -683,6 +700,23 @@ mod tests {
         assert_eq!((owed, shared.dropped.load(Ordering::Relaxed)), (0, 2));
     }
 
+    /// A take armed after a count-off starts the count-off's length after the first armed frame:
+    /// its capture moment is that much later, on both clocks, so it is timed against the record
+    /// start the transport reaches when the count-off ends.
+    #[test]
+    fn a_take_armed_after_a_count_off_is_captured_when_the_count_off_ends() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
+        let mut r = recorder(&shared);
+        r.arm_after(Vec::new(), ONE_FILE, 24_000).unwrap();
+        let t = std::time::Instant::now();
+        shared.latch_first_capture(t, Some(10.0), true);
+        let moment = r.first_capture().unwrap();
+        let _ = r.finish();
+        let d = moment.at.saturating_duration_since(t);
+        assert!(d > std::time::Duration::from_millis(499) && d < std::time::Duration::from_millis(501), "{d:?}");
+        assert!(moment.clock.is_some_and(|c| (c - 10.5).abs() < 1e-6), "{moment:?}");
+    }
+
     /// A take whose first sample was latched before the input reported its latency gets no
     /// capture moment, even once a later callback reports one: the latched moment lacks it.
     #[test]
@@ -781,6 +815,7 @@ mod tests {
             channels: 1,
             writer: None,
             seen: (0, Instant::now()),
+            skip_secs: 0.0,
         }
     }
 

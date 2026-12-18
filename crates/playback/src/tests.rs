@@ -450,6 +450,29 @@ fn recording_from(
     (st, tx, at, heard)
 }
 
+/// A record pass from stop with a count-off is timed from where the transport starts, when the
+/// count-off ends, not from its first click: the stamps wait for the first frame after it.
+#[test]
+fn a_counted_off_pass_is_heard_from_its_start_when_the_count_off_ends() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    // 1 bar of 4/4 at 120 bpm: 96 000 frames, 375 callbacks of 256.
+    let countoff = CountOff::at(&soundcraft_model::Session::default(), 48_000, 1);
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(countoff) }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..400 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (got, _) = st.shared.heard.take_start_heard(48_000.0, 48_000.0, None, None).unwrap();
+    let want = at(375) + Duration::from_micros(6_750);
+    assert!(near(got.at, want), "the record start is heard when the count-off ends: {got:?} vs {want:?}");
+}
+
 fn near(got: std::time::Instant, want: std::time::Instant) -> bool {
     got.max(want).duration_since(got.min(want)) < std::time::Duration::from_micros(2)
 }
