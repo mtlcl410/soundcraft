@@ -98,8 +98,11 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 pub enum TransportRequest {
     /// Stop the old session's transport without applying stop-time edits to the new document.
     ResetSession,
+    /// Play from the edit selection. During a record pass it ends the pass at the moment of the
+    /// press, as a locate does, and plays from the edit selection again without recording.
     Play,
     /// Start playing at this position (or move there if already playing), ignoring the selection.
+    /// During a record pass this is a locate: the pass ends and the transport plays on from here.
     PlayFrom(Samples),
     Stop,
     TogglePlay,
@@ -113,8 +116,8 @@ pub enum TransportRequest {
     /// Rewind or Fast Forward: a step of the transport to here. One that ends a record pass also
     /// stops the transport here; otherwise it is a locate.
     Step(Samples),
-    /// Go to End: a locate to the end of the session. One that ends a loop pass also stops the
-    /// transport there; after a pass in a line the transport plays on, as on any locate.
+    /// Go to End: a locate to the end of the session. One that ends a record pass (a loop pass
+    /// too) also stops the transport there.
     GoToEnd(Samples),
     /// Move the transport to the edit selection just moved here. During a record pass the
     /// transport stays put and recording goes on; the selection applies once the transport stops.
@@ -123,8 +126,12 @@ pub enum TransportRequest {
     /// too). The host decides when it handles the request, so a pass that a Record queued just
     /// before is ended too.
     ReturnToZero,
+    /// Play Edit: play the edit selection, a range once. During a record pass it ends the pass
+    /// at the press first, as Play does.
     PlaySelection,
     Pause,
+    /// Half-Speed Playback from the edit selection. During a record pass it is a Stop: the take
+    /// is kept to the press, and the pass never changes speed.
     HalfSpeed,
     Scrub(Samples),
     AllNotesOff,

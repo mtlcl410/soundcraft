@@ -8,7 +8,7 @@ use soundcraft_time::{MAX_POSITION, TempoMap, TimeFormat};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position}", always, |e, p| {
+        cmd!(noundo "transport.play", "Play", [], Some("Space"), "{from?: position} — during a record pass, Play ends the pass there and the transport plays on without recording: from `from`, or else from the edit selection", always, |e, p| {
             if let Some(at) = position_param(e, "transport.play", p, "from")? {
                 e.transport_requests.push(TransportRequest::PlayFrom(at.max(0)));
             } else {
