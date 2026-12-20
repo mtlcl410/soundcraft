@@ -192,14 +192,16 @@ impl SoundApp {
         })
     }
 
-    /// The output Reconnect must open by its name, else it runs the silent clock: the lost output,
-    /// when the output chosen in Playback Engine is a device by name. With the system default
+    /// The output Reconnect must open by its name, else it runs the silent clock: the output
+    /// chosen in Playback Engine, when it is a device by name and an output was lost. The lost one
+    /// can be the default the player fell back to when the chosen one was missing at the open;
+    /// Reconnect still asks for the chosen one, not that fallback. With the system default
     /// chosen (`output` is `None`), none: Reconnect opens the audio system's current default, as
     /// Apply does, which may be another device by now. What "current default" is depends on the
     /// audio system: Core Audio and WASAPI report the OS default output; cpal's ASIO host has no
     /// default and takes the first driver it lists.
     fn reconnect_requirement(&self) -> Option<String> {
-        self.ui.audio.output.as_ref().and(self.recovery_output())
+        self.recovery_output().and(self.ui.audio.output.clone())
     }
 
     fn transport_active_for_reconnect(&self) -> bool {
@@ -383,6 +385,9 @@ mod timing_warning_tests {
             (None, "MacBook Pro Speakers", None),
             (Some("Model 12"), "Model 12", Some("Model 12")),
             (Some("Fireface UFX (23693403)"), "Fireface UFX (23693403)", Some("Fireface UFX (23693403)")),
+            // The chosen device was missing at the open, so the default played and was lost:
+            // Reconnect opens the chosen device by its name, not the default it fell back to.
+            (Some("Model 12"), "Speakers (Realtek(R) Audio)", Some("Model 12")),
         ] {
             let mut app = SoundApp::new(crate::Engine::default(), None, crate::Services::default());
             app.ui.audio.output = chosen.map(str::to_owned);
