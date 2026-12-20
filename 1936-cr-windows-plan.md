@@ -4,7 +4,7 @@ TEST-ONLY branches on the fork (mtlcl410), pushed without force. The PR branch `
 passes and the user says so. Nothing is posted about these branches.
 
 ## Branches
-- `wintest/1936-cr` = `e22648462` (PR candidate): #1936's head `17e38cfa4` + 2 commits.
+- `wintest/1936-cr` = `813f83b71` (PR candidate): #1936's head `17e38cfa4` + 3 commits.
   1. `82fb17d14` (UI) No automation writes during the count-off. Before this fix, a track in Write mode wrote its fader at
      the start position while the count-off ran, so a pass stopped during the count-off left a changed point and an undo
      step. Test: `write_automation_waits_for_the_count_off`.
@@ -13,11 +13,31 @@ passes and the user says so. Nothing is posted about these branches.
      than the output latency goes round before the player hears the transport start. Before this fix, a key heard during
      the count-off but read after that went to the take's start. Test:
      `count_off_midi_read_after_a_short_loop_went_round_stays_before_the_start`.
-- `wintest/1936-cr-with-1737` = `dd170e54b`: TEST ONLY, never for merging. It is `wintest/1936-merged-main-with-1737`
-  `d6d2cc499` plus a merge of `wintest/1936-cr`. The merge was clean.
+  3. `813f83b71` (UI + engine requests; CodeRabbit 4990554368) A locate or restart during a RECORD count-off cancels
+     the pass, as measured in batch 10 (`~/sc-results4/pt-compare/batch10-results.md`). Ruler/`transport.locate`,
+     `transport.play {from}`, Play Edit (Alt+[) and Half-Speed (Shift+Space) discard the pass like Stop does in the
+     count-off: no clip, no undo step, no take file, no MIDI. Then the ruler/locate plays on from the new place, and
+     Play Edit/Half-Speed plays the selection, out of record. Rewind/Fast Forward/Return to Zero stop there. Memory
+     location recall, Next/Previous Marker and Tab are now a cue (`TransportRequest::Cue`): the count-off goes on and
+     the pass records from its own start. A play-only count-off is unchanged. Before this fix, a locate in the
+     count-off moved the start but the take kept the old `record_start`, and a restart left the recorder's skip
+     running. Tests: `a_locate_during_a_record_count_off_cancels_the_pass_and_plays_on_from_there`,
+     `a_locate_during_an_audio_count_off_places_no_take_and_removes_its_file`,
+     `play_from_during_a_record_count_off_cancels_the_pass_and_plays_on_from_there`,
+     `play_edit_or_half_speed_during_a_record_count_off_cancels_the_pass_and_plays_the_selection`,
+     `rewind_fast_forward_and_return_to_zero_during_a_record_count_off_cancel_the_pass_and_stop`,
+     `a_marker_recall_during_a_record_count_off_only_moves_the_selection`,
+     `a_locate_during_a_play_count_off_moves_its_start_and_the_count_off_goes_on`.
+- `wintest/1936-cr-with-1737` = `b2c1e7d1e`: TEST ONLY, never for merging. It is `dd170e54b` (=
+  `wintest/1936-merged-main-with-1737` `d6d2cc499` + a merge of `e22648462`) plus a merge of `813f83b71`. That merge
+  had one conflict: the with-1737 head finishes a punch tail (`settle_take_tail`) before PlayFrom/Locate jumps. It was
+  resolved by keeping that call in the new `play_on_from` and `locate` helpers.
 
-Mac at `dd170e54b`: fmt and workspace clippy `-D warnings` are clean. playback lib: 663 passed. ui-egui: lib 219 passed;
-`it` 680 passed, 2 failed (only the known toolbar_keyboard_activation and toolbar_fit).
+Mac at `813f83b71`: fmt and workspace clippy `-D warnings` are clean. engine lib 719, playback lib 159, ui-egui lib 655
+passed; ui-egui `it` 678 passed, 2 failed (only the known toolbar_keyboard_activation and toolbar_fit); engine `it` 1
+failed (`clap_e2e::rescanning_one_plugin_of_a_format_switched_off_is_refused`, which fails the same way at the base
+`e22648462`). Mac at `b2c1e7d1e`: fmt and workspace clippy `-D warnings` are clean; engine lib 726, playback lib 219, ui-egui lib 670 passed (the 7
+restart tests among them); ui-egui `it` 680 passed, 2 failed (the same two known); engine `it` 272 passed.
 
 ## Test scope
 This is an audio-path PR: MIDI placement on the audio thread, plus the UI automation write. WASAPI runs on the PR
@@ -30,16 +50,17 @@ no output latency, so the heard-position path (and CR1's short-loop case) only r
 ```
 git fetch fork wintest/1936-cr
 git switch -C t1936cr fork/wintest/1936-cr
-git log -1 --format=%H   # e226484621d0159b6634ace70f2cbba479d7f108
+git log -1 --format=%H   # 813f83b71ae63a19837276782d833212d277bcee
 cargo fmt --check
 cargo build --release -p soundcraft
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p soundcraft-playback --lib -- count_off countoff counted locate_back late_release late_key_after short_loop
 cargo test -p soundcraft-ui-egui -- write_automation_waits_for_the_count_off
+cargo test -p soundcraft-ui-egui --lib -- during_a_record_count_off during_an_audio_count_off during_a_play_count_off
 cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-mix -p soundcraft-ui-egui
 ```
 PASS criteria:
-- The two new tests pass.
+- The two CR tests and the 7 restart tests pass.
 - The review-2 tests still pass: `a_late_release_of_a_key_heard_after_the_count_off_does_not_come_before_its_key` and
   `a_late_key_after_a_counted_loop_record_went_round_is_in_the_take`.
 - The other count-off tests are unchanged.
@@ -65,13 +86,31 @@ Use the setup of `1936-review2-windows-plan.md` B: MIDI over loopMIDI `KB` on an
   Then do one pass that runs past the count-off and moves the fader 1 s after the start.
   PASS: points are written from the start on, and none before it.
 
+- CR3 restart during a RECORD count-off. Use the B setup plus an audio track (Model 12 In 1) record-enabled, Count Off
+  2 bars, insertion at 2 s, a memory location 1 at 10 s. For each case: F12, wait about 1 s (still counting off), then
+  the action. After each, check: no new clip on either track, no new file in the session's Audio Files folder, no new
+  Edit > Undo entry, the Record buttons not flashing, and the status line.
+  - a) click the ruler at 9 s: plays on from 9 s at once, not recording. Status "Located during the count-off: nothing
+    was recorded." Repeat at 1 s (before the start).
+  - b) the same with Loop Record over 2-6 s: plays from 9 s in a line (no wrap), not recording.
+  - c) select 6-8 s, then Alt+[ (Play Edit): plays 6-8 s at once and stops at 8 s, not recording. Status "Restarted
+    during the count-off: nothing was recorded." Repeat with Shift+Space (half speed): plays 6-8 s at half speed.
+  - d) Rewind, Fast Forward, Return to Zero (one per run): stops at once, at 1 s / 3 s / 0 (Min:Secs counter; in Bars|
+    Beats the bar before or after). Status "Stopped during the count-off: nothing was recorded."
+  - e) recall memory location 1 (Period 1 Period): the count-off goes on; recording starts at 2 s; let it record 2 s and
+    press Stop. PASS: one take starting at 2 s with a single Undo "Record"; the selection was at 10 s after the recall.
+  - f) a play-only count-off (Space, nothing armed): click the ruler at 9 s. PASS: the count-off goes on and the
+    transport rolls from 9 s (unchanged).
+  PASS: a-d record nothing (no clip, file, undo entry, or MIDI), and the transport does what each item says.
+
 ## C. ASIO4ALL 48 kHz / 256 (with-1737 head)
 ```
 git fetch fork wintest/1936-cr-with-1737
 git switch -C t1936cr1737 fork/wintest/1936-cr-with-1737
-git log -1 --format=%H   # dd170e54b585ba112a2b578f8ea4891cf7390854
+git log -1 --format=%H   # b2c1e7d1e7df7daadf9858029c9898cf2b8454b6
 cargo build --release -p soundcraft --features asio
 cargo test -p soundcraft-playback --lib -- count_off countoff counted a_take_after_a_count_off millisecond_stream_clock late_release late_key_after short_loop
+cargo test -p soundcraft-ui-egui --lib -- during_a_record_count_off during_an_audio_count_off during_a_play_count_off
 ```
 Check 25 PASS first. Record the reported output latency L (`audio.health` or Playback Engine).
 - C1-C2: B1-B5 on ASIO4ALL, plus C1/C2 of `1936-review2-windows-plan.md`, same PASS criteria.
@@ -81,6 +120,8 @@ Check 25 PASS first. Record the reported output latency L (`audio.health` or Pla
   PASS: no take has the count-off note at the loop start.
   Compare once with `d6d2cc499`, where the note is expected at tick 0. This is the bug.
 - CR2 on ASIO4ALL: same as B CR2, same PASS criteria.
+- CR3 on ASIO4ALL: a, c (Play Edit), d (RTZ) and e from B CR3, with the audio track on the Model 12 input. Same PASS
+  criteria. Also check that no take file is left in Audio Files after a/c/d.
 - C3 counted loop record: B4 on ASIO4ALL.
   PASS: rounds 2 and 3 have the note at the loop start or just after it, as at `d6d2cc499`.
 - C4 pulse placement after a count-off: at least 5 counted pulse takes plus 5 without a count-off.
@@ -94,5 +135,6 @@ Write `E:\soundcraft2026\results\s0-1936-cr\<wasapi|asio>\steps.txt` plus captur
 - L, and the CR1 loop length against L
 - CR1 per-take note positions, with the `d6d2cc499` comparison
 - CR2 automation points and undo list
+- CR3 a-f: PASS/FAIL, status lines, and the Audio Files listing before and after
 - C3 per-round note positions
 - C4 offsets and pulse positions
