@@ -521,6 +521,9 @@ pub struct SoundApp {
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate) while the pass recorded: its position no longer
+    /// tells where in the take a punch-out falls.
+    pass_moved: bool,
     recorder_failed: bool,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
