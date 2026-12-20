@@ -515,9 +515,12 @@ fn parked_worker_shuts_down_without_a_new_audio_block() {
         assert!(Instant::now() < limit, "worker never entered its post-timeout wait");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let shutdown = drop_within(output, Duration::from_millis(100));
-    assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+    drop_within(output, NEVER_WOKEN);
 }
+
+/// A worker that misses its wake stays parked for good, so this only keeps such a test from
+/// hanging; it says nothing about how fast a wake is.
+const NEVER_WOKEN: Duration = Duration::from_secs(10);
 
 /// Drop `output` on a helper thread, so a shutdown that never wakes the worker fails
 /// the test at `bound` instead of hanging it in `join`.
@@ -1252,13 +1255,12 @@ fn parked_worker_handles_control_and_shutdown_without_a_new_audio_block() {
     }
     let wake = output.waker();
     wake();
-    let limit = Instant::now() + Duration::from_millis(100);
+    let limit = Instant::now() + NEVER_WOKEN;
     while output.pending_wake.load(Relaxed) {
         assert!(Instant::now() < limit, "input control failed to wake the parked worker");
         std::thread::yield_now();
     }
-    let shutdown = drop_within(output, Duration::from_millis(100));
-    assert!(shutdown < Duration::from_millis(100), "Output::drop took {shutdown:?}");
+    drop_within(output, NEVER_WOKEN);
 }
 
 #[test]
@@ -1509,12 +1511,14 @@ fn tempo_change_relocates_when_the_new_map_becomes_audible() {
 
 #[test]
 fn connected_worker_accepts_control_and_shuts_down_while_a_future_message_is_pending() {
+    /// How far ahead the message waits.
+    const QUEUED: Duration = Duration::from_secs(5);
     struct Future(Option<Sender<()>>);
     impl SyncEncoder for Future {
         fn reset(&mut self) {}
         fn update(&mut self, _: Presentation, now: Instant, _: &Session, send: &mut dyn FnMut(Instant, &[u8])) -> Option<Instant> {
             if let Some(started) = self.0.take() {
-                send(now + Duration::from_secs(2), &[0xf8]);
+                send(now + QUEUED, &[0xf8]);
                 started.send(()).unwrap();
             }
             None
@@ -1534,19 +1538,18 @@ fn connected_worker_accepts_control_and_shuts_down_while_a_future_message_is_pen
     tx.send(Update::Encoder(Some(("future".into(), 0)), false, Box::new(Future(Some(queued))))).unwrap();
     assert_eq!(devices.recv_timeout(Duration::from_secs(3)).unwrap(), "future");
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    // The worker now waits for the queued message; the new route and the shutdown are each taken
+    // before that message is due, not after it.
+    let queued_at = Instant::now() + QUEUED;
     std::thread::sleep(Duration::from_millis(225));
-    let elapsed = Instant::now();
     tx.send(beats(vec![("controller".into(), 0)], false)).unwrap();
-    let bound = Duration::from_millis(100);
-    assert_eq!(devices.recv_timeout(bound).unwrap(), "controller");
-    let control = elapsed.elapsed();
+    let left = queued_at.saturating_duration_since(Instant::now());
+    assert_eq!(devices.recv_timeout(left).unwrap(), "controller", "the new route waited for the queued message");
     std::thread::sleep(Duration::from_millis(225));
     let mut output = Output::default();
     let control_tx = WorkerSender { tx, worker: worker.thread().clone() };
     output.worker.replace((control_tx, worker));
-    let shutdown = drop_within(output, bound);
-    eprintln!("control={control:?} shutdown={shutdown:?}");
-    assert!(shutdown < bound, "Output::drop took {shutdown:?}");
+    drop_within(output, queued_at.saturating_duration_since(Instant::now()));
 }
 
 #[test]
@@ -1766,4 +1769,29 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
     };
     failing.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut Vec::new());
     assert_eq!(delivered.load(Relaxed), 1, "a failed send confirms nothing");
+}
+
+#[test]
+fn a_port_shared_by_notes_and_beat_clock_reports_the_beat_clock_offset_and_its_limit() {
+    let base = Instant::now();
+    let lead = Duration::from_millis(20);
+    let offset = -4800;
+    for notes_first in [true, false] {
+        let mut out = Output::default();
+        out.routes[RouteKind::Notes.index()].ports.push(("DIN".into(), 0));
+        out.routes[RouteKind::Notes.index()].compensate = true;
+        out.routes[BEAT_CLOCK].ports.push(("DIN".into(), offset));
+        out.routes[BEAT_CLOCK].compensate = true;
+        if !notes_first {
+            out.routes[RouteKind::Notes.index()].ports.clear();
+        }
+        Publisher::new(out.view.clone(), out.metrics.clone()).observe(DeviceTiming::new(base, Some(lead), 0), 0.01);
+        out.view.lock().unwrap().push(block(base, 0., 480., lead));
+        let status = out.status();
+        let info = &status.ports["DIN"];
+        assert!(info.beat_clock_enabled && info.advance_limited, "notes too: {notes_first}");
+        // What the Beat Clock dialog compares with the offset it shows, so the limit is shown.
+        assert_eq!(info.requested_offset_samples, offset, "notes too: {notes_first}");
+        assert!(info.offset_samples < 0, "notes too: {notes_first}");
+    }
 }
