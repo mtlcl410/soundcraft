@@ -139,7 +139,7 @@ impl Shared {
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
     /// the input does not share the output's clock), the first time only: `timed` says whether the
     /// input had reported its latency, which `at` is moved back by. Only the input callback latches.
-    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
+    #[cfg(any(test, not(target_os = "freebsd")))]
     fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, timed: bool) {
         if self.first_capture.get().is_none() {
             self.first_capture_timed.store(timed, Ordering::Relaxed);
