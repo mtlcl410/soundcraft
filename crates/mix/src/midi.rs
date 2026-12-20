@@ -14,7 +14,7 @@ pub const GLOBAL_MIDI_OFFSET_LIMIT: i64 = 10_000;
 /// How late the track's MIDI plays, in samples: its MIDI Track Offset (`midi.offset.<id>` in the
 /// edit values) plus the global MIDI playback offset ([`GLOBAL_MIDI_OFFSET`]). Looked up without
 /// formatting the key, since this runs on the audio thread every block.
-fn midi_offset(s: &Session, t: &Track) -> i64 {
+pub(crate) fn midi_offset(s: &Session, t: &Track) -> i64 {
     const PREFIX: &str = "midi.offset.";
     let track = s
         .edit

@@ -2,7 +2,7 @@ use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{chase_controllers, midi_offset, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
 use super::send_automation::SignalAge;
@@ -60,6 +60,8 @@ pub(crate) struct Strip {
     pub(crate) live: LiveNotes,
     /// The instrument's next block starts somewhere new: send it the controllers in effect there.
     pub(crate) chase: bool,
+    /// The track's MIDI offset (its own plus the global one) the clips last played at, in samples.
+    pub(crate) midi_offset: i64,
     /// Live controllers moved the instrument and were let go: the next block sends it the clips'
     /// controllers again, without striking the notes already sounding (that is `chase`).
     pub(crate) restore_controllers: bool,
@@ -183,6 +185,7 @@ impl Strip {
             held: Vec::new(),
             live: LiveNotes::default(),
             chase: true,
+            midi_offset: 0,
             restore_controllers: false,
             clips_played: false,
             muted: false,
@@ -417,6 +420,19 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // Whether the clips' controller values were sent to the instrument for this block.
         // A start or seek: notes already sounding are struck again too (not when only a live
         // source went away, below; those notes are still held).
+        // A MIDI offset changed during playback moves the clips under the instrument as a seek
+        // does: the note-offs of the notes sounding may now lie behind the block, or their
+        // note-ons ahead of it again. End them here and chase where the clips are now. A pitch a
+        // live key holds keeps sounding: its release ends it, as the clips no longer hold it.
+        let offset = midi_offset(s, t);
+        if std::mem::replace(&mut strip.midi_offset, offset) != offset && !live.monitor_only {
+            for note in strip.held.drain(..) {
+                if !strip.live.holds(note) {
+                    inst.plugin.note_off(0, note);
+                }
+            }
+            strip.chase = true;
+        }
         let chase = std::mem::take(&mut strip.chase);
         let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
         if chased {

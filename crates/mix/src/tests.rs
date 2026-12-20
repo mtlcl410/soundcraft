@@ -602,6 +602,84 @@ fn notes_held_across_a_seek_are_struck_again() {
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(67, 90)]);
 }
 
+/// Note-ons (`true`) and note-offs (`false`) an instrument was sent, by pitch.
+struct NoteLog {
+    inner: Box<dyn Plugin>,
+    heard: Arc<std::sync::Mutex<Vec<(bool, u8)>>>,
+}
+
+impl Plugin for NoteLog {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn note_on(&mut self, _offset: usize, note: u8, _velocity: u8) {
+        self.heard.lock().unwrap().push((true, note));
+    }
+    fn note_off(&mut self, _offset: usize, note: u8) {
+        self.heard.lock().unwrap().push((false, note));
+    }
+}
+
+/// A MIDI offset changed during playback (the global one from Preferences, or a track's own)
+/// ends the notes sounding and strikes those sounding at the new offset, as a seek does: a note
+/// whose note-off the change skipped over does not hang, and none is struck twice without a
+/// note-off in between.
+#[test]
+fn a_midi_offset_changed_during_playback_leaves_no_note_hanging() {
+    for global in [true, false] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let key = if global { GLOBAL_MIDI_OFFSET.to_string() } else { format!("midi.offset.{}", t.0) };
+        s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.notes"));
+        let mut seq = soundcraft_midi::Sequence::default();
+        // At 120 BPM: 0..24_000 and 48_000..96_000.
+        seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 960 });
+        seq.notes.push(soundcraft_midi::Note { pitch: 62, velocity: 90, release_velocity: 64, channel: 0, start: 1920, length: 1920 });
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 192_000, seq));
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = NoteLog { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.notes".into(), ch: 2, plugin: Box::new(log) }]);
+        let mut pos = 0;
+        let mut play_to = |eng: &mut MixEngine, s: &Session, to: i64| {
+            while pos < to {
+                render_block(eng, s, pos);
+                pos += 512;
+            }
+        };
+        let take = || std::mem::take(&mut *heard.lock().unwrap());
+        play_to(&mut eng, &s, 20_480);
+        assert_eq!(take(), vec![(true, 60)]);
+        // 10_000 samples earlier: the clips jump past the first note's note-off (24_000). The
+        // second note now sounds from 38_000.
+        s.edit.values.insert(key.clone(), -10_000.0);
+        play_to(&mut eng, &s, 40_960);
+        assert_eq!(take(), vec![(false, 60), (true, 62)], "{key}: the note cut by the jump ends");
+        // 5_000 samples later: the clips go back to before the second note, which ends now and
+        // is struck again where it starts at this offset (53_000), not a second time on top.
+        s.edit.values.insert(key.clone(), 5_000.0);
+        play_to(&mut eng, &s, 110_080);
+        assert_eq!(take(), vec![(false, 62), (true, 62), (false, 62)], "{key}: every note-on has its note-off");
+    }
+}
+
 #[test]
 fn controllers_play_at_their_offsets_and_are_chased_after_a_seek() {
     let mut s = Session::default();
