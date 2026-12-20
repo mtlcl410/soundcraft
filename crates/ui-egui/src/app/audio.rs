@@ -68,26 +68,28 @@ impl SoundApp {
                 self.device_back(Side::Input);
                 self.input_back();
             }
-            Err(e) => {
-                if e.rebuild_output {
-                    let at = self.position();
-                    self.capture_plugin_states();
-                    if self.is_playing() {
-                        self.stop_play();
-                    }
-                    if let Some(player) = self.player.take() {
-                        player.close_editors();
-                        // The old ASIO callback must be dropped before reopening the device.
-                    }
-                    let restored = Player::with_config(self.engine.session_arc(), &self.ui.audio);
-                    self.attach_midi(&restored);
-                    restored.locate(at);
-                    self.player = Some(restored);
-                }
-                self.recorder_failed = true;
-                self.show_device_problem(crate::localized_format!("No audio input: {e}", e = e.message), Side::Input);
+            Err(e) => self.input_open_failed(e),
+        }
+    }
+
+    /// The input did not open on its own (`ensure_input`): say why, and open it no more until a
+    /// user's open or a reopen. A shared ASIO capture that failed took the output's buffers with
+    /// it: the devices open again through the one reopen path, input first where the system
+    /// allows, so playback goes on, that open is the input's one retry, and the reset the driver
+    /// answers it with is told as answering an open of ours.
+    fn input_open_failed(&mut self, e: soundcraft_playback::record::InputOpenError) {
+        if e.rebuild_output {
+            log::warn!("audio input not opened: {}; the shared driver lost the output's buffers, reopening the devices", e.message);
+            if self.is_playing() {
+                self.stop_play();
+            }
+            self.reopen_audio();
+            if self.recorder.is_some() {
+                return;
             }
         }
+        self.recorder_failed = true;
+        self.show_device_problem(crate::localized_format!("No audio input: {e}", e = e.message), Side::Input);
     }
 
     /// Stop the transport, keeping a take in progress, when the audio output fails. An output that
@@ -231,9 +233,8 @@ impl SoundApp {
     }
 
     /// A notice that SoundCraft got a device back by itself is news for a moment: after
-    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it. Pro Tools
-    /// speaks up about its Playback Engine only when it is unavailable (Reference Guide p. 107),
-    /// and a device that runs again is no longer a problem to show (see `device_back`).
+    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it: a device
+    /// that runs again is no longer a problem to show (see `device_back`).
     fn retire_recovered_notice(&mut self) {
         let Some((_, shown_at)) = &self.recovered_notice else { return };
         if self.clock_now().saturating_duration_since(*shown_at) < RECOVERED_NOTICE_TIME {
@@ -280,9 +281,10 @@ impl SoundApp {
     /// The reopen itself can make the device ask again: ASIO4ALL asks about 95 ms after an open
     /// (on the input stream when the input opened first), and Core Audio asked 1.1 s after a
     /// reopen that changed the rate. That reset is reopened too. A device that asks again after
-    /// [`AUTO_REOPEN_LIMIT`] automatic reopens within [`AUTO_REOPEN_GAP`] is left to the user, so a
-    /// driver that keeps resetting cannot keep the app reopening it. A user's open (Apply,
-    /// Reconnect) starts the count again.
+    /// [`AUTO_REOPEN_LIMIT`] automatic reopens, none of them after [`AUTO_REOPEN_GAP`] with no
+    /// reset, is left to the user, so a driver that keeps resetting cannot keep the app reopening
+    /// it, however far apart its resets come. A user's open (Apply, Reconnect) starts the count
+    /// again.
     fn reopen_after_reset(&mut self, cause: &str, input: bool) -> String {
         let now = self.clock_now();
         let after_own_open = follows_own_open(self.opened_at, self.reset_since_open, now);
@@ -304,7 +306,10 @@ impl SoundApp {
         if self.reopen_pending.is_some() {
             return crate::localization::text("SoundCraft reopens it in a moment.").to_string();
         }
-        self.auto_reopens.retain(|t| now.saturating_duration_since(*t) < AUTO_REOPEN_GAP);
+        // A device that ran for the span with no reset starts the count again.
+        if self.auto_reopens.last().is_some_and(|t| now.saturating_duration_since(*t) >= AUTO_REOPEN_GAP) {
+            self.auto_reopens.clear();
+        }
         let since_open = self.opened_at.map_or(String::from("never opened"), |t| {
             format!("{} ms after SoundCraft opened the devices", now.saturating_duration_since(t).as_millis())
         });
@@ -312,7 +317,7 @@ impl SoundApp {
         if may_reopen(&self.auto_reopens, now) {
             self.auto_reopens.push(now);
             log::info!(
-                "audio device reset: {cause} (on the {stream}, {since_open}{}); reopening the devices on the next frame (automatic reopen {} of at most {AUTO_REOPEN_LIMIT} within {AUTO_REOPEN_GAP:?})",
+                "audio device reset: {cause} (on the {stream}, {since_open}{}); reopening the devices on the next frame (automatic reopen {} of at most {AUTO_REOPEN_LIMIT} less than {AUTO_REOPEN_GAP:?} apart)",
                 if after_own_open { ", the driver answering that open" } else { "" },
                 self.auto_reopens.len()
             );
@@ -320,7 +325,7 @@ impl SoundApp {
             crate::localization::text("SoundCraft reopens it in a moment.").to_string()
         } else {
             log::warn!(
-                "audio device reset: {cause} (on the {stream}, {since_open}); left to the user (it asked again after {AUTO_REOPEN_LIMIT} automatic reopens within {AUTO_REOPEN_GAP:?})"
+                "audio device reset: {cause} (on the {stream}, {since_open}); left to the user (it asked again after {AUTO_REOPEN_LIMIT} automatic reopens less than {AUTO_REOPEN_GAP:?} apart)"
             );
             crate::localized_format!(
                 "It kept asking after SoundCraft reopened it {n} times. Use Reconnect audio device in Setup › Playback Engine.",
@@ -740,12 +745,12 @@ fn khz(rate: u32) -> String {
 /// `SoundApp::retire_recovered_notice`).
 const RECOVERED_NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The span within which automatic reopens after device resets are counted (see
-/// `SoundApp::reopen_after_reset`).
+/// How long a device runs with no reset before the automatic reopens after device resets are
+/// counted afresh (see `SoundApp::reopen_after_reset`).
 const AUTO_REOPEN_GAP: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The most automatic reopens within [`AUTO_REOPEN_GAP`]: a device that asks again after these is
-/// left to the user. The reopens the driver asks for in answer to our own opens (one after an
+/// The most automatic reopens in a row, each less than [`AUTO_REOPEN_GAP`] after the one before: a
+/// device that asks again after these is left to the user. The reopens the driver asks for in answer to our own opens (one after an
 /// Apply, one after the reopen that follows it) stay well inside it.
 const AUTO_REOPEN_LIMIT: usize = 3;
 
@@ -754,9 +759,20 @@ const AUTO_REOPEN_LIMIT: usize = 3;
 const OWN_OPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether a device reset at `now` may be answered by reopening the device automatically, given
-/// the automatic reopens since the last user's open (`recent`).
+/// the automatic reopens since the last user's open (`recent`, oldest first): those in the run
+/// that ends at `now`, each less than [`AUTO_REOPEN_GAP`] after the one before, are fewer than
+/// [`AUTO_REOPEN_LIMIT`].
 fn may_reopen(recent: &[web_time::Instant], now: web_time::Instant) -> bool {
-    recent.iter().filter(|t| now.saturating_duration_since(**t) < AUTO_REOPEN_GAP).count() < AUTO_REOPEN_LIMIT
+    let mut next = now;
+    let mut run = 0;
+    for t in recent.iter().rev() {
+        if next.saturating_duration_since(*t) >= AUTO_REOPEN_GAP {
+            break;
+        }
+        run += 1;
+        next = *t;
+    }
+    run < AUTO_REOPEN_LIMIT
 }
 
 /// Whether a device reset at `now` is the first since SoundCraft opened the devices at `opened`
@@ -947,8 +963,19 @@ mod reset_tests {
         let three = [now, now + ms(100), now + ms(200)];
         assert_eq!(three.len(), AUTO_REOPEN_LIMIT);
         assert!(!may_reopen(&three, now + ms(300)));
-        assert!(!may_reopen(&three, now + AUTO_REOPEN_GAP - ms(1)));
-        assert!(may_reopen(&three, now + AUTO_REOPEN_GAP), "the oldest reopen is no longer recent");
+        assert!(!may_reopen(&three, now + ms(200) + AUTO_REOPEN_GAP - ms(1)));
+        assert!(may_reopen(&three, now + ms(200) + AUTO_REOPEN_GAP), "the device ran a while with no reset: the count starts again");
+    }
+
+    /// A driver that resets every few seconds, never three times within the span, is still one
+    /// that keeps resetting: each reset comes before the device ran for the span with none.
+    #[test]
+    fn a_driver_resetting_every_few_seconds_is_left_to_the_user() {
+        let now = Instant::now();
+        let s = Duration::from_secs;
+        let every_4s = [now, now + s(4), now + s(8)];
+        assert!(!may_reopen(&every_4s, now + s(12)));
+        assert!(!may_reopen(&every_4s, now + s(16)));
     }
 
     #[test]
@@ -1148,6 +1175,23 @@ mod reset_tests {
         let app = app_in_a_long_tail();
         assert!(!app.engine.transport.recording);
         assert!(app.takes_input());
+    }
+
+    /// A shared ASIO capture that fails takes the output's buffers with it. The devices open
+    /// again as every open of SoundCraft's does, input first where the system allows: that open
+    /// is the input's retry, and the reset the driver answers it with counts as answering an
+    /// open of ours.
+    #[test]
+    fn a_capture_failure_that_takes_the_output_down_reopens_the_devices_input_first() {
+        let mut app = frozen_app();
+        app.opened_at = None;
+        app.reset_since_open = true;
+        app.input_open_failed(soundcraft_playback::record::InputOpenError { message: "capture refused".into(), rebuild_output: true });
+        assert!(app.player.is_some(), "the output opens again");
+        assert_eq!(app.opened_at, Some(app.clock_now()), "an open of ours");
+        assert!(!app.reset_since_open);
+        assert!(app.recorder.is_some() || app.recorder_failed, "the input opened with it, or is not tried again on its own");
+        close(&mut app);
     }
 
     fn kept_asking() -> String {
