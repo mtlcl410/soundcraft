@@ -40,7 +40,7 @@ use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -145,6 +145,8 @@ enum Cmd {
     /// The range a recording punches into ([`Player::set_punch`]).
     Punch(Option<Range>),
     Play {
+        /// The number of this Play ([`Player::play`]), handed on to Retrospective Record.
+        id: u64,
         from: Samples,
         end: Option<Samples>,
         looped: Option<Range>,
@@ -210,6 +212,8 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
+    /// Play commands sent so far: the number of the last one ([`Player::play`]).
+    plays: AtomicU64,
     side: Mutex<Side>,
     #[cfg(not(target_arch = "wasm32"))]
     _stream: Option<cpal::Stream>,
@@ -421,6 +425,7 @@ impl Player {
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
                             tx,
+                            plays: AtomicU64::new(0),
                             side: new_side(grx),
                             _stream: Some(stream),
                             device_name: name,
@@ -503,6 +508,7 @@ impl Player {
             fault,
             watch: Mutex::new(None),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             device_name: "No audio device (silent)".into(),
@@ -529,6 +535,7 @@ impl Player {
             shared,
             fault: Arc::default(),
             tx,
+            plays: AtomicU64::new(0),
             side,
             _stream: None,
             device_name: "No audio device".into(),
@@ -663,10 +670,15 @@ impl Player {
     }
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
-    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+    /// Returns the number of this Play: once the audio thread has applied it, a mark with that
+    /// number follows what was played before it in the queue for Retrospective Record
+    /// ([`midi::RetroMidi::PLAY`]).
+    pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> u64 {
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Play { from, end, looped });
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let _ = self.tx.send(Cmd::Play { id, from, end, looped });
+        id
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
