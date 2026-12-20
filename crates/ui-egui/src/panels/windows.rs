@@ -450,6 +450,11 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The MIDI output ports' bindings and delay compensation belong to this machine, not to a
     // window layout.
     st.midi_sync = app.ui.midi_sync.clone();
+    // So do the timecode ports and the generator switch: a layout must not change what chase
+    // listens to, or start the generator on a saved port.
+    st.gen_mtc = app.ui.gen_mtc;
+    st.mtc_input_port = app.ui.mtc_input_port.clone();
+    st.mtc_output_port = app.ui.mtc_output_port.clone();
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);

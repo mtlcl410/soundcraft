@@ -548,6 +548,22 @@ mod tests {
     }
 
     #[test]
+    fn recalling_a_window_configuration_keeps_the_timecode_ports_and_the_generator() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.ui.gen_mtc = true;
+        app.ui.mtc_input_port = Some("Old input".into());
+        app.ui.mtc_output_port = Some("Old output".into());
+        let saved = serde_json::to_value(&app.ui).unwrap();
+        app.ui.gen_mtc = false;
+        app.ui.mtc_input_port = Some("Chase input".into());
+        app.ui.mtc_output_port = None;
+        crate::windows::recall_configuration(&mut app, &saved).unwrap();
+        assert!(!app.ui.gen_mtc, "a layout does not turn the generator on");
+        assert_eq!(app.ui.mtc_input_port.as_deref(), Some("Chase input"));
+        assert_eq!(app.ui.mtc_output_port, None);
+    }
+
+    #[test]
     fn the_compensation_command_takes_only_a_boolean() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         assert!(app.ui.midi_sync.compensation.notes, "compensated by default, as Beat Clock is");
