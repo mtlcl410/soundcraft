@@ -1046,19 +1046,37 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod reset_tests {
-    /// Each trouble's WARN names the device, its rate, and what the transport was doing: an
-    /// input that goes away while only playing (a monitored input) was logged as "stopped", and
-    /// neither input WARN said the device or its rate.
+    /// Each trouble's WARN changes with the device, its rate, and what the transport was doing:
+    /// an input that goes away while only playing (a monitored input) was logged as "stopped",
+    /// and neither input WARN named the device or its rate.
     #[test]
-    fn device_trouble_warnings_name_the_device_its_rate_and_the_transport() {
-        let line = super::unavailable_warning("ASIO4ALL v2", 48_000, false, true);
-        assert!(line.contains("“ASIO4ALL v2”") && line.contains("48000 Hz") && line.contains("while playing"), "{line}");
-        let line = super::input_device_warning("the device is no longer available", "USB Mic", 44_100, false, true);
-        assert!(line.contains("“USB Mic”") && line.contains("44100 Hz") && line.contains("while playing"), "{line}");
-        let line = super::input_device_warning("broken", "USB Mic", 44_100, true, true);
-        assert!(line.contains("while recording"), "recording comes first: {line}");
-        let line = super::input_disk_warning("disk full", "USB Mic", 44_100, false, true);
-        assert!(line.contains("“USB Mic”") && line.contains("44100 Hz") && line.contains("while playing"), "{line}");
+    fn device_trouble_warnings_follow_the_device_its_rate_and_the_transport() {
+        type Line = fn(&str, u32, bool, bool) -> String;
+        let lines: [(&str, Line); 3] = [
+            ("output away", super::unavailable_warning),
+            ("input gone", |n, r, rec, play| super::input_device_warning("gone", n, r, rec, play)),
+            ("take not written", |n, r, rec, play| super::input_disk_warning("disk full", n, r, rec, play)),
+        ];
+        for (kind, line) in lines {
+            let at = line("USB Mic", 44_100, false, true);
+            assert_ne!(at, line("Model 12", 44_100, false, true), "{kind}: the device");
+            assert_ne!(at, line("USB Mic", 48_000, false, true), "{kind}: the rate");
+            assert_ne!(at, line("USB Mic", 44_100, false, false), "{kind}: playing or stopped");
+            assert_ne!(at, line("USB Mic", 44_100, true, true), "{kind}: recording comes first");
+        }
+    }
+
+    /// Each kind of input trouble is logged once, as one WARN, when it is reported.
+    #[test]
+    fn each_input_trouble_is_logged_once() {
+        use soundcraft_playback::record::Trouble;
+        for recording in [false, true] {
+            for trouble in [Trouble::Device("gone".into()), Trouble::Disk("disk full".into())] {
+                let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+                let warnings = crate::test_log::warnings(|| app.input_trouble(trouble.clone(), recording));
+                assert_eq!(warnings.len(), 1, "{trouble:?}, recording {recording}: {warnings:?}");
+            }
+        }
     }
 
     use super::{

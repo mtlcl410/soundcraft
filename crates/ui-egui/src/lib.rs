@@ -69,6 +69,8 @@ mod state;
 
 #[cfg(test)]
 mod exit_hook_tests;
+#[cfg(test)]
+mod test_log;
 
 #[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
