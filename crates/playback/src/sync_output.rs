@@ -342,6 +342,12 @@ impl Output {
                 let (total, limited) = (t.effective_total_us, t.advance_limited);
                 let entry = ports.entry(name.clone()).or_insert(t);
                 entry.advance_limited |= limited;
+                // The port's offset is its sync calibration: track notes play at 0, so on a port
+                // they share, the Beat Clock or MTC offset is the one asked for.
+                if kind != RouteKind::Notes {
+                    entry.requested_offset_samples = *offset;
+                    entry.offset_samples = effective_offset(*offset, sr);
+                }
                 match kind {
                     RouteKind::Notes => {
                         entry.notes_enabled = true;
