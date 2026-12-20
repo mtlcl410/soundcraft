@@ -471,6 +471,9 @@ pub(crate) struct SignalWatch {
     /// (see `SoundApp::watch_recorded_inputs`), and the status that said so.
     quiet: Vec<usize>,
     quiet_shown: Option<String>,
+    /// The frames the input still being measured had delivered at the last look (see
+    /// `SoundApp::signal_look_due`).
+    waiting_frames: Option<u64>,
 }
 
 impl SignalWatch {
@@ -479,6 +482,7 @@ impl SignalWatch {
     fn opened(&mut self) -> [Option<String>; 3] {
         self.said = None;
         self.quiet.clear();
+        self.waiting_frames = None;
         [self.shown.take(), self.take_note.take(), self.quiet_shown.take()]
     }
 
@@ -503,13 +507,11 @@ impl SoundApp {
     /// ([`soundcraft_playback::record::InputSignal`]): exact zeros on every channel for a second
     /// after the stream opened mean the device sends no audio at this configuration (ASIO4ALL on
     /// a TASCAM Model 12 opened at 44.1 kHz while the interface runs at 48 kHz streams them with
-    /// no error). Pro Tools runs the interface at the session's rate (Reference Guide p. 117);
-    /// here the device rate is the user's choice, so the status line says what was measured and
-    /// what to try (a rate the same input delivered a signal at, else the session's), until the
-    /// signal comes or the devices open again.
-    /// A recording is never stopped or refused for it: digital silence can be real (Pro Tools'
-    /// digital transfer arms Record before the source plays, p. 807), so the take is kept and said
-    /// to be silent.
+    /// no error). The device rate is the user's choice, so the status line says what was measured
+    /// and what to try (a rate the same input delivered a signal at, else the session's), until
+    /// the signal comes or the devices open again.
+    /// A recording is never stopped or refused for it: digital silence can be real (a digital
+    /// transfer is armed before its source plays), so the take is kept and said to be silent.
     pub(super) fn watch_signal(&mut self) {
         use soundcraft_playback::record::InputSignal;
         let Some(r) = &self.recorder else { return };
@@ -533,6 +535,16 @@ impl SoundApp {
             }
         }
         self.watch_recorded_inputs();
+    }
+
+    /// Whether to look at the input again soon (`watch_signal`), rather than at the idle repaint:
+    /// while it is still being measured and delivers, so its silence is said soon after the
+    /// second that tells it. An input that delivered nothing since the last look (its stream
+    /// stopped calling back) stays `Waiting` for as long as it stays so: the idle repaint looks.
+    pub(super) fn signal_look_due(&mut self) -> bool {
+        let frames = self.recorder.as_ref().filter(|r| r.signal() == soundcraft_playback::record::InputSignal::Waiting).map(|r| r.input_frames());
+        let last = std::mem::replace(&mut self.signal.waiting_frames, frames);
+        frames.is_some_and(|f| last != Some(f))
     }
 
     /// While recording, say which recorded input delivers only exact zeros now, for a second or
@@ -1456,6 +1468,21 @@ mod signal_tests {
             khz(rate),
             khz(to)
         )
+    }
+
+    /// An input still being measured is looked at again soon while its stream delivers; one whose
+    /// stream stopped calling back is left to the idle repaint, not looked at five times a second
+    /// for as long as it stays so.
+    #[test]
+    fn an_input_being_measured_is_looked_at_soon_only_while_it_delivers() {
+        let mut app = app();
+        app.recorder = Some(zeros(48_000, 0.1));
+        assert!(app.signal_look_due(), "being measured, and delivering");
+        assert!(!app.signal_look_due(), "nothing delivered since the last look");
+        app.recorder.as_ref().unwrap().listen_for_test(&[0.0; 256 * 12]);
+        assert!(app.signal_look_due(), "delivering again");
+        noise(app.recorder.as_ref().unwrap());
+        assert!(!app.signal_look_due(), "heard: measured");
     }
 
     #[test]
