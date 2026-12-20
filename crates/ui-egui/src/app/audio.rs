@@ -67,26 +67,28 @@ impl SoundApp {
                 self.device_back(Side::Input);
                 self.input_back();
             }
-            Err(e) => {
-                if e.rebuild_output {
-                    let at = self.position();
-                    self.capture_plugin_states();
-                    if self.is_playing() {
-                        self.stop_play();
-                    }
-                    if let Some(player) = self.player.take() {
-                        player.close_editors();
-                        // The old ASIO callback must be dropped before reopening the device.
-                    }
-                    let restored = Player::with_config(self.engine.session_arc(), &self.ui.audio);
-                    self.attach_midi(&restored);
-                    restored.locate(at);
-                    self.player = Some(restored);
-                }
-                self.recorder_failed = true;
-                self.show_device_problem(crate::localized_format!("No audio input: {e}", e = e.message), Side::Input);
+            Err(e) => self.input_open_failed(e),
+        }
+    }
+
+    /// The input did not open on its own (`ensure_input`): say why, and open it no more until a
+    /// user's open or a reopen. A shared ASIO capture that failed took the output's buffers with
+    /// it: the devices open again through the one reopen path, input first where the system
+    /// allows, so playback goes on, that open is the input's one retry, and the reset the driver
+    /// answers it with is told as answering an open of ours.
+    fn input_open_failed(&mut self, e: soundcraft_playback::record::InputOpenError) {
+        if e.rebuild_output {
+            log::warn!("audio input not opened: {}; the shared driver lost the output's buffers, reopening the devices", e.message);
+            if self.is_playing() {
+                self.stop_play();
+            }
+            self.reopen_audio();
+            if self.recorder.is_some() {
+                return;
             }
         }
+        self.recorder_failed = true;
+        self.show_device_problem(crate::localized_format!("No audio input: {e}", e = e.message), Side::Input);
     }
 
     /// Stop the transport, keeping a take in progress, when the audio output fails. An output that
@@ -230,9 +232,8 @@ impl SoundApp {
     }
 
     /// A notice that SoundCraft got a device back by itself is news for a moment: after
-    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it. Pro Tools
-    /// speaks up about its Playback Engine only when it is unavailable (Reference Guide p. 107),
-    /// and a device that runs again is no longer a problem to show (see `device_back`).
+    /// [`RECOVERED_NOTICE_TIME`] it leaves the status line, if the line still shows it: a device
+    /// that runs again is no longer a problem to show (see `device_back`).
     fn retire_recovered_notice(&mut self) {
         let Some((_, shown_at)) = &self.recovered_notice else { return };
         if self.clock_now().saturating_duration_since(*shown_at) < RECOVERED_NOTICE_TIME {
@@ -884,6 +885,23 @@ mod reset_tests {
         let app = app_in_a_long_tail();
         assert!(!app.engine.transport.recording);
         assert!(app.takes_input());
+    }
+
+    /// A shared ASIO capture that fails takes the output's buffers with it. The devices open
+    /// again as every open of SoundCraft's does, input first where the system allows: that open
+    /// is the input's retry, and the reset the driver answers it with counts as answering an
+    /// open of ours.
+    #[test]
+    fn a_capture_failure_that_takes_the_output_down_reopens_the_devices_input_first() {
+        let mut app = frozen_app();
+        app.opened_at = None;
+        app.reset_since_open = true;
+        app.input_open_failed(soundcraft_playback::record::InputOpenError { message: "capture refused".into(), rebuild_output: true });
+        assert!(app.player.is_some(), "the output opens again");
+        assert_eq!(app.opened_at, Some(app.clock_now()), "an open of ours");
+        assert!(!app.reset_since_open);
+        assert!(app.recorder.is_some() || app.recorder_failed, "the input opened with it, or is not tried again on its own");
+        close(&mut app);
     }
 
     fn kept_asking() -> String {
