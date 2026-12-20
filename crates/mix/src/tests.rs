@@ -2943,3 +2943,282 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// The track Track > Create Click Track adds: a mono Aux "Click" (comments "click"), click on.
+fn add_click_track(s: &mut Session) -> TrackId {
+    let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
+    s.track_mut(id).unwrap().comments = CLICK_TRACK_COMMENT.into();
+    s.edit.click = true;
+    id
+}
+
+fn peak_of(o: &[Vec<f32>]) -> f32 {
+    o.iter().flat_map(|c| c.iter()).fold(0.0f32, |m, x| m.max(x.abs()))
+}
+
+#[test]
+fn click_track_fader_mute_inserts_and_solo_govern_the_click() {
+    let mut s = Session::default();
+    let id = add_click_track(&mut s);
+    let base = peak_of(&render_playback(&s, 48_000, 512, false));
+    assert!(base > 0.1, "the Click track plays the click (peak {base})");
+    s.track_mut(id).unwrap().mixer.mute = true;
+    let muted = peak_of(&render_playback(&s, 48_000, 512, false));
+    assert_eq!(muted, 0.0, "a muted Click track still clicks (peak {muted})");
+    s.track_mut(id).unwrap().mixer.mute = false;
+    s.track_mut(id).unwrap().mixer.volume_db = -20.0;
+    let down = peak_of(&render_playback(&s, 48_000, 512, false));
+    assert!(down > 0.0 && down < base * 0.2, "Click fader at -20 dB leaves the click at {down} vs {base}");
+    s.track_mut(id).unwrap().mixer.volume_db = 0.0;
+    // An insert on the Click track processes the click.
+    let mut ins = Insert::new("gain");
+    ins.params.insert("gain".into(), -20.0);
+    s.track_mut(id).unwrap().mixer.inserts[0] = Some(ins);
+    // (Past the first beat: the plug-in glides to its setting from the start.)
+    let late = render_playback(&s, 48_000, 512, false);
+    let through_insert = late.iter().flat_map(|c| c.iter().skip(24_000)).fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(through_insert < base * 0.2, "an insert at -20 dB leaves the click at {through_insert} vs {base}");
+    s.track_mut(id).unwrap().mixer.inserts[0] = None;
+    // Soloing another track silences the click, unless the Click track is solo safe.
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(other).unwrap().mixer.solo = true;
+    assert_eq!(peak_of(&render_playback(&s, 48_000, 512, false)), 0.0, "soloing another track silences the click");
+    s.track_mut(id).unwrap().mixer.solo_safe = true;
+    assert!(peak_of(&render_playback(&s, 48_000, 512, false)) > 0.1, "a solo-safe Click track keeps clicking");
+}
+
+#[test]
+fn click_track_meter_shows_the_click_and_a_send_carries_it() {
+    let mut s = Session::default();
+    let id = add_click_track(&mut s);
+    let bus = s.add_bus("Cue", ChannelFormat::Stereo);
+    s.track_mut(id).unwrap().mixer.output = Route::None;
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.0;
+    s.track_mut(id).unwrap().mixer.sends[0] = Some(send);
+    let cue = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Cue"));
+    s.track_mut(cue).unwrap().mixer.input = Route::Bus(bus);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.metronome = true;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    let meter = eng.meters.get(&id).map_or(0.0, |m| m.peaks.iter().copied().fold(0.0f32, f32::max));
+    assert!(meter > 0.0, "the Click track's meter shows the click");
+    assert!(peak_of(&out) > 0.1, "the click reaches the main output through the send, not its own output");
+    // With no send either, a Click track routed nowhere is silent.
+    s.track_mut(id).unwrap().mixer.sends[0] = None;
+    assert_eq!(peak_of(&render_playback(&s, 48_000, 512, false)), 0.0);
+}
+
+#[test]
+fn count_off_clicks_play_through_the_click_track() {
+    let render_countoff = |s: &Session| {
+        let c = CountOff::at(s, 0, 1);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.metronome = true;
+        eng.monitor_only = true;
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let mut peak = 0.0f32;
+        let mut elapsed = 0;
+        while elapsed < c.length() {
+            eng.countoff = Some((c, elapsed));
+            eng.render(s, 0, 512, &mut out);
+            peak = peak.max(peak_of(&out));
+            elapsed += 512;
+        }
+        peak
+    };
+    let mut s = Session::default();
+    s.edit.click = true;
+    let straight = render_countoff(&s);
+    assert!(straight > 0.1, "with no Click track the count-off clicks on the main output");
+    let id = add_click_track(&mut s);
+    let base = render_countoff(&s);
+    assert!(base > 0.1, "the count-off clicks through the Click track (peak {base})");
+    s.track_mut(id).unwrap().mixer.volume_db = -20.0;
+    let down = render_countoff(&s);
+    assert!(down > 0.0 && down < base * 0.2, "the Click fader turns the count-off down: {down} vs {base}");
+    s.track_mut(id).unwrap().mixer.mute = true;
+    assert_eq!(render_countoff(&s), 0.0, "a muted Click track silences the count-off");
+}
+
+#[test]
+fn without_a_click_track_the_click_goes_straight_to_the_main_output() {
+    let mut s = Session::default();
+    s.edit.click = true;
+    // An ordinary aux does not take the click, and the master fader does not turn it down.
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Aux"));
+    s.track_mut(aux).unwrap().mixer.mute = true;
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.volume_db = -40.0;
+    let straight = render_playback(&s, 48_000, 512, false);
+    assert!(peak_of(&straight) > 0.1);
+    assert_eq!(straight[0], straight[1], "both channels get the click");
+    // A Click track takes the click over; made inactive, it stays silent rather than handing the
+    // click back to the main output.
+    let id = add_click_track(&mut s);
+    s.track_mut(id).unwrap().inactive = true;
+    assert_eq!(peak_of(&render_playback(&s, 48_000, 512, false)), 0.0);
+    // Two Click tracks each play it.
+    s.track_mut(master).unwrap().mixer.volume_db = 0.0;
+    s.track_mut(id).unwrap().inactive = false;
+    let one = peak_of(&render_playback(&s, 48_000, 512, false));
+    add_click_track(&mut s);
+    let two = peak_of(&render_playback(&s, 48_000, 512, false));
+    assert!(two > one * 1.5, "two Click tracks: {two} vs one: {one}");
+}
+
+/// A track insert's lookahead holds every track back: the Click track's click waits as long, so
+/// it stays on the beat of the music.
+#[test]
+fn click_track_stays_in_time_with_delay_compensated_tracks() {
+    let n = 48_000;
+    let mut s = Session::default();
+    let mut pulse = vec![0.0f32; n];
+    pulse[0] = 0.25;
+    s.pool.insert(SourceId(902), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![pulse] })));
+    let music = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Music"));
+    let cid = s.new_clip_id();
+    s.track_mut(music).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "pulse", SourceId(902), 0, 0, n as i64));
+    s.track_mut(music).unwrap().mixer.pan = vec![-1.0];
+    let id = add_click_track(&mut s);
+    s.track_mut(id).unwrap().mixer.pan = vec![1.0];
+    let onset = |c: &[f32]| c.iter().position(|x| x.abs() > 1e-4);
+    let gap = |s: &Session| {
+        let out = render_playback(s, 4096, 512, false);
+        (onset(&out[1]).zip(onset(&out[0])).map(|(click, music)| click as i64 - music as i64), onset(&out[0]))
+    };
+    let (in_time, at) = gap(&s);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let (compensated, later) = gap(&s);
+    assert!(later > at, "the fixture delays the music: {later:?} vs {at:?}");
+    assert_eq!(compensated, in_time, "the click left the beat of the delayed music");
+}
+
+#[test]
+fn a_bounce_with_a_click_track_matches_playback_without_the_click() {
+    let len = 48_000;
+    let (mut s, _) = session_with_dc(0.25, len);
+    let id = add_click_track(&mut s);
+    s.track_mut(id).unwrap().mixer.volume_db = 6.0;
+    // Offline renders (bounces, stems) never print the click, not even through a Click track.
+    let bounce = render_range(&s, Range::new(0, len as i64), 512);
+    let heard = render_playback(&s, len, 512, false);
+    assert!(peak_of(&heard) > peak_of(&bounce), "playback hears the click");
+    s.edit.click = false;
+    let quiet = render_playback(&s, len, 512, false);
+    assert_eq!(bounce, quiet, "the bounce is playback without the click");
+}
+
+/// A hosted insert that only reports a lookahead: the audio passes through.
+struct Lookahead(Box<dyn Plugin>, usize);
+
+impl Plugin for Lookahead {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.0.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.0.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.0.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.0.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.1
+    }
+}
+
+/// Where each click starts in `c`: a sample above the noise floor after a stretch of silence.
+fn click_onsets(c: &[f32]) -> Vec<usize> {
+    let mut quiet = usize::MAX;
+    let mut onsets = Vec::new();
+    for (i, x) in c.iter().enumerate() {
+        if x.abs() > 1e-4 {
+            if quiet >= 2_000 {
+                onsets.push(i);
+            }
+            quiet = 0;
+        } else {
+            quiet = quiet.saturating_add(1);
+        }
+    }
+    onsets
+}
+
+/// A delay compensation longer than a beat holds the Click track's click back past the end of the
+/// count-off and past a loop's end: what the count-off clicked last, and the end of each round, is
+/// still heard, once and on the beat, and nothing from before where the transport starts is.
+#[test]
+fn a_click_held_back_past_the_count_off_keeps_every_beat_once() {
+    let delay: usize = 30_000;
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    add_click_track(&mut s);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lookahead"));
+    let c = CountOff::at(&s, 0, 1);
+    let beat = c.beat_at(1);
+    // From the start of the timeline, from between two beats, and round a loop a beat and a half
+    // long: the count-off, then the transport, played as the callback does.
+    for (from, looped) in [(0, None), (4 * beat + beat / 2, None), (4 * beat, Some(Range::new(4 * beat, 4 * beat + 3 * beat / 2)))] {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.set_external_instances(true);
+        eng.metronome = true;
+        let gain = soundcraft_dsp::create("gain").unwrap();
+        eng.adopt(vec![PreparedInstance {
+            track: latent,
+            slot: 0,
+            id: "clap:test.lookahead".into(),
+            ch: 1,
+            plugin: Box::new(Lookahead(gain, delay)),
+        }]);
+        let total = c.length() as usize + 4 * beat as usize + delay;
+        let mut heard = Vec::with_capacity(total + 512);
+        // Where the beats are heard: the count-off's, then each beat the transport passes.
+        let mut want: Vec<usize> = (0..c.beats()).map(|k| c.beat_at(k) as usize).collect();
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut elapsed, mut pos) = (0, from);
+        while heard.len() < total {
+            let mut n = 512;
+            if elapsed < c.length() {
+                n = n.min((c.length() - elapsed) as usize);
+                eng.countoff = Some((c, elapsed));
+                eng.monitor_only = true;
+                eng.render(&s, from, n, &mut out);
+                elapsed += n as i64;
+            } else {
+                if let Some(l) = looped
+                    && pos >= l.end
+                {
+                    pos = l.start;
+                }
+                if let Some(l) = looped {
+                    n = n.min((l.end - pos) as usize);
+                }
+                eng.countoff = None;
+                eng.monitor_only = false;
+                eng.render(&s, pos, n, &mut out);
+                want.extend((0..n).filter(|i| (pos + *i as i64) % beat == 0).map(|i| heard.len() + i));
+                pos += n as i64;
+            }
+            heard.extend_from_slice(&out[0][..n]);
+        }
+        assert_eq!(eng.track_latency, delay, "the fixture holds every track back");
+        heard.truncate(total);
+        // A blip's first sample is silent.
+        let want: Vec<usize> = want.into_iter().map(|at| at + delay + 1).filter(|at| *at < total).collect();
+        assert_eq!(click_onsets(&heard), want, "from {from}, loop {looped:?}: one click a beat, each held back as long");
+    }
+}
