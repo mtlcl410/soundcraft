@@ -6,23 +6,34 @@ impl SoundApp {
     pub(crate) fn mtc_output_settings(&mut self, ui: &mut egui::Ui) {
         let mut chosen = self.ui.mtc_output_port.clone();
         let mut chosen_id = None;
-        egui::ComboBox::from_label(crate::localization::text("MTC Generator Port"))
+        // The outputs are listed once each time the menu opens, not on every frame it stays open.
+        type Listed = std::sync::Arc<Result<std::collections::BTreeMap<String, String>, String>>;
+        let listed_id = egui::Id::unique("mtc_generator_ports");
+        let menu = egui::ComboBox::from_label(crate::localization::text("MTC Generator Port"))
             .selected_text(chosen.as_deref().unwrap_or(crate::localization::text("None")))
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut chosen, None, crate::localization::text("None"));
-                match soundcraft_playback::midi_sync_output_ids(&self.ui.midi_sync.port_ids) {
+                let listed = ui.ctx().data(|d| d.get_temp::<Listed>(listed_id)).unwrap_or_else(|| {
+                    let listed: Listed = std::sync::Arc::new(soundcraft_playback::midi_sync_output_ids(&self.ui.midi_sync.port_ids));
+                    ui.ctx().data_mut(|d| d.insert_temp(listed_id, listed.clone()));
+                    listed
+                });
+                match listed.as_ref() {
                     Ok(ports) => {
                         for (label, id) in ports {
                             if ui.selectable_value(&mut chosen, Some(label.clone()), label).changed() {
-                                chosen_id = Some(id);
+                                chosen_id = Some(id.clone());
                             }
                         }
                     }
                     Err(e) => {
-                        ui.label(crate::localization::error_text(&e));
+                        ui.label(crate::localization::error_text(e));
                     }
                 }
             });
+        if menu.inner.is_none() {
+            ui.ctx().data_mut(|d| d.remove::<Listed>(listed_id));
+        }
         if chosen != self.ui.mtc_output_port
             && let Err(e) = self.mtc_output_command_with_id(&json!({"port":chosen}), chosen_id)
         {
