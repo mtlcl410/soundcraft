@@ -486,10 +486,9 @@ mod sync_session_tests {
     }
 
     #[test]
-    fn new_session_starts_at_one_hour_and_external_offset_round_trips() {
+    fn session_start_and_external_offset_round_trip() {
         let mut e = Engine::default();
         e.execute("session.new", &json!({})).unwrap();
-        assert_eq!(e.session().format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
         e.execute("setup.session", &json!({"start_timecode":"02:01:03:04","frame_rate":"25","external_offset_frames":-17})).unwrap();
         assert_eq!(e.session().format_position(0, soundcraft_time::TimeFormat::Timecode), "02:01:03:04");
         let loaded = soundcraft_model::Session::from_json(&e.session().to_json().unwrap()).unwrap();
@@ -520,24 +519,27 @@ mod sync_session_tests {
     }
 
     #[test]
-    fn new_session_keeps_the_one_hour_label_when_only_the_rate_changes() {
+    fn a_rate_change_keeps_the_session_start_label() {
         for label in ["23.976", "24", "25", "29.97", "29.97 Drop", "30"] {
             let mut e = Engine::default();
+            e.execute("setup.session", &json!({"start_timecode":"01:00:00:00"})).unwrap();
             let state = e.execute("setup.session", &json!({"frame_rate":label})).unwrap();
             assert_eq!(state["start_timecode"], if label == "29.97 Drop" { "01:00:00;00" } else { "01:00:00:00" }, "{label}");
         }
     }
 
     #[test]
-    fn closing_a_session_creates_a_fresh_one_hour_start() {
+    fn closing_a_session_drops_its_start() {
         let mut e = Engine::new(soundcraft_model::Session::default());
+        e.execute("setup.session", &json!({"start_timecode":"01:00:00:00"})).unwrap();
         e.execute("session.close", &json!({})).unwrap();
-        assert_eq!(e.session().format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
+        assert_eq!(e.session().timecode_start, soundcraft_model::Session::default().timecode_start, "the fresh session's own start");
     }
 
     #[test]
     fn absolute_position_before_start_leaves_selection_and_transport_unchanged() {
         let mut e = Engine::default();
+        e.execute("setup.session", &json!({"start_timecode":"01:00:00:00"})).unwrap();
         e.execute("edit.select", &json!({"start":3200,"end":9600})).unwrap();
         let selection = e.session().edit.selection;
         for (cmd, args) in [("edit.select", json!({"start":"00:00:20:00"})), ("transport.locate", json!({"at":"timecode:00:00:20:00"}))] {

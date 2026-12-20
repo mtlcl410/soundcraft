@@ -446,6 +446,7 @@ mod tests {
     #[test]
     fn counter_and_selection_report_before_start_without_moving() {
         let mut host = SoundApp::new(Default::default(), None, crate::Services::default());
+        host.run("setup.session", json!({"start_timecode":"01:00:00:00"})).unwrap();
         host.run("edit.select", json!({"start":100,"end":200})).unwrap();
         let selection = host.engine.session().edit.selection;
         for (cmd, args) in [("transport.locate", json!({"at":"00:00:20:00"})), ("edit.select", json!({"start":"00:00:20:00"}))] {

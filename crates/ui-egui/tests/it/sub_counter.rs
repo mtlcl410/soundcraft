@@ -79,6 +79,7 @@ fn the_sub_counter_menu_changes_its_format() {
 #[test]
 fn the_main_counter_rejects_a_label_before_session_start() {
     let mut rig = Rig::new();
+    rig.app.run("setup.session", serde_json::json!({"start_timecode":"01:00:00:00"})).unwrap();
     rig.app.run("view.main_counter", serde_json::json!({"format":"timecode"})).unwrap();
     rig.app.run("edit.select", serde_json::json!({"start":48_000,"end":96_000})).unwrap();
     rig.frames(2);

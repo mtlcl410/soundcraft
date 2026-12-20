@@ -1046,6 +1046,7 @@ mod tests {
         use soundcraft_playback::midi::MidiInputs;
         for use_keyboard in [false, true] {
             let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.run("setup.session", json!({"start_timecode":"01:00:00:00"})).unwrap();
             app.midi_inputs = Some(MidiInputs::with_port_names(vec![], vec!["Clock".into()]));
             app.run("setup.mtc", json!({"input":"Clock","online":true})).unwrap();
             app.service_mtc_chase();
