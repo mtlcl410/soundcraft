@@ -248,9 +248,8 @@ pub(crate) fn host(cfg: &AudioConfig) -> cpal::Host {
 /// input device (by name). `None` when every choice is present, or nothing was chosen (the
 /// defaults are no choice). An automatic reopen (after a device reset) checks this before opening
 /// anything, so that a device unplugged under a running stream is waited for instead of replaced
-/// with the default (see `SoundApp::reopen_audio`): Pro Tools keeps unavailable hardware in the
-/// session as inactive (Reference Guide p. 58) and asks the user for another Playback Engine
-/// rather than choosing one (p. 107).
+/// with the default (see `SoundApp::reopen_audio`): a device that is away is kept as the choice,
+/// and choosing another is left to the user.
 ///
 /// Looking a device up lists the audio system's devices. On ASIO cpal 0.18 loads each driver in
 /// the list (ASIOInit/ASIOExit) up to the one named, and lists nothing while another driver is

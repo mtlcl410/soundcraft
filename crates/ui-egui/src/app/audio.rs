@@ -68,9 +68,8 @@ impl SoundApp {
 
     /// Open the audio devices of `ui.audio` at launch, input first where it can (see
     /// [`Self::open_audio_devices`]). A device or audio system the user chose that is not there is
-    /// not replaced: Pro Tools, when "the previously selected Playback Engine is unavailable",
-    /// prompts the user "to select a new Playback Engine the next time you launch" (Reference Guide
-    /// p. 107) rather than choosing one. SoundCraft keeps the choice, runs the silent clock, says on
+    /// not replaced: choosing another device is left to the user. SoundCraft keeps the choice, runs
+    /// the silent clock, says on
     /// the status line that the device is not connected and where to choose another, and opens it by
     /// itself once it is connected (`watch_device_return`), with no step for the user. Without this, on
     /// Windows with the UFX unplugged before launch, the launch opened ASIO4ALL in its place and stayed
@@ -653,10 +652,10 @@ impl SoundApp {
     /// An `automatic` reopen never puts another device in place of the one the user chose: when
     /// that device (or its audio system) is missing, as when an interface is unplugged and its
     /// driver asks for a reset, SoundCraft keeps the choice, runs the silent clock, says so, and
-    /// reopens the device when it is back (`watch_device_return`). Pro Tools keeps unavailable
-    /// hardware as inactive rather than replacing it (Reference Guide p. 58) and leaves the choice
-    /// of another Playback Engine to the user (p. 107). A user's open (Apply, Reconnect) still
-    /// falls back to the default device, and says which device opened.
+    /// reopens the device when it is back (`watch_device_return`); choosing another device is left
+    /// to the user. A user's open (Apply, Reconnect) still falls back to the default device, and
+    /// says which device opened. Only the input missing, on another device than the output, does
+    /// not keep the output from opening (`input_only`).
     fn reopen_audio(&mut self, automatic: bool) {
         let at = self.close_audio();
         self.signal_measured_anew();
@@ -825,7 +824,7 @@ impl SoundApp {
     /// runs again (`watch_device_return`). Under ASIO4ALL an unplugged interface leaves the driver
     /// listed and the driver stops calling back; the user had to press Reconnect after plugging it
     /// back in. Like a chosen device that went away (`wait_for_device`), it is kept rather than
-    /// replaced (Pro Tools Reference Guide p. 58).
+    /// replaced.
     ///
     /// `cause` says what happened ("“ASIO4ALL v2” stopped asking for audio"), `status` all of it;
     /// `cut`: it stopped a recording, which the status says again when the device is back. What
@@ -923,9 +922,8 @@ impl SoundApp {
     /// closed again and tried again later ([`retry_delay`]), and the status line keeps naming the
     /// device that went away. Windows, ASIO4ALL with a TASCAM Model 12 unplugged while recording:
     /// the driver stayed listed, its reopen called back with exact zeros, and the status said "is
-    /// back"; plugging the Model 12 back in then reached nothing. Pro Tools keeps unavailable
-    /// hardware as inactive (Reference Guide p. 58) and shows unavailable hardware inputs and
-    /// outputs as such (p. 97): a device whose interface is away is not shown as back.
+    /// back"; plugging the Model 12 back in then reached nothing. A device whose interface is away
+    /// is not shown as back.
     pub(super) fn watch_device_return(&mut self, arrival: bool) {
         let busy = self.engine.transport.recording || self.is_playing();
         let now = self.clock_now();
@@ -1399,9 +1397,8 @@ impl SoundApp {
     /// Record pressed with audio tracks armed (see `start_recording`): whether the pass waits for
     /// the device to be reopened first. A pass started on a device that does not run records
     /// exact zeros: on Windows, ASIO4ALL with a TASCAM Model 12 unplugged and plugged back in while
-    /// stopped recorded 6 s of zeros on the first Record. Pro Tools stops on errors of its audio
-    /// engine during playback and recording unless told to ignore them (Reference Guide p. 118):
-    /// SoundCraft does not start a pass on a device that has not shown it runs.
+    /// stopped recorded 6 s of zeros on the first Record. SoundCraft does not start a pass on a
+    /// device that has not shown it runs.
     ///
     /// - A device waited for, or open, whose interface is known to be away: the press says so and
     ///   records nothing.
@@ -2088,9 +2085,8 @@ impl SoundApp {
     /// endpoint listed, the silence is that interface's absence, not a rate's or a clock's: the
     /// device is kept, closed and waited for, and the status line names the interface (Windows:
     /// launched with the TASCAM Model 12 unplugged, ASIO4ALL opened without it and the status
-    /// blamed the rate or the clock; plugged in, nothing reopened it). Pro Tools shows unavailable
-    /// hardware inputs as such (Reference Guide p. 97). With the interface listed, the rate or
-    /// clock advice stays.
+    /// blamed the rate or the clock; plugged in, nothing reopened it). With the interface listed,
+    /// the rate or clock advice stays.
     fn input_silent(&mut self, here: OpenInput, channels: usize) {
         let recording = self.engine.transport.recording;
         let busy = recording || self.is_playing();
@@ -3840,7 +3836,7 @@ mod device_return_tests {
     /// Windows: "ASIO Fireface USB" saved, the UFX unplugged before launch. The launch
     /// logged "is not available; using the default" and opened ASIO4ALL. Now nothing else opens:
     /// the choice is kept, the status says the device is not connected and where to choose
-    /// another (Pro Tools p. 107), and it opens by itself once it is connected.
+    /// another, and it opens by itself once it is connected.
     #[test]
     fn a_saved_device_missing_at_launch_is_not_replaced_and_opens_when_connected() {
         let mut app = app();
