@@ -523,6 +523,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                     "buffer_frames": player.device_buffer,
                     "health": h,
                     "input": input,
+                    "waiting_for": app.device_wait(),
                 }))
             }
             None => err("no audio output"),

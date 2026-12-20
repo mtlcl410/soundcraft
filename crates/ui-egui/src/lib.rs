@@ -387,6 +387,9 @@ pub struct SoundApp {
     /// The chosen device that went away, looked for until it is back (see
     /// `SoundApp::wait_for_device`).
     awaiting: Option<app::AwaitDevice>,
+    /// The chosen input device that is missing while the output runs, looked for until it is
+    /// back (see `SoundApp::watch_input_return`).
+    input_away: Option<app::InputAway>,
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,

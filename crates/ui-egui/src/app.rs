@@ -16,7 +16,7 @@ mod midi;
 mod playback;
 mod plugins;
 
-pub(crate) use audio::{AwaitDevice, InterfaceWatch, SignalWatch};
+pub(crate) use audio::{AwaitDevice, InputAway, InterfaceWatch, SignalWatch};
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -52,6 +52,7 @@ impl SoundApp {
             input_problem: None,
             signal: Default::default(),
             awaiting: None,
+            input_away: None,
             find_missing: soundcraft_playback::devices::missing_choice,
             open_devices: SoundApp::open_audio_devices,
             endpoints: None,
