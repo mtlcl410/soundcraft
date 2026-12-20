@@ -20,7 +20,15 @@ const MIDI_FILTER_KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         option!("options.destructive_punch", "DestructivePunch", "options.destructive_punch"),
-        cmd!(noundo "options.transport_online", "Transport Online", ["Options"], Some("Cmd+J"), "{value?: bool} (toggles when omitted)", always, |_, _| Err(EngineError::Unsupported("Transport Online needs a playback host".into()))),
+        cmd!(
+            noundo "options.transport_online",
+            "Transport Online",
+            ["Options"],
+            Some("Cmd+J"),
+            "{value?: bool} (toggles when omitted) — chases incoming MTC in the desktop app. Headless there is no MIDI input to chase, so it stays offline: value false, applied: false",
+            always,
+            transport_online
+        ),
         option!("options.dynamic_transport", "Dynamic Transport", "options.dynamic_transport"),
         option!(
             "options.marker_target_follows_selection",
@@ -228,6 +236,15 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
     }))
+}
+
+/// Headless `options.transport_online`: there is no MIDI timecode input to chase, so the
+/// transport stays offline whatever is asked, and the result says nothing was applied.
+fn transport_online(_: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("value").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("options.transport_online", "`value` must be a boolean"));
+    }
+    Ok(json!({"flag": "options.transport_online", "value": false, "applied": false}))
 }
 
 fn disk_allocation(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -688,6 +705,16 @@ mod tests {
         let mut e = Engine::default();
         let r = e.execute("setup.keyboard_shortcuts", &json!({})).unwrap();
         assert!(r["shortcuts"].as_array().unwrap().iter().any(|x| x["id"] == "edit.undo"));
+    }
+
+    #[test]
+    fn headless_transport_online_answers_that_it_stays_offline() {
+        let mut e = Engine::default();
+        for p in [json!({}), json!({"value": true}), json!({"value": false})] {
+            let r = e.execute("options.transport_online", &p).unwrap();
+            assert_eq!((r["value"].clone(), r["applied"].clone()), (json!(false), json!(false)), "{p}: no timecode input headless");
+        }
+        assert!(e.execute("options.transport_online", &json!({"value": "on"})).is_err());
     }
 
     #[test]
