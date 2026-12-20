@@ -103,7 +103,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let devices: Vec<String> = text(&s.edit, "midi.studio.devices").map(|t| t.split('|').map(str::to_string).collect()).unwrap_or_default();
             Ok(json!({"devices": devices}))
         }),
-        cmd!(noundo "setup.midi_beat_clock", "MIDI Beat Clock...", ["Setup", "MIDI"], None, "{enabled?, ports?: {name:{enabled,offset_samples}}, compensation?} (desktop host)", always, |_, _| Err(EngineError::Unsupported("MIDI sync settings require the desktop host".into()))),
+        cmd!(
+            noundo "setup.midi_beat_clock",
+            "MIDI Beat Clock...",
+            ["Setup", "MIDI"],
+            None,
+            "{enabled?, ports?: {name:{enabled,offset_samples}}, compensation?} — sends Beat Clock in the desktop app. Headless keeps the session's enabled, destination and offset (samples), which the desktop app takes over, and returns applied: false; ports, compensation and port_ids are this machine's and need the desktop app",
+            always,
+            beat_clock
+        ),
         cmd!(noundo "setup.midi_sync_status", "MIDI Sync Diagnostics", [], None, "{} (desktop host reports port timers)", always, |_, _| Ok(json!({"audio_device_open":false,"output":null}))),
         cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{filter?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
@@ -227,6 +235,40 @@ fn engine_settings(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
         "sample_rate": s.sample_rate.hz(),
         "bit_depth": s.bit_depth,
         "delay_compensation": s.edit.delay_compensation,
+    }))
+}
+
+/// Headless `setup.midi_beat_clock`: the session's own Beat Clock settings, as before the desktop
+/// app kept them per port. The desktop app takes them over the first time it opens the session.
+/// Nothing sends a clock here, so the result says `applied: false`.
+fn beat_clock(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "setup.midi_beat_clock";
+    if let Some(key) = ["ports", "compensation", "port_ids"].into_iter().find(|k| p.get(k).is_some()) {
+        return Err(EngineError::Unsupported(format!("{id}: `{key}` is this machine's MIDI port setting and needs the desktop app")));
+    }
+    let enabled = match p.get("enabled") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(id, "`enabled` must be a boolean"))?),
+    };
+    if p.get("offset").is_some_and(|v| !v.as_f64().is_some_and(f64::is_finite)) {
+        return Err(bad(id, "`offset` must be a number of samples"));
+    }
+    if p.get("destination").is_some_and(|v| !v.is_string()) {
+        return Err(bad(id, "`destination` must be a string"));
+    }
+    let s = e.session_mut();
+    if let Some(on) = enabled {
+        s.edit.set_flag("midi.beat_clock", on);
+    }
+    store_value(&mut s.edit, p, "offset", "midi.beat_clock.offset", -1e7, 1e7);
+    if let Some(d) = str_param(p, "destination") {
+        set_text(&mut s.edit, "midi.beat_clock.destination", Some(d));
+    }
+    Ok(json!({
+        "applied": false,
+        "enabled": s.edit.flag("midi.beat_clock"),
+        "offset": s.edit.value("midi.beat_clock.offset", 0.0),
+        "destination": text(&s.edit, "midi.beat_clock.destination"),
     }))
 }
 
@@ -651,6 +693,25 @@ mod tests {
         let mut e = Engine::default();
         let r = e.execute("setup.keyboard_shortcuts", &json!({})).unwrap();
         assert!(r["shortcuts"].as_array().unwrap().iter().any(|x| x["id"] == "edit.undo"));
+    }
+
+    #[test]
+    fn headless_beat_clock_keeps_the_session_settings_and_refuses_the_machine_ones() {
+        let mut e = Engine::default();
+        let r = e.execute("setup.midi_beat_clock", &json!({"enabled": true, "destination": "DIN", "offset": -240})).unwrap();
+        assert_eq!(r["applied"], false, "headless sends no clock: {r}");
+        assert_eq!((r["enabled"].clone(), r["destination"].clone(), r["offset"].clone()), (json!(true), json!("DIN"), json!(-240.0)));
+        let kept = soundcraft_model::MidiBeatClock::from_session(e.session());
+        assert_eq!((kept.enabled, kept.destination, kept.offset), (true, Some("DIN"), -240), "what the desktop app takes over");
+        for machine in [
+            json!({"ports": {"DIN": {"enabled": true, "offset_samples": 0}}}),
+            json!({"compensation": {"beat_clock": true}}),
+            json!({"port_ids": {}}),
+        ] {
+            let err = e.execute("setup.midi_beat_clock", &machine).unwrap_err();
+            assert!(err.to_string().contains("desktop"), "{machine}: {err}");
+        }
+        assert!(e.execute("setup.midi_beat_clock", &json!({"enabled": "yes"})).is_err());
     }
 
     #[test]
