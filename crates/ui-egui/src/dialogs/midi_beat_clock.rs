@@ -48,10 +48,12 @@ impl MidiBeatClock {
                 let changed = ui
                     .horizontal(|ui| {
                         let enabled = crate::widgets::checkbox(ui, &mut port.enabled, name.as_str()).changed();
-                        let label = ui.label(crate::localization::text("Offset (samples)"));
+                        ui.label(crate::localization::text("Offset (samples)"));
+                        // Each row's field is named for its port: one shared name says nothing
+                        // about which output it calibrates.
                         let offset = ui
                             .add(egui::DragValue::new(&mut port.offset_samples).range(-limit..=limit).clamp_existing_to_range(false))
-                            .labelled_by(label.id)
+                            .accessible_name(format!("{} {name}", crate::localization::text("Offset (samples)")))
                             .changed();
                         ui.label(format!("{:.2} ms", port.offset_samples as f64 * 1000. / sr));
                         if port.offset_samples.unsigned_abs() > limit as u64 {
@@ -83,7 +85,11 @@ impl MidiBeatClock {
         {
             ui.ctx().copy_text(status.to_string());
         }
-        super::buttons_enabled(ui, "OK", enter, !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled)).then(|| {
+        let ready = !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled);
+        if !ready {
+            ui.label(crate::localization::text("No MIDI output"));
+        }
+        super::buttons_enabled(ui, "OK", enter, ready).then(|| {
             self.settings.port_ids.retain(|label, _| self.settings.ports.contains_key(label));
             json!({"enabled": self.settings.enabled, "ports": self.settings.ports, "port_ids": self.settings.port_ids})
         })
