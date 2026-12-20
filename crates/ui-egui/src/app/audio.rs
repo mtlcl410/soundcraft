@@ -9,6 +9,20 @@ impl SoundApp {
             || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
     }
 
+    /// The UI state to keep with the preferences: the open one, but with the rate the user chose
+    /// where a rate fallback replaced it for this run (see `input_silent`), so a failure that
+    /// passes does not lose the user's choice.
+    pub fn ui_to_save(&self) -> std::borrow::Cow<'_, crate::UiState> {
+        match self.signal.chosen_rate {
+            Some(rate) => {
+                let mut ui = self.ui.clone();
+                ui.audio.sample_rate = rate;
+                std::borrow::Cow::Owned(ui)
+            }
+            None => std::borrow::Cow::Borrowed(&self.ui),
+        }
+    }
+
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
     /// transport position, and keeps it as `ui.audio`. Plugin instances and their editors are
     /// recreated with the new player. Refused while recording, which would lose the take; `ui.audio`
@@ -23,6 +37,8 @@ impl SoundApp {
         // A signal the old input delivered since the last frame's look counts, by its own system.
         self.note_heard();
         self.signal.user_open(&cfg);
+        // The user's own choice: what is kept from now on.
+        self.signal.chosen_rate = None;
         self.ui.audio = cfg;
         self.auto_reopens.clear();
         // The new player starts stopped: so does the transport, as with Reconnect.
@@ -504,6 +520,9 @@ pub(crate) struct SignalWatch {
     /// lands on that rate, the user's choice of it or of Device default), its silence is only
     /// said. One goes once it delivers a signal.
     left: Vec<OpenInput>,
+    /// The rate the user chose that a fallback (see `left`) replaced for this run: kept with the
+    /// preferences (`SoundApp::ui_to_save`) until the user applies another configuration.
+    chosen_rate: Option<Option<u32>>,
     /// The status of the last rate fallback and when it was, kept over a reset its reopen brings.
     note: Option<(String, web_time::Instant)>,
     /// The status that said the last take is silent, to go once the devices open again.
@@ -696,6 +715,8 @@ impl SoundApp {
             log::info!("audio input silent: going back to {to} Hz, where “{}” last delivered a signal", here.device);
             let (name, rate) = (here.device.clone(), here.rate);
             self.signal.left.push(here);
+            // For this run: the rate the user chose stays the one kept (`ui_to_save`).
+            self.signal.chosen_rate.get_or_insert(self.ui.audio.sample_rate);
             self.ui.audio.sample_rate = Some(to);
             self.reopen_devices();
             self.say_fallback(&name, rate, to);
@@ -1640,6 +1661,29 @@ mod signal_tests {
         app.recorder = Some(r);
         app.watch_signal();
         assert_eq!(app.ui.status, "");
+    }
+
+    /// A rate fallback is for this run: a failure that passes must not lose the rate the user
+    /// chose, so the preferences keep it until the user applies another configuration.
+    #[test]
+    fn a_rate_fallback_keeps_the_users_saved_rate() {
+        let mut app = app();
+        let system = app.ui.audio.system.clone();
+        app.signal.heard = Some(OpenInput { system, device: DEV.into(), rate: 48_000 });
+        app.ui.audio.sample_rate = Some(44_100);
+        app.recorder = Some(zeros(44_100, 1.0));
+        app.watch_signal();
+        assert_eq!(app.ui.audio.sample_rate, Some(48_000), "this run goes back");
+        assert_eq!(app.ui_to_save().audio.sample_rate, Some(44_100), "the saved choice stays the user's");
+        app.reconnect_audio();
+        assert_eq!(app.ui_to_save().audio.sample_rate, Some(44_100), "Reconnect reopens what runs; the choice stays");
+        let mut cfg = app.ui.audio.clone();
+        cfg.sample_rate = Some(96_000);
+        app.apply_audio_config(cfg).unwrap();
+        assert_eq!(app.ui_to_save().audio.sample_rate, Some(96_000), "the user's new choice");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
     }
 
     /// The same input delivered a signal at 48 kHz, then only zeros once the user chose 44.1 kHz:

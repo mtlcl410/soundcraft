@@ -81,7 +81,7 @@ impl eframe::App for App {
         self.0.ui.ui_scale = self.0.extra.ui_scale;
         // Saved now rather than at exit: the recent list matters most after a crash.
         if self.0.take_recent_changed() {
-            save_prefs(&self.2, &self.0.ui);
+            save_prefs(&self.2, &self.0.ui_to_save());
         }
         // With the system menu bar there is no egui bar showing the window and dirty state, so the
         // title carries them; elsewhere the egui menu bar already does.
@@ -109,7 +109,7 @@ impl eframe::App for App {
     }
     fn on_exit(&mut self) {
         self.0.close_autosave();
-        save_prefs(&self.2, &self.0.ui);
+        save_prefs(&self.2, &self.0.ui_to_save());
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
         }
