@@ -58,4 +58,7 @@ builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; M
 4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
    per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
 
-Mac Core Audio results at e03a41264: running now; added to this file in a later plans commit (expected values above are the pass criteria).
+Mac Core Audio results at e03a41264 (all PASS, xruns 0): PT1 one C3 of 19300 (1 wrap, held 0.399 s) / 67275 (2 wraps,
+held 1.401 s); PT2 clip from 288000 with E3 only; PT2b clip 48000+96000 E3 only; PT2c clip from 432000 E3 only; PT3 two
+clips (C3 | E3), third recorded 0; PT5 clip from 144000 with E3; ADV1 one C3 of 62300 (held 1.297 s); ADV2-ADV5 as expected;
+RR8 10/10 confirmed; RR7 is now one note from the end of the round before running past the loop end (~14900 long).
