@@ -3637,29 +3637,26 @@ mod device_return_tests {
         }
     }
 
-    /// The default output, where this machine has one: a reopen whose callbacks run is the
-    /// device back.
+    /// A reopen whose output calls back is the device back, and the status line says so.
     #[test]
     fn a_reopen_whose_callbacks_run_is_the_device_back() {
         let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
         app.find_missing = |_| None;
+        app.open_devices = opens_the_default;
         app.output_trouble(super::OutputTrouble::Stalled, "Speakers".into(), 48_000);
         assert_eq!(app.ui.status, "Audio output: “Speakers” stopped asking for audio. SoundCraft reopens it when it is back.");
         settle_probe(&mut app);
-        if app.awaiting.as_ref().is_some_and(|a| a.stopped.as_ref().is_some_and(|s| s.check.is_some())) {
-            std::thread::sleep(super::RUN_CHECK + std::time::Duration::from_millis(200));
-            app.watch_device_return(false);
-            // That look came long after the last: the next, a tick later, decides.
-            std::thread::sleep(super::DEVICE_TICK);
-            app.watch_device_return(false);
-            if app.awaiting.is_none() {
-                assert!(app.ui.status.ends_with("is back. SoundCraft reopened it."), "{}", app.ui.status);
-            } else {
-                assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.tries), Some(1), "did not call back");
-            }
-        } else {
-            assert_eq!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).map(|s| s.tries), Some(1), "no output here");
-        }
+        assert!(app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.check.is_some()), "reopened, being checked");
+        // From here the app's clock runs only as the test says.
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.player.as_ref().unwrap().callbacks_for_test(50);
+        app.advance_test_clock(super::RUN_EARLY + std::time::Duration::from_millis(10));
+        app.watch_device_return(false);
+        app.player.as_ref().unwrap().callbacks_for_test(1);
+        app.advance_test_clock(super::DEVICE_TICK);
+        app.watch_device_return(false);
+        assert!(app.awaiting.is_none(), "back: {}", app.ui.status);
+        assert!(app.ui.status.ends_with("is back. SoundCraft reopened it."), "{}", app.ui.status);
         if let Some(p) = app.player.take() {
             p.stop();
         }
@@ -5065,10 +5062,9 @@ mod device_return_tests {
         reopen_as_asio4all(&mut app, 0);
         feed(app.recorder.as_ref().unwrap(), true, 1);
         LIST.lock().unwrap().clear();
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        look(&mut app);
-        let s = app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).expect("still waited for");
-        assert!(s.check.is_none(), "the reopen was closed");
+        look_until(&mut app, "the departure did not end the reopen", |app| {
+            app.awaiting.as_ref().and_then(|a| a.stopped.as_ref()).is_some_and(|s| s.check.is_none())
+        });
         assert!(!app.ui.status.contains("SoundCraft reopened it"), "{}", app.ui.status);
     }
 
