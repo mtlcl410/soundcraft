@@ -1,0 +1,323 @@
+## Batch 11 hands-on script (FINAL 2026-12-21; runs on Windows ONLY after the user's direct grant and time window)
+
+```
+Pro Tools comparison, batch 11: items never measured in the reference. 15 core cases (ordered by PR relevance),
+4 optional, 2 key cases. Pro Tools windows only.
+
+When to run: only after the user's direct grant and time window in the Windows session. When the grant comes,
+pause the Windows queue at a safe point (no build or test half-done), run this batch, do the end-state checks, then
+resume the queue. If the window runs short, stop after any whole case: the cases are in priority order.
+
+Rules:
+- Pro Tools windows only. No Windows settings and no Model 12 settings are changed (no driver panel, no sound
+  control panel, no language/IME change). Don't change the Playback Engine H/W Buffer Size.
+- Scratch session only: "ptc-b11" in a scratch folder. Saves happen only inside it (11-1f, 11-18). At the end it is
+  closed with Don't Save, and nothing else is opened or changed.
+- Anything changed in Preferences, Options, I/O Setup, MIDI Input Enable or Playback Engine is written down first and
+  put back at the end of the case (and checked again at the end).
+- Input: the IME takes letter keys, Shift+Space, "[" and Ctrl+".". So use menus, the Transport window buttons, the
+  mouse, and digits typed into value fields (that worked in batches 8 and 9). Modifier-clicks (Ctrl-click,
+  Alt-click, Shift-click, right-click) are mouse actions and are fine; if one does nothing, say so and go on.
+  Synthetic keys reach Pro Tools only for some commands (batch 10). Menus work: Play Edit = Edit > Selection > Play
+  Edit.
+- Keys (cases marked "needs keys") only if the user grants keys. The en-US layout for K1/K2 is added and removed
+  ONLY by the user's own grant (as in batch 10). Without a key grant, skip those cases and say "skipped: no key
+  grant".
+- Record = click Record in the Transport, then Play. Stop = the Stop button. Undo = Edit menu (write down the exact
+  Undo text each time it is asked for).
+- MIDI notes: the peer's script sends them into the teVirtualMIDI port "SYN" (note-on/off, velocity 100 unless
+  given). Log each send with its time after the Play click (ms). Notes used: C3 = 60, D3 = 62, E3 = 64, F3 = 65,
+  G3 = 67. Each note is 250 ms long unless the step says otherwise.
+- Report positions in Min:Secs to the ms (Window > MIDI Event List, or the MIDI editor), plus the clip start/end.
+
+Setup (in Pro Tools only, about 10 min):
+- New session "ptc-b11" (scratch folder): 48 kHz, WAV, 24-bit. Tempo 120, 4/4. Main counter Min:Secs. Edit mode
+  Slip, Grid off. Options: Link Timeline and Edit Selection ON.
+- Options: QuickPunch, TrackPunch, DestructivePunch, Destructive Record, Loop Record, Loop Playback OFF.
+  Pre/Post-Roll OFF. Countoff OFF. Delay Compensation ON. Low Latency Monitoring OFF. Metronome Click OFF (until a
+  case turns it on).
+- MIDI input: Setup > MIDI > MIDI Input Enable. Write down whether SYN is listed and enabled. Enable SYN only if it
+  is off (write that down; it is switched back off at the end). Nothing else in that dialog is changed.
+- Tracks: "Audio 1" mono audio, input IN 1. "Audio 2" mono audio, input IN 1. "Inst 1" stereo Instrument track
+  with an instrument that ships with Pro Tools (e.g. Xpand!2, a piano patch), MIDI input SYN (or All). "Aux 1"
+  stereo Aux, input No Input. All outputs to the main pair.
+- Write down (fresh values, used again at the end): Preferences > Operation "Audio Track Record Lock", "Transport
+  Record Lock", "Timeline Insertion/Play Start Marker Follows Playback"; Preferences > MIDI "Global MIDI Playback
+  Offset" and "Default Thru Instrument"; Setup > Playback Engine "Ignore Errors During Playback/Record" and
+  "Minimize Additional I/O Latency"; Setup > Click/Countoff values.
+
+Cases, in run order (tag: what input it needs; minutes):
+
+11-19. Retrospective Record for MIDI (#2821). [mouse/menu only + SYN notes by script; 30 min]
+    Guide p.830-832: Events > Retrospective Record writes the MIDI played during playback to the record-enabled
+    MIDI/Instrument track "matching the time of the original performance"; it may be applied during playback.
+    Hands-on 2026-12-14 (group I) already saw: nothing while stopped; only the last playback pass is kept; the clip
+    spans play start..Stop; a second Retro Record right after the first adds no notes. This block settles the open
+    cases. Use the MENU only (Events > Retrospective Record), never Alt+Shift+Z.
+    Setup: Inst 1 Record Enable ON, MIDI input SYN (or All). The transport is NOT record-armed. Insertion at 0.0
+    unless a step says otherwise. Open Window > MIDI Event List for Inst 1. Before each sub-case, make Inst 1 empty
+    again (Edit > Undo the Retrospective Record until Inst 1 is empty) and write down the Undo text the first time.
+    For each sub-case report: every note on Inst 1 (pitch, start, length, velocity), the clip start/end, the Undo
+    text, and anything that differs from what the script sent.
+    a. Two passes. Play; C3 at +1.0 s, D3 at +2.0 s; Stop at about +3.0 s. Put the insertion back at 0 if it moved.
+       Play again; E3 at +1.5 s, F3 at +2.5 s; Stop at about +3.5 s. Events > Retrospective Record.
+       Is it pass 2 only (E3, F3), or both passes (C3, D3 too)? Clip span?
+    b. Retro, new pass, retro again. Play; C3 at +1.0; Stop at +2.0; Retro Record (report). Do NOT undo. Insertion
+       back to 0. Play; E3 at +1.5; Stop at +3.0; Retro Record again. Report Inst 1 now: C3 once (from the first
+       Retro), C3 twice (the second capture holds pass 1 again), or E3 only added? How many Undo steps empty it?
+    c. Last 100 ms before Stop (repeat 3 times; the script sends the note, then clicks Stop after the stated gap).
+       c1. Play; C3 at +1.0; D3 note-on at about +2.0 and note-off 50 ms later; Stop 100 ms after the D3 note-on.
+           Retro Record. Is D3 kept (position, length)?
+       c2. As c1, but E3 note-on 50 ms before Stop and the note-off 300 ms AFTER Stop. Kept? Its length (to Stop,
+           to the clip end, 0 / one tick)?
+    d. Loop playback. Select 2.0-4.0 s on Inst 1 (type 0:02.000 / 0:04.000 into Start/End if dragging is hard).
+       Options > Loop Playback ON. Insertion = 2.0. Play (round 1 starts at 2.0; times below are after the Play
+       click, the timeline position in brackets).
+       d1. C3 at +0.5 [2.5, round 1]. D3 note-on at +1.8 [3.8, round 1], held over the wrap, note-off at +2.3 [2.3,
+           round 2]. E3 at +3.0 [3.0, round 2]. Stop at +4.8 [2.8, round 3]. Retro Record.
+           Report: is round 1's C3 kept together with round 2's E3, or only the last round? How is D3 written
+           (3.8-4.0 plus 2.0-2.3 as two notes; one note 3.8 with a length of 0.5 s running past the loop end; a
+           whole-loop note; dropped)? The clip start/end (2.0-4.0, or the whole played span)? One clip or several?
+       d2. A key held for MORE than one round: D3 note-on at +1.8 [3.8, round 1], note-off at +4.2 [2.2, round 3]
+           (two wraps). E3 at +4.4 [2.4, round 3]. Stop at +5.0. Retro Record. How is D3 written (does it cover the
+           whole loop, two pieces, three pieces)? Where is E3?
+       d3. Repeat d2 with the note-off at +2.2 [2.2, round 2] (one wrap) for comparison.
+       Options > Loop Playback OFF after d.
+    e. Locate while playing (click the ruler).
+       e1. Insertion 0. Play; C3 at +1.0 [1.0]; at +2.0 click the timeline ruler at 6.0 s (playback jumps); D3 at
+           +3.0 (expected about 7.0); Stop at +4.0. Retro Record. Where do C3 and D3 land? Is C3 (before the
+           locate) kept at all? Clip span (0..2, 6..Stop, or one clip)?
+       e2. As e1, but D3 note-on at +1.8 (held across the ruler click) and note-off at +2.3. How is D3 written
+           (ends at the locate, continues at 6.0, dropped)?
+       e3. As e2, but two ruler clicks quickly: 6.0 s at +2.0 and 9.0 s about 0.3 s later; D3 held across both
+           (on +1.8, off +2.6); E3 at +3.5. Where are D3 and E3?
+    f. While stopped, then Play.
+       f1. Stopped at 0: C3 (250 ms). Wait 1 s. Play; D3 at +1.0; Stop at +2.0. Retro Record. Is C3 kept (where)?
+       f2. Stopped at 0: E3 note-on, keep holding. Click Play; E3 note-off at +0.5. D3 at +1.0. Stop at +2.0. Retro
+           Record. Is E3 kept (start at the play start 0.0? length?) or dropped?
+    g. Retro Record DURING playback. Insertion 0. Play; C3 at +1.0, D3 at +2.0; at about +3.0 choose Events >
+       Retrospective Record while it plays. Report at once: does playback continue; what was written (C3, D3; clip
+       start/end; does the clip end at the moment of the command)? Then E3 at +4.0; Stop at +5.0. Retro Record
+       again: is E3 added? Are C3/D3 written a second time?
+    h. A pass that ends by itself, then Play again (no Stop click). Select 1.0-3.0 s on Inst 1 (Loop Playback OFF).
+       Play (it stops by itself at 3.0); C3 at +0.5. As soon as it has stopped, click Play again; E3 at +0.5; let it
+       stop by itself. Retro Record. Which pass is written (E3 only, both, neither)? Clip span?
+    Put back: Inst 1 disarmed, Loop Playback OFF, selection cleared. Leave Inst 1's last result in place only if
+    needed for screenshots, then empty it.
+
+11-18. Nudging a range inside a clip, twice and by more than its length (#2725 range nudge). [needs keys: numeric
+    keypad + and -, which worked in batch 7 without the en-US layout; there is no Nudge menu command in the guide. No
+    key grant, or the keys do nothing: skip 11-18 and say so; 15 min]
+    Edit mode Slip, Grid off, Link Timeline and Edit Selection ON.
+    Base: a Tone (or any non-silent) clip 0-6 s on Audio 1, named "T" (AudioSuite > Other > Signal Generator, or
+    import any audio file and trim it). Nudge value 0:00.500 (type it into the Nudge field). File > Save; File >
+    Revert to Saved between a-f.
+    a) Selector: select 2.5-3.5 s on Audio 1 (no clip selected). Press keypad + once. Report every clip on Audio 1
+       (start/end, name), and whether 2.5-3.0 s still shows the original waveform (batch 7 45b said the original
+       stays under the new clip). Play 2.0-4.5 s: is the 2.5-3.0 s material heard twice (once at 2.5, again at
+       3.0)? Edit menu Undo text.
+    b) Without changing the selection (it should now be 3.0-4.0), press + again. Report the clips: is 2.5-3.5 now a
+       gap, or does the original still play under it? Undo twice: back to one clip 0-6 s?
+    c) Revert. Select 2.5-3.5, press keypad - three times (1.5 s back, longer than the 1 s range). Report the clips:
+       is the selected material at 1.0-2.0 AND still at 2.5-3.5 (a copy), or is 2.5-3.5 a gap?
+    d) Revert. Separate T at 2.5 and 3.5 (Edit > Separate Clip > At Selection) and click the middle clip with the
+       Grabber; press + once. Report the clips: does a whole clip leave a gap at 2.5-3.0 where (a) did not?
+    e) Revert. Shuffle mode. Select 2.5-3.5 (no clip selected), press + once. Report the clips: is the clip after
+       the range covered (overlapped) or pushed later? Then press - twice: does it move back past 2.5? Slip again.
+    f) (from the #2725 review) Two clips: X at 0.42-0.46 s and W at 0.625-1.25 s on Audio 1 (separate and delete
+       from T, or import). Select 0.42-0.625 s (X plus the empty space up to W) and press keypad + twice. After each
+       press report: where X is, whether W was cut or moved, and the Edit selection start/end.
+    One Edit window screenshot after each of a-f. Revert to Saved at the end.
+
+11-16. Selection after a trim (#2723, MintTee review). [mouse/menu only; 5 min]
+    Edit mode Slip, Link Timeline and Edit Selection ON.
+    a) One clip on Audio 1 at 0-4 s. Click it with the Grabber so the whole clip is selected (0-4 s). With the Trim
+       tool, drag its end to 3 s. Report the Edit selection start/end afterwards (the counters).
+    b) Put Audio 1 and Audio 2 in an edit group (Track > Group, Edit group, active), with a clip 0-4 s on each.
+       Click one clip with the Grabber (both get selected). Trim one clip's end to 3 s. Report: are both clips
+       trimmed, and what are the Edit selection start/end and the selected tracks?
+    c) As b, trim the start to 1 s. Same report.
+    Delete the group and the clips.
+
+11-17. Count-off phase when the start is between beats (#1936). [mouse/menu only; 5 min]
+    120 bpm, 4/4 (a beat = 0.5 s). Options > Metronome Click ON; Setup > Click/Countoff: Countoff 1 bar, "Only
+    during countoff" off. Pre-roll OFF. Options > Countoff ON. Insertion at 2.25 s (half a beat after the beat at
+    2.0 s). Click Play (playback, not record).
+    Do the count-off clicks fall on the timeline's beat grid (so the first grid beat after the count-off is at
+    2.5 s, with a short gap after the last count-off click), or are they counted back from 2.25 s (four clicks
+    0.5 s apart ending 0.5 s before 2.25, i.e. 0.25 s off the grid)? If the click can be recorded through a bus
+    into Audio 2 (Click track output to a bus, Audio 2 input that bus, record), report the click onset times;
+    otherwise report what you see on the counter and hear. Put Countoff, Click and Click/Countoff back.
+
+11-5. Click through the Click track (#2830). [mouse/menu only; 15 min]
+    Watch the main output meter (Audio tracks are empty). Options > Metronome Click ON; Setup > Click/Countoff:
+    "During play and record".
+    a. No Click track in the session: play 4 s. Is any click heard / does the main meter move?
+    b. Track > Create Click Track. Play: click on the meter. Mute the Click track: silent? Fader to -20 dB (type it
+       or drag): quieter by about 20 dB? Unmute, fader back to 0.
+    c. Track > Duplicate the Click track (two Click tracks): is the click louder (about +6 dB), or the same? Delete
+       the duplicate.
+    d. Click track output set to no output (Output selector > no output): silent? Put it back. Then right-click
+       the track name > Make Inactive: silent? Make it active again.
+    e. Solo Audio 1 (empty): is the click silenced? Report the Click track's Solo button look (solo-safe?). Unsolo.
+    f. Countoff ON (1 bar), Click track muted, arm Audio 1 and Record: are the count-off clicks heard? Stop. Undo
+       the take. Unmute, Countoff OFF, disarm.
+    g. File > Bounce Mix (0-4 s, WAV, no import, into the scratch session folder). File > Import > Audio, to a new
+       track: is the click in the bounce? Delete the imported track.
+    Delete the Click track; Metronome Click back as written down.
+
+11-6. Output / Send > Track (route into an existing track) (#2824). [mouse/menu only; 12 min]
+    a. Audio 1 Output selector > Track: list the tracks offered. Is Audio 2 (input IN 1) offered? Is Inst 1? Is
+       Aux 1 (input No Input)?
+    b. Choose Aux 1. Report: Audio 1's output name now; Aux 1's input name now; is a new bus made (Setup > I/O >
+       Bus tab: its name and width)? Undo text. Undo: are both tracks back as before? Redo.
+    c. Audio 2 Output selector > Track > Aux 1 (Aux 1's input is now that bus): is the same bus reused, or a new
+       one made (Aux 1's input changes)?
+    d. Set Audio 2's input to No Input. Audio 1 Send A selector > Track: is Audio 2 offered now? Choose Audio 2:
+       send's bus name, Audio 2's input name, the send level it starts at, Undo text.
+    e. Output > Track on Aux 1 itself: is Aux 1 (itself) or a track that already feeds it offered?
+    Also do a. once from the Mix window's output selector (the PR body says the Mix window item is not yet checked
+    by hand): same list? Undo back to the start of 11-6; check Setup > I/O > Bus has no bus left from this case.
+
+11-9. Global MIDI Playback Offset in a bounce (#2825). [mouse/menu only + digits in a field; 10 min]
+    Inst 1: one short note C3 at about 1.000 s (send it from SYN while recording, or draw it with the Pencil).
+    Write down its exact start (Event List).
+    a. Offset 0: File > Bounce Mix, 0-3 s, WAV, no import. Name "off0".
+    b. Preferences > MIDI > Global MIDI Playback Offset = 4800 samples. Bounce again, "off4800".
+    c. Import both bounces to new audio tracks. Report each one's note onset (zoom in; the counter at the start of
+       the waveform). Does "off4800" start 4800 samples (0.100 s) later, earlier, or the same?
+    Put the offset back as written down; delete the imported tracks and the note.
+
+11-1. Record Safe (per-track protect from arming) (#1923). [mouse/menu only; 10 min]
+    a. Ctrl-click Audio 1's Record Enable button. How does it look (grey?). Edit menu: is there an Undo entry for
+       it (exact text)?
+    b. Plain click Audio 1's Record Enable: does it arm? Any message?
+    c. Arm Audio 2 (plain click), then Ctrl-click Audio 2's (lit) Record Enable: is it disarmed and made safe,
+       refused, or something else?
+    d. Clear Audio 2's safe (Ctrl-click again) and disarm it. Alt-click Audio 2's Record Enable (arm all): which
+       tracks arm? Does safe Audio 1 stay unarmed? Does Inst 1 arm?
+    e. Disarm all. Ctrl-Alt-click any Record Enable: which tracks go safe (Inst 1 too)? Ctrl-Alt-click again.
+    f. Leave Audio 1 safe. File > Save (scratch session only), File > Close Session, reopen ptc-b11: is Audio 1
+       still safe?
+    Clear all safes at the end.
+
+11-8. Wait for Note (#1937; batch 2 case 10 was inconclusive). [mouse/menu only + SYN notes by script; 10 min]
+    View > Transport > MIDI Controls ON. Check: SYN enabled in MIDI Input Enable; Inst 1 input SYN (or All), armed.
+    Countoff OFF. Click the Wait for Note button (lit). Insertion 4.0 s.
+    a. Click Record, then Play. Report what the Transport shows (Play/Record blinking? counter at 4.0?). If it just
+       starts recording, report that and stop: Wait for Note isn't taking effect here (say what is lit).
+    b. While waiting, send one note from SYN: does recording start at 4.000 and is the note at 4.000? Stop after
+       2 s. Undo.
+    c. Again waiting (Record, Play). Click the ruler at 1.0 s: does the wait move to 1.0, start playback without
+       recording, or cancel? Then send a note: where does it land? Stop. Undo if anything was recorded.
+    d. Again waiting. Click Stop: anything created (clip, Undo entry)? Counter position?
+    Wait for Note OFF, MIDI Controls view as found, Inst 1 disarmed.
+
+11-2. Transport Record Lock, Record button while armed (record-locks follow-up 4a). [mouse/menu only; 4 min]
+    Preferences > Operation: Transport Record Lock ON (Audio Track Record Lock as found). Arm Inst 1. Record about
+    2 s (no notes needed), Stop. The Record button should stay solid (transport armed).
+    Now, still stopped, click the Record button once: does it disarm the transport without anything moving, start a
+    record pass, or something else? Report the button state and the counter. Undo the take.
+
+11-3. Transport Record Lock with Audio Track Record Lock OFF (follow-up 5). [mouse/menu only; 5 min]
+    Transport Record Lock ON, Audio Track Record Lock OFF. Arm Audio 1 only. Record about 2 s, Stop (transport stays
+    armed, Audio 1 disarmed). Click Play: the "No tracks record-enabled" modal should appear (as in G(1)). After OK:
+    is the Record button still solid (armed) or off? Then arm Audio 1 again and click Play: does it record straight
+    away (no Record click), or only play? Stop, undo the takes.
+    Put both preferences back as written down.
+
+11-4. Ignore Errors During Playback/Record (dropout-report). [mouse/menu only; 15 min]
+    a. Report its value on this fresh install (as written down in Setup).
+    b. Set it OFF. Make the session overload without touching the buffer: on Inst 1 add heavy plug-ins (several
+       reverbs or the instrument's heaviest patch), then Track > Duplicate Inst 1 (with inserts) a few times, until
+       plain playback shows an error. Write down the error dialog text and number, and where the counter stops.
+    c. Still OFF: arm Audio 1, Record from 0; let it run until the error (or 10 s). Report: does the transport stop
+       at the error; is a clip on Audio 1 (from where to where); a file in the Clip List; the Undo text; where the
+       counter is.
+    d. Set it ON (same load). Record 10 s on Audio 1. Report: does it run to the end; any message or warning during
+       or after; the clip length; anything shown in Window > System Usage.
+    Remove the duplicated tracks and heavy inserts; put the option back as written down. If the PC never overloads
+    with plug-ins that ship with Pro Tools, say so and skip b-d (don't change the buffer).
+
+11-7. Half-Speed Record (#1927, mouse route). [mouse/menu only + SYN notes by script; 8 min]
+    Insertion at 2.0 s. Arm Audio 1 and Inst 1. Click Record (transport armed). Right-click the Play button >
+    Half-Speed (if that item exists; otherwise Shift-click Play). Click Play if it hasn't started. Let it run about
+    4 s of wall-clock time (a SYN note once per second), then Stop.
+    Report: did it record (Record lit)? How fast did the counter move (about 2 s per 4 s?)? The Audio 1 clip
+    start/end on the timeline; the file's length (Clip List whole-file clip) and sample rate; Inst 1's notes:
+    positions. Play it back at normal speed: is the clip length the timeline length? Undo text. Right-click Play >
+    back to normal. Undo the take, disarm.
+
+11-10. Low Latency Monitoring and a zero-latency insert (#1754). [mouse/menu only; 5 min]
+    Options > Low Latency Monitoring ON. Audio 1: output to the main pair, armed. Insert A = an EQ (e.g. EQ3 7-band,
+    zero latency), insert B = a plug-in with latency (the limiter used in group A, 1024 samples).
+    Report which inserts are shown in the "taken out of path" colour (blue): only B, or A and B? The Mix window dly
+    row value for Audio 1 with LLM on. LLM OFF, remove the inserts, disarm.
+
+11-11. Input path / sub-path deleted or renamed while a track uses it (#1769). [mouse/menu only; 10 min]
+    Setup > I/O > Input tab: New Path "Test In", stereo, on the IN 1-2 channels, with its two mono sub-paths (note
+    their names). OK.
+    a. Audio 2 input = the left sub-path of "Test In". Setup > I/O: rename "Test In" to "Test In B" (letters: if
+       the IME blocks typing, use digits, e.g. rename to "2", and say so). OK. What does Audio 2's input show?
+    b. Setup > I/O: delete the left sub-path only. OK. What does Audio 2's input show (name kept in italics /
+       greyed, "no input", another path)? Can Audio 2 still be armed / does its meter react?
+    c. Audio 2 input = "Test In B" (stereo main path) on a new stereo track if needed. Delete the main path. OK.
+       Same questions.
+    d. Is any of a-c on the Edit > Undo list?
+    Delete whatever is left of "Test In" so I/O Setup is as found. Don't press Default.
+
+Optional (if the window allows, in this order):
+
+11-15. QuickPunch one file per pass (#1924). [mouse/menu only; 4 min]
+    Options > QuickPunch ON. Arm Audio 1, Play from 0; click Record at about 1 s and 2 s (punch in, out), again at
+    3 s and 4 s, Stop at 5 s. Report: files written, clips on the track and in the Clip List (names), Undo text, one
+    Undo removes both punches? QuickPunch OFF.
+
+11-13. MIDI Live Mode and recorded MIDI position (#1896, #1893). [mouse/menu only + SYN script; 15 min]
+    Only if the peer's SYN script can take what Pro Tools sends to SYN and send it straight back as input (or
+    timestamp it). New MIDI track "Src", output SYN, with 8 notes on the beats 1.0-4.5 s (Pencil, Grid 1/4). Inst 1
+    input SYN, armed. No other track has input SYN or All; MIDI Thru OFF (no feedback loop).
+    a. MIDI Live Mode OFF, no insert on Inst 1: record 0-6 s. Each recorded note's start vs the Src note (Event
+       List, samples or ms).
+    b. Insert the 1024-sample limiter on Inst 1 (Delay Compensation ON). Record again (undo a first).
+    c. Options > MIDI Live Mode ON (if the item exists). Record again with the limiter. Then remove the limiter,
+       record once more.
+    Report the four offsets (recorded minus Src) and whether the Mix window dly for Inst 1 changes with Live Mode.
+    Live Mode OFF, MIDI Thru as found, delete Src.
+
+11-12. MIDI Input Display (#1895). [mouse/menu only + SYN notes; 5 min]
+    View > Other Displays > MIDI Input Display ON (or where it sits in this version). Send from SYN: C3; then
+    C3+E3+G3 together; then C3+G3. Report what it shows each time and how long it stays after the notes end. Is
+    there a MIDI In / Out indicator in the Transport? Turn it off.
+
+11-14. Destructive Record on unusual files (#1894). [mouse/menu only; 12 min]
+    Options > Destructive Record ON. Use COPIES placed in the scratch folder only (never an original file). For
+    each, put the clip on Audio 1 at 0, arm, record 1-2 s over it, Stop:
+    a. a WAV imported with "Add" (not copied into the session's Audio Files folder);
+    b. a 44.1 kHz WAV imported without conversion, if the import dialog allows it;
+    c. an MP3 or AAC file (what does import do with it?).
+    Report per file: refused (dialog text), written in place (did the added file change?), copied first, or
+    converted. Destructive Record OFF.
+
+Appendix K (needs keys AND the en-US layout, added by the user and removed by the user afterwards, as in batch 10;
+pre-check first: Shift+Space while stopped starts half-speed playback):
+K1. Cancel take (#1934). [needs keys: Ctrl+.; 8 min] Arm Audio 1, Record from 0, at about 3 s press Ctrl+.
+    Report: does recording stop and the take disappear (clip, Clip List, file, Undo entry)? Does playback stop or
+    continue? Same during a Loop Record pass (loop 2-6, cancel in round 2: which rounds are kept?). Loop Record OFF.
+K2. Record-lock follow-up 4b. [needs keys: F12, Ctrl+Space; 5 min] Transport Record Lock ON, Inst 1 armed, record
+    2 s and Stop (transport armed). Press F12 (record): does a pass start at once from the insertion point? Stop:
+    still armed? Then Ctrl+Space: same questions. Undo the takes; Transport Record Lock back as written down.
+
+End-state checks (5 min):
+- Every value written down in Setup is back (Preferences Operation/MIDI, Playback Engine, Click/Countoff, Options
+  menu, MIDI Input Enable: SYN back to how it was, I/O Setup: no "Test In", no extra bus).
+- File > Close Session > Don't Save (ptc-b11). Pro Tools left as found (quit it if it was not running before).
+- IME state as before; language list as before (en-US gone if it was added for K); the session's usual end-state
+  checks (Prefs, p5, check 25 PASS). Then resume the Windows queue.
+
+Time: setup 10 + core 15 cases about 2 h 40 min + end-state 5 = about 2 h 55 min. Optional 4 cases about 36 min;
+appendix K about 15 min with the en-US add/remove. Everything: about 3 h 45 min.
+
+Report each case with the exact texts and numbers you saw, and anything that didn't match a step. Results to
+batch11-results.md in the same style as batch 10.
+```
