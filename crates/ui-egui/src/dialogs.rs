@@ -518,10 +518,20 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
-pub(crate) fn port_offset_field(ui: &mut egui::Ui, offset: &mut i64, rate: soundcraft_time::SampleRate, limited_lead_us: Option<u64>) -> bool {
+pub(crate) fn port_offset_field(
+    ui: &mut egui::Ui,
+    port: &str,
+    offset: &mut i64,
+    rate: soundcraft_time::SampleRate,
+    limited_lead_us: Option<u64>,
+) -> bool {
     let limit = soundcraft_playback::max_sync_offset_samples(rate);
-    let caption = ui.label(crate::localization::text("Offset (samples)"));
-    let changed = ui.add(egui::DragValue::new(offset).range(-limit..=limit).clamp_existing_to_range(false)).labelled_by(caption.id).changed();
+    let caption = crate::localization::text("Offset (samples)");
+    ui.label(caption);
+    // Named for its port: in a list of ports, one shared name says nothing about which output
+    // the field calibrates.
+    let field = egui::DragValue::new(offset).range(-limit..=limit).clamp_existing_to_range(false);
+    let changed = ui.add(field).accessible_name(format!("{caption} {port}")).changed();
     ui.label(format!("{:.2} ms", *offset as f64 * 1000. / rate.as_f64()));
     if offset.unsigned_abs() > limit as u64 {
         ui.label(crate::localized_format!(
@@ -1221,6 +1231,8 @@ mod tests {
         assert_eq!(app.engine.revision, revision);
         let prefs = serde_json::to_string(&app.ui).unwrap();
         app.run("session.new", json!({"name":"Next"})).unwrap();
+        assert_eq!(app.run("setup.midi_beat_clock", json!({})).unwrap()["ports"], ports, "a new session keeps the ports");
+        // Saved with the preferences and read back.
         app.ui = serde_json::from_str(&prefs).unwrap();
         assert_eq!(app.run("setup.midi_beat_clock", json!({})).unwrap()["ports"], ports);
         assert!(app.run("setup.midi_beat_clock", json!({"destination":"A".repeat(1025)})).is_err());

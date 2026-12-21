@@ -47,7 +47,7 @@ impl SoundApp {
                 .and_then(|status| status.ports.get(name))
                 .filter(|p| p.advance_limited && p.requested_offset_samples == offset)
                 .and_then(|p| p.device_lead_us);
-            if ui.horizontal(|ui| crate::dialogs::port_offset_field(ui, &mut offset, self.engine.session().sample_rate, limited_lead)).inner
+            if ui.horizontal(|ui| crate::dialogs::port_offset_field(ui, name, &mut offset, self.engine.session().sample_rate, limited_lead)).inner
                 && let Err(err) = self.mtc_output_command(&json!({"offset_samples":offset}))
             {
                 self.ui.status = crate::localization::error_text(&err);

@@ -51,7 +51,7 @@ impl MidiBeatClock {
                             .and_then(|status| status.ports.get(&name))
                             .filter(|p| p.advance_limited && p.requested_offset_samples == port.offset_samples)
                             .and_then(|p| p.device_lead_us);
-                        let offset = super::port_offset_field(ui, &mut port.offset_samples, rate, limited_lead);
+                        let offset = super::port_offset_field(ui, &name, &mut port.offset_samples, rate, limited_lead);
                         if !available.contains(&name) {
                             ui.label(crate::localization::text("The saved MIDI output is unavailable."));
                         }
@@ -68,7 +68,11 @@ impl MidiBeatClock {
         {
             ui.ctx().copy_text(status.to_string());
         }
-        super::buttons_enabled(ui, "OK", enter, !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled)).then(|| {
+        let ready = !self.settings.enabled || self.settings.ports.values().any(|p| p.enabled);
+        if !ready {
+            ui.label(crate::localization::text("No MIDI output"));
+        }
+        super::buttons_enabled(ui, "OK", enter, ready).then(|| {
             self.settings.port_ids.retain(|label, _| self.settings.ports.contains_key(label));
             json!({"enabled": self.settings.enabled, "ports": self.settings.ports, "port_ids": self.settings.port_ids})
         })
