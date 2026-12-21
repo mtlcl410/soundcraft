@@ -152,7 +152,12 @@ enum Cmd {
         looped: Option<Range>,
     },
     Stop,
-    Locate(Samples),
+    Locate {
+        /// The number of this move, counted with the Plays ([`Player::locate`]), handed on to
+        /// Retrospective Record.
+        id: u64,
+        at: Samples,
+    },
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
     /// Slots given a new state whose new instance could not be made: their old one goes.
@@ -212,7 +217,8 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
-    /// Play commands sent so far: the number of the last one ([`Player::play`]).
+    /// Play and Locate commands sent so far: the number of the last one ([`Player::play`],
+    /// [`Player::locate`]).
     plays: AtomicU64,
     side: Mutex<Side>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -720,9 +726,14 @@ impl Player {
         let _ = self.tx.send(Cmd::Stop);
     }
 
-    pub fn locate(&self, at: Samples) {
+    /// Move the playhead to `at`. Returns the number of this move, counted with the Plays: once
+    /// the audio thread has applied it, a mark of Play with that number follows what was played
+    /// before it in the queue for Retrospective Record ([`midi::RetroMidi::PLAY`]).
+    pub fn locate(&self, at: Samples) -> u64 {
         self.shared.position.store(at, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Locate(at));
+        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let _ = self.tx.send(Cmd::Locate { id, at });
+        id
     }
 
     pub fn set_speed(&self, speed: f32) {

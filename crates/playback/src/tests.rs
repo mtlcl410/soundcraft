@@ -473,7 +473,7 @@ fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
 #[test]
 fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_locate() {
     use std::time::{Duration, Instant};
-    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate(96_000))] {
+    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate { id: 0, at: 96_000 })] {
         let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
         let t0 = Instant::now();
@@ -510,7 +510,7 @@ fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_lo
 #[test]
 fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
     use std::time::{Duration, Instant};
-    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
+    for (label, jump) in [("PlayFrom", Cmd::Play { id: 0, from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate { id: 0, at: 24_000 })] {
         let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
         st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
         let t0 = Instant::now();
@@ -1161,7 +1161,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             before = out.iter().fold(before, |m, x| m.max(x.abs()));
         }
         assert!(before > 0.1, "{plugin}: the clip plays before the locate");
-        tx.send(Cmd::Locate(1_000_000)).unwrap();
+        tx.send(Cmd::Locate { id: 0, at: 1_000_000 }).unwrap();
         for _ in 0..8 {
             st.fill(&mut out, 2);
             assert!(out.iter().all(|x| x.abs() < 1e-6), "{plugin}: audio from before the locate");
@@ -1206,7 +1206,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             fresh.extend_from_slice(&out);
         }
         tx.send(Cmd::Stop).unwrap();
-        tx.send(Cmd::Locate(48_000)).unwrap();
+        tx.send(Cmd::Locate { id: 0, at: 48_000 }).unwrap();
         tx.send(Cmd::Play { id: 0, from: 48_000, end: None, looped: None }).unwrap();
         let mut heard = 0.0f32;
         for _ in 0..20 {
@@ -1219,7 +1219,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
         compared += 1;
         tx.send(Cmd::Stop).unwrap();
         st.fill(&mut out, 2);
-        tx.send(Cmd::Locate(0)).unwrap();
+        tx.send(Cmd::Locate { id: 0, at: 0 }).unwrap();
         st.fill(&mut out, 2);
         tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
         for (b, want) in fresh.chunks(out.len()).enumerate() {
@@ -1689,6 +1689,9 @@ fn the_stop_of_a_playback_is_marked_after_what_was_played_up_to_it() {
     let mut retro = Vec::new();
     feed.take_retro(&mut retro);
     assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, 0x90], "the release is still on the way");
+    // The mark follows with the next read of the queue: anything played up to the Stop that
+    // arrived after this one goes in ahead of it.
+    st.fill(&mut out, 2);
     st.fill(&mut out, 2);
     retro.clear();
     feed.take_retro(&mut retro);
@@ -1771,7 +1774,7 @@ fn retrospective_midi_heard_before_the_first_loop_round_stays_at_the_play_start(
 }
 
 #[test]
-fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_for_each_round_between() {
+fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_of_the_rounds_between() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     let mut out = vec![0.0f32; 2048];
@@ -1788,8 +1791,8 @@ fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_for_each_round_b
     feed.receive(0, &[0x90, 62, 100]);
     feed.set_clock(1 + 2 * 42_646);
     st.fill(&mut out, 2);
-    // Two rounds and more on (about 102 000 frames): key 60 is let go. Two marks say it was
-    // held over a whole round.
+    // About 102 000 frames on, three rounds after the one key 62 was heard in: key 60 is let
+    // go. One mark says how many rounds lie between.
     for _ in 0..100 {
         st.fill(&mut out, 2);
     }
@@ -1800,8 +1803,8 @@ fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_for_each_round_b
     let mut retro = Vec::new();
     feed.take_retro(&mut retro);
     let (play, wrap) = (midi::RetroMidi::PLAY, midi::RetroMidi::WRAP);
-    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [play, 0x90, 0x90, wrap, wrap, 0x80, 0x80], "{retro:?}");
-    assert!(retro.iter().filter(|e| e.is_wrap()).all(|e| e.at == 96_000), "at the loop end");
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [play, 0x90, 0x90, wrap, 0x80, 0x80], "{retro:?}");
+    assert!(retro.iter().filter(|e| e.is_wrap()).all(|e| e.at == 96_000 && e.rounds() == 3), "at the loop end: {retro:?}");
     // A new Play counts the rounds anew.
     tx.send(Cmd::Play { id: 2, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
     st.fill(&mut out, 2);
@@ -1810,6 +1813,117 @@ fn retrospective_midi_heard_in_a_later_round_comes_after_a_mark_for_each_round_b
     retro.clear();
     feed.take_retro(&mut retro);
     assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [play, 0x90]);
+}
+
+#[test]
+fn retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // About 150 000 frames: three rounds and more.
+    for _ in 0..147 {
+        st.fill(&mut out, 2);
+    }
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let rounds: Vec<u16> = retro.iter().filter(|e| e.is_wrap()).map(|e| u16::from_be_bytes([e.data1, e.data2])).collect();
+    assert_eq!(rounds, [3], "{retro:?}");
+    assert_eq!(retro.iter().filter(|e| e.play().is_none() && !e.is_wrap()).count(), 2);
+}
+
+#[test]
+fn retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    // A loop shorter than a callback: every callback goes round it once or more.
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 49_000)) }).unwrap();
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    // A key pressed and let go 6000 frames back: before the Play. Nothing was heard
+    // before the play start, and no round came between them and the Play.
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(1 + 125_000);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    retro.retain(|e| e.play().is_none());
+    assert_eq!(retro.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 48_000), (0x80, 48_000)], "{retro:?}");
+}
+
+#[test]
+fn retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // The callback has read the MIDI queue. Before it reads its commands the key is let go and
+    // Stop follows: the release was played before the Stop.
+    let (f, tx2) = (Arc::clone(&feed), tx.clone());
+    let done = Arc::new(AtomicBool::new(false));
+    let d = Arc::clone(&done);
+    st.before_commands = Some(Box::new(move || {
+        if !d.swap(true, Ordering::Relaxed) {
+            f.receive(0, &[0x80, 60, 0]);
+            let _ = tx2.send(Cmd::Stop);
+        }
+    }));
+    st.fill(&mut out, 2);
+    // Played after the Stop: not kept.
+    feed.set_clock(2);
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, 0x90, 0x80, midi::RetroMidi::STOP], "{retro:?}");
+    // A Stop and a Play read together: the Stop's mark still comes first.
+    tx.send(Cmd::Play { id: 2, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Play { id: 3, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    let marks = retro.iter().map(|e| (e.status, e.play())).collect::<Vec<_>>();
+    assert_eq!(marks, [(midi::RetroMidi::PLAY, Some(2)), (midi::RetroMidi::STOP, None), (midi::RetroMidi::PLAY, Some(3))]);
+}
+
+#[test]
+fn a_locate_while_playing_is_marked_like_a_play_after_what_was_played_before_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    for _ in 0..50 {
+        st.fill(&mut out, 2);
+    }
+    // The loop went round; the key is let go, and the transport moves inside the loop.
+    feed.receive(0, &[0x80, 60, 0]);
+    tx.send(Cmd::Locate { id: 2, at: 60_000 }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let marks = retro.iter().map(|e| (e.status, e.play())).collect::<Vec<_>>();
+    let (play, wrap) = (midi::RetroMidi::PLAY, midi::RetroMidi::WRAP);
+    assert_eq!(marks, [(play, Some(1)), (0x90, None), (wrap, None), (0x80, None), (play, Some(2)), (0x90, None)], "{retro:?}");
+    assert!(retro[5].at >= 60_000, "heard after the move: {retro:?}");
 }
 
 #[test]
@@ -3241,7 +3355,7 @@ fn a_loop_pass_moved_back_stops_where_it_was_heard_after_the_move() {
     }
     // A key at 4096 - 128, then the playhead moves back to 100.
     feed.receive(0, &[0x90, 60, 100]);
-    tx.send(Cmd::Locate(100)).unwrap();
+    tx.send(Cmd::Locate { id: 0, at: 100 }).unwrap();
     st.fill(&mut out, 2);
     let pass = feed.end_pass();
     tx.send(Cmd::Recording(false, pass)).unwrap();
@@ -3263,7 +3377,7 @@ fn a_loop_pass_moved_while_a_round_is_owed_records_what_follows_from_the_new_pla
     // The render is at 1024 of the second round, which the player has not heard yet: that round
     // is owed. The playhead moves to 100, and a key comes a callback later, within the first
     // output latency after the move.
-    tx.send(Cmd::Locate(100)).unwrap();
+    tx.send(Cmd::Locate { id: 0, at: 100 }).unwrap();
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     st.fill(&mut out, 2);
@@ -3337,7 +3451,7 @@ fn a_move_read_with_the_end_of_a_pass_does_not_move_what_the_pass_recorded() {
     st.fill(&mut out, 2);
     // The callback renders from 1024; the key went down 3 ms (144 frames) before it read its
     // commands. The move to 48 000 is the next pass's floor, not this one's.
-    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate(48_000));
+    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate { id: 0, at: 48_000 });
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
 }
 
@@ -3349,7 +3463,7 @@ fn a_move_read_with_the_end_of_a_loop_pass_does_not_move_where_the_pass_stopped(
     tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: Some(Range::new(0, 8192)) }).unwrap();
     let mut out = vec![0.0f32; 2048];
     st.fill(&mut out, 2);
-    let (rec, pass) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate(6_000));
+    let (rec, pass) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Locate { id: 0, at: 6_000 });
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144)]);
     assert_eq!(feed.stopped_at(pass), Some(1024), "where the pass stopped, not where the playhead moved to");
 }
@@ -3530,7 +3644,7 @@ fn a_pass_moved_back_places_what_follows_where_it_was_heard_after_the_move() {
     st.fill(&mut out, 2);
     // The playhead moves back to 1000 and renders 1000..2024; a key 1 ms (48 frames) before the
     // next callback is not held behind the one written at 48 961 before the move.
-    tx.send(Cmd::Locate(1_000)).unwrap();
+    tx.send(Cmd::Locate { id: 0, at: 1_000 }).unwrap();
     feed.set_clock(42_666);
     st.fill(&mut out, 2);
     feed.set_clock(62_999);
