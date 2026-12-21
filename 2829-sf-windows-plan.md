@@ -8,8 +8,8 @@ the user's OK.
 
 | Role | Branch (fork) | Head | What it is |
 |---|---|---|---|
-| B plain (WASAPI) | `wintest/2829-sf` | **9c1584f28** | 9692da962 + the fix |
-| B ASIO | `wintest/2829-sf-with-1737` | **974c87786** | `wintest/fix-otf-punch-playhead-with-1737` 2d35e73d2 (the #1737 test base of the earlier otf runs) + 9c1584f28 |
+| B plain (WASAPI) | `wintest/2829-sf` | **4c0e9c501** | 9692da962 + 9c1584f28 (MIDI take start) + eb8c9227e (loop end) + 4c0e9c501 (arming) |
+| B ASIO | `wintest/2829-sf-with-1737` | **29ee465f1** | `wintest/fix-otf-punch-playhead-with-1737` 2d35e73d2 (the #1737 test base of the earlier otf runs) + the three commits |
 | A' ASIO (old PR head) | `wintest/fix-otf-punch-playhead-with-1737` | 2d35e73d2 | the PR before this fix (shows the lost note) |
 | A ASIO (audio baseline) | `wintest/main-76c0a0cfd-with-1737` | 847047198 | main + #1737, as in `asio-plan.md` |
 
@@ -18,7 +18,13 @@ the user's OK.
 What the fix does: the audio thread writes down where the player was hearing as the pass was begun (the playhead
 less the age of the Record press and the output latency, like the place of any entry), once, at the first callback
 that writes for the pass. Two atomics in `MidiFeed`, no allocation or locks. The MIDI take of a pass punched in on
-the fly starts there; the audio takes keep the engine's playhead (the earlier otf fix is unchanged).
+the fly starts there; the audio takes keep the engine's playhead.
+
+eb8c9227e: a punch read while the engine stands at the loop end starts at the loop start (sfaok's second point).
+4c0e9c501: the input used to be armed before the playhead was read, with the MIDI take begun in between, and a
+callback in that gap placed the take one buffer late (1 of 30 on the Mac loop). `Recorder::arm` now reads the playhead
+on both sides of arming and arms again when a callback moved it (INFO log line "... armed again"); on the #1737 head
+the first-capture latch is cleared on each arming.
 
 Rules as in `pub-windows-plan.md`: fresh `SOUNDCRAFT_CONFIG_DIR`, `--control 0`, no system setting changed, private
 target dir per head (delete it afterwards). **JOBS: `CARGO_BUILD_JOBS=6` at most, never two builds at once.** Setup is
@@ -36,14 +42,17 @@ cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --l
 cargo build --release -p soundcraft                         (plain head, WASAPI)
 cargo build --release -p soundcraft --features asio         (ASIO head)
 ```
-New tests that must pass: `tests::a_note_played_right_after_a_punch_on_the_fly_is_inside_the_midi_take` (playback) and
+New tests that must pass: `record::tests::the_input_is_armed_again_when_the_playhead_moves_as_it_is_armed` (playback),
+`a_punch_on_the_fly_at_the_loop_end_starts_at_the_loop_start` (ui-egui),
+`tests::a_note_played_right_after_a_punch_on_the_fly_is_inside_the_midi_take` (playback) and
 `app::playback::tests::a_note_played_right_after_a_punch_on_the_fly_is_in_the_midi_take` (ui-egui). On the ASIO head,
 `cargo fmt --check` shows a diff in `crates/engine/src/io/record.rs` that comes from the #1737 base (2d35e73d2 has it
 too): not ours, report it only. Known failures that are not ours: `toolbar_keyboard_activation…`, `toolbar_fit…`, a
 one-off `plugin_manager` flake.
 
-Mac results at these heads: fmt/clippy clean (plain), tests playback 142 / engine 576 / ui-egui 557 pass (with-1737:
-198 / 583 / 573).
+Mac results at these heads: fmt/clippy clean, lib tests playback 143 / engine 576 / ui-egui 558 pass (with-1737:
+199 / 583 / 574). Core Audio hands-on at 4c0e9c501, 30 punches: audio pulse offset − B = 0 on 30/30 and 30/30 MIDI notes
+kept at their played offsets (`pt-compare/g12/handson-mac/otf-punch-midi-sf/results.md`).
 
 ## 2. MIDI case M1: a short note right after a punch on the fly (both hosts, B heads; A' on ASIO)
 
@@ -68,15 +77,15 @@ press and the next callback), and the rest start at the MIDI clip's start. A hel
 
 - **ASIO4ALL** (per-exe host profile, Model 12; check 25 PASS first; In 3 level check first: pulses back at 0.1 or
   more, else report and run no ASIO cases): exactly `asio-plan.md` section 1, 12 punches each, on **A 847047198** and
-  **B 974c87786**. Report per punch (pulse offset − B baseline, clip start − press position). B must match the
+  **B 29ee465f1**. Report per punch (pulse offset − B baseline, clip start − press position). B must match the
   2d35e73d2 results of the 12-18 run (offset − B = 0 on all 12; clip start = engine position at the press). The
   fix only moves the MIDI take start, so B's audio numbers must not change.
-- **WASAPI** (B plain 9c1584f28): the input is silent on this rig, so the audio check is structural: the `cap` take's
+- **WASAPI** (B plain 4c0e9c501): the input is silent on this rig, so the audio check is structural: the `cap` take's
   clip start equals the engine position at the press (as logged by M1), 10/10.
 
 ## 4. Health and results
 
-`audio.health` after each set: xruns, late_callbacks, worst_load. app.log: any "placed without device timing" line.
+`audio.health` after each set: xruns, late_callbacks, worst_load. app.log: any "placed without device timing" line, and the count of "armed again" lines.
 Results to `pt-compare/issues/otf-punch-one-buffer-early/2829-sf-windows-results.md`: per host a table of M1 (pass, d,
 kept, note start − MIDI clip start, audio clip start − note start) and the audio A/B table. With both hosts passing and
-the user's OK, 9c1584f28 is fast-forwarded onto `fix/2827-punch-on-the-fly`.
+the user's OK, 9c1584f28, eb8c9227e and 4c0e9c501 are fast-forwarded onto `fix/2827-punch-on-the-fly`.
