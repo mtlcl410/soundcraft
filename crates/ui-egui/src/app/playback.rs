@@ -60,6 +60,9 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // Play Edit or Half-Speed Playback while recording start the pass again from elsewhere,
+        // like a jump. A new record pass starts afresh (`plan_recording`).
+        self.pass_moved |= self.engine.transport.recording;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -87,6 +90,7 @@ impl SoundApp {
     /// Move the transport to `at`; a playing one goes on from there.
     fn locate_transport(&mut self, at: Samples) {
         if self.is_playing() {
+            self.pass_moved |= self.engine.transport.recording;
             if let Some(p) = &self.player {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
@@ -267,6 +271,7 @@ impl SoundApp {
     /// of `pass` when loop recording) and autosave that plan with the session.
     fn plan_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>, start: Samples, pass: Option<Samples>) {
         let rate = self.recorder.as_ref().map_or(0, |r| r.sample_rate);
+        self.pass_moved = false;
         self.take_plan = Some(soundcraft_engine::io::Recording { start, pass, punch: self.punch, rate, takes });
         if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -360,6 +365,9 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
+        // Where the pass ended, read before the recorder is joined: a punch-out leaves playback
+        // running meanwhile. The audio engine's own position is the freshest.
+        let engine_at = self.player.as_ref().map(|p| p.position());
         // The recorder can already be gone (tests run headless): the plan still names the takes,
         // so place what it holds; with neither, there is nothing to place.
         let (takes, problem) = match (&mut self.recorder, &plan) {
@@ -368,8 +376,6 @@ impl SoundApp {
             (None, None) => (Vec::new(), None),
         };
         let midi_confirmed = self.await_midi_capture(midi_pass);
-        // Where the pass ended: the audio engine's own position is the freshest.
-        let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
@@ -382,9 +388,12 @@ impl SoundApp {
         // A punch keeps no audio past where the transport stopped. The input starts taking in
         // before playback does, so a take holds a little more than was played: going by its
         // length alone, it would run past the stop. Stopped before the punch-in, the pass
-        // recorded nothing: the punch is empty, nothing is placed, and the take files go.
-        let placed =
-            soundcraft_engine::io::Recording { punch: plan.punch.map(|p| Range::new(p.start, p.end.min(stopped_at).max(p.start))), ..plan.clone() };
+        // recorded nothing: the punch is empty, nothing is placed, and the take files go. A pass
+        // the transport was moved in (or a loop pass, which comes round again) can stop anywhere
+        // whatever it recorded: its punch is kept whole and its takes placed by their length.
+        let moved = std::mem::take(&mut self.pass_moved);
+        let cut = |p: Range| if moved || plan.pass.is_some() { p } else { Range::new(p.start, p.end.min(stopped_at).max(p.start)) };
+        let placed = soundcraft_engine::io::Recording { punch: plan.punch.map(cut), ..plan.clone() };
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
         let (ids, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placed, takes);
@@ -407,12 +416,16 @@ impl SoundApp {
         // A pass in a line stopped while playback goes on (Record pressed again) ends there too,
         // not where the playhead has got to since.
         let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
-        let (midi_range, midi_kind) =
-            super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
+        // A moved pass's MIDI keeps the whole of a selection's punch, as its audio does.
+        let (midi_stop, heard_stop) = match plan.punch {
+            Some(p) if moved && p.end != Samples::MAX => (p.end, None),
+            _ => (stopped_at, self.midi_pass_stopped_at(midi_pass)),
+        };
+        let (midi_range, midi_kind) = super::midi::midi_take_span(midi_loop, plan.punch, midi_start, midi_stop, heard_stop);
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, plan.punch.map(|p| p.end), !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
-        } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at <= p.start) {
+        } else if ids.is_empty() && midi_clips == 0 && !moved && plan.punch.is_some_and(|p| stopped_at <= p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
@@ -574,6 +587,7 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        self.pass_moved |= self.engine.transport.recording;
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -1213,6 +1227,58 @@ mod tests {
         assert_eq!(clips_of(&app, keys), before.1, "MIDI: the notes of the pre-roll place nothing");
         let _ = std::fs::remove_file(&base);
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Return to Zero during a punch pass, then Stop before the punch-in: the take recorded up to
+    /// the press is kept and placed from the punch-in, as a pass the transport never moved is. A
+    /// moved pass's stop position says nothing about how much it recorded, so the punch is not cut
+    /// there. With a selection, the notes played in it before the press are kept too.
+    #[test]
+    fn return_to_zero_during_a_punch_then_stop_before_the_punch_in_keeps_the_take() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        // (selection, pre-roll, press, stop): an insertion point with pre-roll, and a selection
+        // with none.
+        for (sel, pre, press, stop) in [((144_000, 144_000), 48_000, 336_000, 120_000), ((144_000, 336_000), 0, 240_000, 48_000)] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"name": "Mic", "format": "mono"})).unwrap();
+            app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            let (mic, keys) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+            app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            app.run("options.pre_post_roll", json!({"value": pre > 0})).unwrap();
+            app.engine.session_mut().edit.pre_roll = pre;
+            app.run("edit.select", json!({"start": sel.0, "end": sel.1})).unwrap();
+            // The take file starts at the punch-in and holds what came in up to Stop: up to the
+            // press, and on from zero after it.
+            let frames = (press - sel.0) + stop;
+            let take = take_file(&format!("rtz-take-{pre}"), usize::try_from(frames).unwrap());
+            app.run("transport.record", json!({})).unwrap();
+            app.handle_transport(0.0);
+            if let Some(plan) = &mut app.take_plan {
+                plan.takes.push(soundcraft_engine::io::Take { track: mic, path: take.clone(), channels: 1 });
+            }
+            // A note in the punch before the press.
+            let note = sel.0 + 24_000;
+            app.midi_take.push(RecordedMidi { at: note, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.midi_take.push(RecordedMidi { at: note + 2_400, port: 0, status: 0x80, data1: 60, data2: 0 });
+            let now = app.engine.transport.position;
+            app.handle_transport((press - now) as f32 / 48_000.0);
+            app.run("transport.rtz", json!({})).unwrap();
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording, "pre={pre}: the pass goes on after Return to Zero");
+            app.handle_transport(stop as f32 / 48_000.0);
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let audio = clips_of(&app, mic);
+            assert_eq!(audio.len(), 1, "pre={pre}: the take is placed: {audio:?} ({})", app.ui.status);
+            assert_eq!(audio[0].0, sel.0, "pre={pre}: from the punch-in: {audio:?}");
+            assert!(take.exists(), "pre={pre}: its file stays");
+            if sel.1 > sel.0 {
+                let midi = clips_of(&app, keys);
+                assert!(midi.iter().any(|c| c.2.contains(&note)), "pre={pre}: the note before the press is kept: {midi:?}");
+            }
+            let _ = std::fs::remove_file(&take);
+        }
     }
 
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left

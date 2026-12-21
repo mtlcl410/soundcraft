@@ -494,6 +494,10 @@ pub struct SoundApp {
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate, Return to Zero) or started again (Play Edit,
+    /// Half-Speed Playback) while the pass recorded: where it stopped no longer says how much of
+    /// the punch it recorded.
+    pass_moved: bool,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
