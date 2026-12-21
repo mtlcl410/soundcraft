@@ -264,13 +264,18 @@ fn the_midi_inputs_section_is_translated() {
     let mut h = harness(&[]);
     let shows = |h: &Harness<'_, SoundApp>, label: &str| h.query_all_by_label(label).count() > 0;
     assert!(shows(&h, "MIDI inputs"), "English first");
-    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::PortugueseBrazil;
-    h.run_steps(3);
-    for shown in ["Entradas MIDI", "conectado", "Testar"] {
-        assert!(shows(&h, shown), "{shown} in pt-BR");
-    }
-    for english in ["MIDI inputs", "connected", "Test"] {
-        assert!(!shows(&h, english), "{english} left in English");
+    use soundcraft_ui_egui::localization::Language;
+    for (language, translated) in
+        [(Language::PortugueseBrazil, ["Entradas MIDI", "conectado", "Testar"]), (Language::SimplifiedChinese, ["MIDI 输入", "已连接", "测试"])]
+    {
+        h.state_mut().ui.language = language;
+        h.run_steps(3);
+        for shown in translated {
+            assert!(shows(&h, shown), "{shown} in {language:?}");
+        }
+        for english in ["MIDI inputs", "connected", "Test"] {
+            assert!(!shows(&h, english), "{english} left in English in {language:?}");
+        }
     }
 }
 
@@ -309,6 +314,10 @@ fn a_device_readout_follows_the_language_without_a_new_message() {
     h.run_steps(3);
     h.get_by_label("Último recebido: nota C3 ligada, velocidade 100, canal 3 (mensagem 1 de todos os dispositivos)");
     h.get_by_label("Último recebido: controlador 7 = 64, canal 1 (mensagem 2 de todos os dispositivos)");
+    h.state_mut().ui.language = soundcraft_ui_egui::localization::Language::SimplifiedChinese;
+    h.run_steps(3);
+    h.get_by_label("最近收到：音符 C3 按下，力度 100，通道 3（所有设备中的第 1 条消息）");
+    h.get_by_label("最近收到：控制器 7 = 64，通道 1（所有设备中的第 2 条消息）");
 }
 
 /// `setup.midi_input_devices` (Setup › MIDI › MIDI Input Devices…, and what agents call) switches

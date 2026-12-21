@@ -1474,3 +1474,28 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+
+# The Playback Engine's MIDI inputs section (#1751).
+	MIDI inputs	MIDI 输入
+	No audio engine, so MIDI devices are not opened.	没有音频引擎，因此不会打开 MIDI 设备。
+	No MIDI input device found. Plug one in: it shows up here by itself.	未找到 MIDI 输入设备。请连接一个：它会自动显示在这里。
+	{} MIDI event(s) arrived faster than they could be played and were dropped; held notes of that device were released.	{} 个 MIDI 事件到达得比能播放的更快，已被丢弃；该设备按住的音符已释放。
+	{} (message {} of all devices)	{}（所有设备中的第 {} 条消息）
+	Play and record from this device	用此设备演奏和录制
+	connected	已连接
+	could not be opened	无法打开
+	Test	测试
+	Show what arrives from this device	显示从此设备收到的内容
+	yes	是
+	no	否
+	Enabled: {}, open: {}	已启用：{}，已打开：{}
+	Last received: {}	最近收到：{}
+	Last received: nothing yet	最近收到：尚无
+	note {} on, velocity {}, channel {}	音符 {} 按下，力度 {}，通道 {}
+	note {} off, channel {}	音符 {} 松开，通道 {}
+	aftertouch {} on note {}, channel {}	触后 {}（音符 {}），通道 {}
+	controller {} = {}, channel {}	控制器 {} = {}，通道 {}
+	program {}, channel {}	音色 {}，通道 {}
+	aftertouch {}, channel {}	触后 {}，通道 {}
+	pitch bend {}, channel {}	弯音 {}，通道 {}
+	message {}	消息 {}
