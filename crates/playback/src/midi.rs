@@ -163,9 +163,8 @@ pub struct RetroMidi {
 
 impl RetroMidi {
     /// The `status` of a mark that says the loop went round: what follows was heard in a later
-    /// round. It goes in before the next event, by the round that event was heard in, one for
-    /// each round between, two at most (two say that a key held across them was held for a
-    /// whole round), at the loop end.
+    /// round. It goes in before the next event heard in a later round, at the loop end, with the
+    /// number of rounds between in `data1` (high byte) and `data2` (low byte) ([`Self::rounds`]).
     pub const WRAP: u8 = 0xFE;
     /// The `status` of a mark that says the audio thread applied a Stop (or the transport stopped
     /// at the end of what it played): everything played before it is in the queue ahead of it.
@@ -177,6 +176,11 @@ impl RetroMidi {
     /// Whether this entry marks the loop going round.
     pub fn is_wrap(&self) -> bool {
         self.status == Self::WRAP
+    }
+
+    /// For a mark of the loop going round, the number of rounds it stands for (at least one).
+    pub fn rounds(&self) -> u32 {
+        u32::from(u16::from_be_bytes([self.data1, self.data2]).max(1))
     }
 
     /// Whether this entry marks a Stop the audio thread applied.
@@ -616,17 +620,17 @@ impl MidiFeed {
 
     /// Audio thread: an event played outside a record pass while the transport runs, for
     /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived;
-    /// after `wraps` marks of the loop going round ([`RetroMidi::WRAP`], at `wrap_at`), for the
-    /// rounds between the last event kept and this one. False when they do not fit: the event is
-    /// counted as lost and no mark is written (the rounds stay owed to the next event).
-    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
-        if self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
+    /// when the loop went round `rounds` times between the last event kept and this one, after a
+    /// mark that says so ([`RetroMidi::WRAP`], at `wrap_at`). False when they do not fit: the
+    /// event is counted as lost and no mark is written (the rounds stay owed to the next event).
+    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, rounds: u32, wrap_at: Samples) -> bool {
+        if self.retro_played.room() <= usize::from(rounds > 0) + RETRO_MARKS {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let wrap = pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1: 0, data2: 0 });
-        for _ in 0..wraps {
-            self.retro_played.push(wrap_at, wrap);
+        if rounds > 0 {
+            let [data1, data2] = u16::try_from(rounds).unwrap_or(u16::MAX).to_be_bytes();
+            self.retro_played.push(wrap_at, pack(&LiveMidi { offset: 0, port: 0, status: RetroMidi::WRAP, data1, data2 }));
         }
         self.retro_played.push(at, pack(e))
     }

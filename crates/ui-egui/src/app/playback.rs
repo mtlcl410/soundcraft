@@ -29,9 +29,22 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// The running playback moved to `at` (round `looped`) with Play or Locate number `play` on
+    /// the audio engine: Retrospective Record starts over there, unless a record pass runs.
+    fn begin_retro_at(&mut self, at: Samples, looped: Option<Range>, play: Option<u64>) {
+        if self.engine.transport.recording {
+            return;
+        }
+        self.retro.begin(at, looped);
+        if play.is_some() && self.midi_inputs.is_some() {
+            self.retro.filled_by_engine(play);
+        }
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        // Retrospective Record keeps the last playback only; a relocate while playing goes on with it.
-        let fresh = !self.engine.transport.playing && !self.engine.transport.recording;
+        // Retrospective Record keeps the last playback only, and starts over at a Play or at a move
+        // while playing: what was played before is let go.
+        let fresh = !self.engine.transport.recording;
         self.collect_retro();
         if fresh {
             self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
@@ -48,14 +61,9 @@ impl SoundApp {
         } else {
             self.sim = Some((from, end, looped));
         }
-        if fresh {
-            // What the audio engine took in before it applied this Play is not part of it.
-            if play.is_some() && self.midi_inputs.is_some() {
-                self.retro.filled_by_engine(play);
-            }
-        } else {
-            // Nor of where the playback goes on: it was played where the playback was.
-            self.retro.relocate_after(looped.filter(|l| soundcraft_playback::loops(*l)), play);
+        // What the audio engine took in before it applied this Play is not part of it.
+        if fresh && play.is_some() && self.midi_inputs.is_some() {
+            self.retro.filled_by_engine(play);
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
@@ -497,9 +505,9 @@ impl SoundApp {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
                             p.play(at, None, None)
                         });
-                        // What the audio engine took in before it applied the Play was played
-                        // round the loop it leaves.
-                        self.retro.relocate_after(None, play);
+                        // Retrospective Record starts over there: what was played before the
+                        // audio engine applied the Play is let go.
+                        self.begin_retro_at(at, None, play);
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
                         }
@@ -542,14 +550,18 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
-                        if let Some(p) = &self.player {
+                        if self.player.is_some() {
                             // One round for both places, so the loop start keeps the destination's cue.
                             match self.play_loop.filter(|looped| looped.start != at) {
                                 Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
                                 None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
                             }
-                            p.locate(at);
                         }
+                        // Retrospective Record starts over there, round the same loop: what was
+                        // played before the audio engine applied the move is let go.
+                        self.collect_retro();
+                        let play = self.player.as_ref().map(|p| p.locate(at));
+                        self.begin_retro_at(at, self.play_loop, play);
                         if let Some(sim) = &mut self.sim {
                             sim.0 = at;
                         }
