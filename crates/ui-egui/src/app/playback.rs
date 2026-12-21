@@ -239,6 +239,7 @@ impl SoundApp {
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
         self.record_heard_lag = None;
+        self.otf_punch = None;
         if already_playing {
             // Punch in on the fly at the audio engine's playhead. The player hears it one output
             // latency later, and what is played before the engine's next callback is placed
@@ -246,6 +247,9 @@ impl SoundApp {
             self.record_start = self.punch_in_at(armed_at);
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = Some(self.player.as_ref().map_or(0, |p| p.heard_lag(rate)));
+            if let (Some(armed), Some(p)) = (armed_at, &self.player) {
+                self.otf_punch = Some((armed, p.position()));
+            }
             self.punch = None;
             self.plan_recording(takes, None);
             return;
@@ -365,9 +369,10 @@ impl SoundApp {
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
         let looped = looped.filter(|l| (l.start..=l.end).contains(&start));
-        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
+        let input_latency = self.recorder.as_ref().and_then(|r| r.input_latency());
+        let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured, input_latency)).unzip();
         let output = output.flatten();
-        let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
+        let round_trip = device_round_trip(output, input_latency);
         // Without both latencies the capture moment lacks the input's share, and the punch-out
         // waits for no round trip (see `punch_tail`): the take is placed without the devices. So
         // is it with a round trip of a second or more, which the punch-out does not wait for.
@@ -391,7 +396,43 @@ impl SoundApp {
                 0
             }
         };
+        if let Some(armed) = self.otf_punch {
+            self.log_otf_placement(armed, start, heard.zip(captured), input_latency, round_trip, measured, record_offset);
+        }
         measured.saturating_sub(record_offset)
+    }
+
+    /// One line per take punched in on the fly, to tie its placement to the timing it came from:
+    /// the playhead as the input was armed (`armed`) and once the pass was begun, the record stamp
+    /// and the stamp of the take's first capture's device cycle it was projected from, both
+    /// moments on the stream clock, and the offset by the clock and by the callbacks.
+    #[allow(clippy::too_many_arguments)]
+    fn log_otf_placement(
+        &self,
+        (armed, begun): (Samples, Samples),
+        start: Samples,
+        moments: Option<(soundcraft_playback::latency::Moment, soundcraft_playback::latency::Moment)>,
+        input_latency: Option<std::time::Duration>,
+        round_trip: Option<std::time::Duration>,
+        measured: Samples,
+        record_offset: Samples,
+    ) {
+        let rate = self.engine.session().sample_rate.as_f64();
+        let stamps = self.player.as_ref().and_then(|p| p.take_start_stamps(self.recorder.as_ref().and_then(|r| r.first_capture()), input_latency));
+        let (record, used) = stamps.map_or((None, None), |(r, u)| (Some((r.sample, r.when.clock)), Some((u.sample, u.when.clock))));
+        let (by_clock, by_callbacks) = moments.map_or((None, None), |(heard, captured)| {
+            let untimed = |m: soundcraft_playback::latency::Moment| soundcraft_playback::latency::Moment { clock: None, ..m };
+            (
+                Some(soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip)),
+                Some(soundcraft_playback::latency::placement_offset(untimed(heard), untimed(captured), rate, None)),
+            )
+        });
+        log::info!(
+            "recording: punch on the fly armed at {armed}, engine at {begun} once the pass began, start {start}; record stamp {record:?}, \
+             projected from {used:?}; first capture clock {:?}, input latency {input_latency:?}; offset by clock {by_clock:?}, by callbacks \
+             {by_callbacks:?}, measured {measured}, record offset {record_offset}",
+            moments.and_then(|(_, c)| c.clock),
+        );
     }
 
     /// Ends recording: the input keeps taking in through a punch's tail (`poll_take_tail`), then
@@ -490,6 +531,7 @@ impl SoundApp {
         // pass start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        self.otf_punch = None;
         let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.

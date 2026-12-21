@@ -736,8 +736,19 @@ impl Player {
         rate: f64,
         looped: Option<Range>,
         captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
     ) -> Option<(latency::Moment, Option<std::time::Duration>)> {
-        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
+        self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured, input_latency)
+    }
+
+    /// The latest record pass's record stamp, and the stamp the record start of a take first
+    /// `captured` with `input_latency` is projected from (see [`Player::take_start_heard`]).
+    pub fn take_start_stamps(
+        &self,
+        captured: Option<latency::Moment>,
+        input_latency: Option<std::time::Duration>,
+    ) -> Option<(latency::Heard, latency::Heard)> {
+        self.shared.heard.take_start_stamps(captured, input_latency)
     }
 
     /// A copy of the meters accumulated since the last [`Player::take_meters`], leaving them in

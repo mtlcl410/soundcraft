@@ -460,6 +460,9 @@ pub struct SoundApp {
     /// The MIDI take of such a pass starts earlier: MIDI is placed where it was heard
     /// (`SoundApp::midi_take_start`).
     record_heard_lag: Option<Samples>,
+    /// A pass punched in on the fly: where the audio engine's playhead stood as the input was
+    /// armed, and where it stood once the pass was begun, for the line its placement logs.
+    otf_punch: Option<(Samples, Samples)>,
     /// The takes of a record pass whose input waits to be armed (`SoundApp::poll_arming`).
     record_arming: Option<Vec<soundcraft_engine::io::Take>>,
     /// Punch range to trim the take to (pre/post-roll recordings).
