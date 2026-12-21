@@ -54,8 +54,9 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
     add_recording_in(e, plan.start, takes, plan.pass, plan.punch, &[])
 }
 
-/// The session flag that stops playback and recording at an audio dropout. Off, the default, is
-/// "Ignore errors during playback/record": the pass goes on and its dropouts are reported.
+/// The session flag that stops playback and recording at an audio dropout. A new session starts
+/// with it on; off is "Ignore errors during playback/record": the pass goes on and its dropouts
+/// are reported. A session saved without it (every session saved before it existed) has it off.
 pub const STOP_ON_DROPOUT: &str = "engine.stop_on_dropout";
 
 /// The name of the memory location that marks an audio dropout heard during a take.

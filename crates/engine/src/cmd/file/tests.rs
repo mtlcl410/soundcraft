@@ -506,3 +506,41 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A new session stops playback and recording at an audio dropout ("Ignore errors" off); a session
+/// saved without the setting, as every session before it existed was, opens with errors ignored,
+/// as it was saved, and a session saved with either choice keeps it.
+#[test]
+fn new_sessions_stop_on_a_dropout_and_opened_ones_keep_their_choice() {
+    let stops = |e: &Engine| e.session().edit.flag(crate::io::STOP_ON_DROPOUT);
+    let ignore = |e: &mut Engine, on: bool| {
+        e.execute("setup.playback_engine", &json!({"ignore_errors": on})).unwrap();
+    };
+    let mut e = Engine::default();
+    assert!(stops(&e), "a new engine's session ignores errors");
+    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+        ignore(&mut e, true);
+        e.execute(id, &p).unwrap();
+        assert!(stops(&e), "{id} {p}");
+        assert_eq!(e.execute("setup.playback_engine", &json!({})).unwrap()["ignore_errors"], false, "{id} {p}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("sc-stop-on-dropout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for on in [true, false] {
+        let path = dir.join(format!("ignore-{on}.scraft"));
+        ignore(&mut e, on);
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut opened = Engine::default();
+        opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(stops(&opened), !on, "a session saved with Ignore errors {on} opened with it changed");
+    }
+    // A session saved before the setting existed has no flag at all: it keeps ignoring errors.
+    let old = soundcraft_model::Session::default();
+    assert!(!old.edit.flag(crate::io::STOP_ON_DROPOUT));
+    let mut from_old = Engine::new(old);
+    assert!(!stops(&from_old), "a session without the setting stops on a dropout");
+    assert_eq!(from_old.execute("setup.playback_engine", &json!({})).unwrap()["ignore_errors"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -262,11 +262,14 @@ impl Default for Engine {
     }
 }
 
-/// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+/// Settings a new session starts with on top of the session format's defaults: Clip Gain Info is
+/// on, so every audio clip shows its clip gain fader from the start, and an audio dropout stops
+/// playback and recording ("Ignore errors" off). A saved session keeps the flags it was saved
+/// with (one saved without the dropout setting keeps ignoring errors), so this is only for
+/// sessions made here, never ones opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag(io::STOP_ON_DROPOUT, true);
 }
 
 impl Engine {

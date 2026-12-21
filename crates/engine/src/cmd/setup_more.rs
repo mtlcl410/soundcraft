@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Playback Engine...",
             ["Setup"],
             None,
-            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool, ignore_errors?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation and ignore_errors (true, the default: an audio dropout is reported and playback or recording goes on; false: it stops them) are applied here too. Headless returns applied: false and does not invent a buffer",
+            "{device?: output name, buffer_size?: 16..=8192 or null, delay_compensation?: bool, ignore_errors?: bool} — device and buffer as setup.hardware (applied only in the desktop app, or via ui.audio_device); delay_compensation and ignore_errors (true: an audio dropout is reported and playback or recording goes on; false, a new session's default: it stops them; a session saved without the setting opens with true) are applied here too. Headless returns applied: false and does not invent a buffer",
             always,
             |e, p| engine_settings(e, p, "setup.playback_engine")
         ),
