@@ -25,12 +25,17 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
-    /// Where a punch on the fly begins: the audio engine's own playhead as the input is armed.
-    /// The transport's copy is read back once per frame, after the frame's requests, so by now
-    /// it can be a callback or more behind, and the take would be placed that much early.
-    fn punch_in_at(&self) -> Samples {
+    /// Where a punch on the fly begins: the audio engine's own playhead as the input was armed
+    /// (`armed_at`; read now for a pass without audio). The transport's copy is read back once
+    /// per frame, after the frame's requests, so by now it can be a callback or more behind, and
+    /// the take would be placed that much early. At the end of a loop, the audio engine stands
+    /// there until its next callback goes round: what it records next is from the loop's start.
+    fn punch_in_at(&self, armed_at: Option<Samples>) -> Samples {
         match &self.player {
-            Some(p) if self.is_playing() => p.position(),
+            Some(p) if self.is_playing() => match (armed_at.unwrap_or_else(|| p.position()), self.play_loop) {
+                (at, Some(l)) if at >= l.end => l.start,
+                (at, _) => at,
+            },
             _ => self.position(),
         }
     }
@@ -143,11 +148,11 @@ impl SoundApp {
         if audio_tracks {
             self.ensure_input();
         }
-        let takes = if audio_tracks {
+        let (takes, armed_at) = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
             match self.arm_recorder() {
-                Ok(takes) => takes,
+                Ok((takes, at)) => (takes, Some(at)),
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
                     // For want of an input: said until one opens (`input_back`).
@@ -159,7 +164,7 @@ impl SoundApp {
             }
         } else if midi_ready {
             // MIDI alone makes a pass.
-            Vec::new()
+            (Vec::new(), None)
         } else {
             self.ui.status =
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
@@ -177,7 +182,7 @@ impl SoundApp {
             // Punch in on the fly at the audio engine's playhead. The player hears it one output
             // latency later, and what is played before the engine's next callback is placed
             // before it: the MIDI take starts where the player was hearing (`midi_take_start`).
-            self.record_start = self.punch_in_at();
+            self.record_start = self.punch_in_at(armed_at);
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = Some(self.player.as_ref().map_or(0, |p| p.heard_lag(rate)));
             self.punch = None;
@@ -224,8 +229,9 @@ impl SoundApp {
     }
 
     /// Arm the input for the record-enabled tracks; a session never saved records into its
-    /// autosave folder. Returns the takes it records.
-    fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
+    /// autosave folder. Returns the takes it records, and where the audio engine's playhead stood
+    /// as the input was armed.
+    fn arm_recorder(&mut self) -> Result<(Vec<soundcraft_engine::io::Take>, Samples), String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
         // Without a settings folder the takes go under the temporary folder, in a folder of this
         // run's own that nobody else could have made first.
@@ -235,6 +241,7 @@ impl SoundApp {
             None if self.engine.path.is_some() => std::path::PathBuf::new(),
             None => self.fallback_take_dir()?,
         };
+        let still = self.position();
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
         let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
         if plan.is_empty() {
@@ -257,8 +264,9 @@ impl SoundApp {
             samples: soundcraft_engine::io::take_file_samples(r.sample_rate, self.engine.session().sample_rate.hz()),
             part: soundcraft_engine::io::take_part,
         };
-        r.arm(plan, files)?;
-        Ok(takes)
+        let player = self.player.as_ref();
+        let at = r.arm(plan, files, &|| player.map_or(still, soundcraft_playback::Player::position))?;
+        Ok((takes, at))
     }
 
     /// The folder for the takes of a session never saved when there is no autosave folder, made on
@@ -1139,6 +1147,25 @@ mod tests {
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!((clips[0].start, clips[0].end()), (48_000, 96_000), "the take covers the whole punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// A punch on the fly while the audio engine stands at the end of the loop (its next callback
+    /// goes round) starts at the loop's start, not outside the loop.
+    #[test]
+    fn a_punch_on_the_fly_at_the_loop_end_starts_at_the_loop_start() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"kind": "midi"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 95_744;
+        app.play_loop = Some(Range::new(48_000, 96_000));
+        app.player.as_ref().unwrap().locate(96_000);
+        app.start_recording();
+        assert_eq!(app.record_start, 48_000, "the loop end is the loop start");
     }
 
     /// A note played right after a punch on the fly is in the MIDI take, where it was played. The
