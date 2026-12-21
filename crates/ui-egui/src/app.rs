@@ -18,6 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
+pub(crate) use plugins::LinkEchoes;
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -145,9 +146,13 @@ impl SoundApp {
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
+            linked_echoes: LinkEchoes::default(),
+            panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
@@ -446,6 +451,9 @@ impl SoundApp {
             menus::menu_bar(self, ui);
         }
         // With the Mix window in its own native window, the main window keeps Edit.
+        if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            self.edit_layout.cancel_middle_pan();
+        }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),

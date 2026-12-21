@@ -33,6 +33,7 @@ mod query;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+mod steps;
 mod strip_silence;
 mod surround;
 mod tab;
@@ -79,6 +80,7 @@ pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub use midi::{MidiEditorTool, MidiEditorView};
+pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
@@ -166,6 +168,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(audiosuite::specs());
         v.extend(audio_midi::specs());
         v.extend(midi::specs());
+        v.extend(steps::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
         v.extend(track_paths::specs());
