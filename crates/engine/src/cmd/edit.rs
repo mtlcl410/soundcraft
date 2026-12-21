@@ -1565,6 +1565,40 @@ mod tests {
         assert_eq!(bounds(&e, t), [(0, 60_000, 0)]);
     }
 
+    /// In Shuffle, a range that ends where the next clip starts carries that clip and the later ones
+    /// on every press, so nothing is covered; pressing back as often returns them, and Undo and Redo
+    /// step through every press.
+    #[test]
+    fn shuffle_range_nudge_against_the_next_clip_never_covers_it() {
+        let (mut e, t, _) = trim_session(&[(0, 20_000, 0), (20_000, 10_000, 20_000), (30_000, 10_000, 30_000), (45_000, 10_000, 45_000)]);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 1_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 15_000, "end": 30_000})).unwrap();
+        let mut states = vec![e.session().tracks.clone()];
+        for _ in 0..3 {
+            e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+            states.push(e.session().tracks.clone());
+        }
+        assert_eq!(
+            bounds(&e, t),
+            [(0, 15_000, 0), (18_000, 23_000, 15_000), (23_000, 33_000, 20_000), (33_000, 43_000, 30_000), (48_000, 58_000, 45_000)]
+        );
+        for _ in 0..3 {
+            e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        }
+        assert_eq!(
+            bounds(&e, t),
+            [(0, 15_000, 0), (15_000, 20_000, 15_000), (20_000, 30_000, 20_000), (30_000, 40_000, 30_000), (45_000, 55_000, 45_000)]
+        );
+        assert_eq!(e.execute("edit.nudge", &json!({"direction": -1})).unwrap()["moved"], 0, "against the clip before");
+        while e.undo() {}
+        assert_eq!(e.session().tracks, states[0]);
+        for tracks in &states[1..] {
+            assert!(e.redo());
+            assert_eq!(&e.session().tracks, tracks);
+        }
+    }
+
     /// Five range nudges move the same piece on by the step each time and leave the rest alone;
     /// Undo and Redo step through every press. On several tracks, a track with nothing in the range
     /// keeps its clips, and a locked clip at the range's edge stays whole while the rest moves.
