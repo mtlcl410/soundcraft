@@ -2979,12 +2979,47 @@ fn click_track_fader_mute_inserts_and_solo_govern_the_click() {
     let through_insert = late.iter().flat_map(|c| c.iter().skip(24_000)).fold(0.0f32, |m, x| m.max(x.abs()));
     assert!(through_insert < base * 0.2, "an insert at -20 dB leaves the click at {through_insert} vs {base}");
     s.track_mut(id).unwrap().mixer.inserts[0] = None;
-    // Soloing another track silences the click, unless the Click track is solo safe.
+    // Soloing another track leaves the click alone.
     let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(other).unwrap().mixer.solo = true;
-    assert_eq!(peak_of(&render_playback(&s, 48_000, 512, false)), 0.0, "soloing another track silences the click");
-    s.track_mut(id).unwrap().mixer.solo_safe = true;
-    assert!(peak_of(&render_playback(&s, 48_000, 512, false)) > 0.1, "a solo-safe Click track keeps clicking");
+    assert!(peak_of(&render_playback(&s, 48_000, 512, false)) > 0.1, "soloing another track silenced the click");
+}
+
+#[test]
+fn a_click_track_is_not_muted_by_another_tracks_solo() {
+    let len = 48_000;
+    let (mut s, dc) = session_with_dc(0.25, len);
+    let id = add_click_track(&mut s);
+    s.track_mut(dc).unwrap().mixer.pan = vec![-1.0];
+    s.track_mut(id).unwrap().mixer.pan = vec![1.0];
+    let click = |s: &Session| peak_of(&[render_playback(s, len, 512, false)[1].clone()]);
+    let music = |s: &Session| peak_of(&[render_playback(s, len, 512, false)[0].clone()]);
+    let base = click(&s);
+    assert!(base > 0.1);
+    // Another track soloed: the click plays on, and the implied-mute shade stays off it.
+    s.track_mut(dc).unwrap().mixer.solo = true;
+    assert_eq!(click(&s), base, "another track's solo changed the click");
+    assert_eq!(shaded(&s), [false, false]);
+    // A soloed VCA master solos its members, not the Click track: it still plays.
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(dc).unwrap().mixer.solo = false;
+    s.track_mut(dc).unwrap().mixer.vca = Some(vca.0);
+    s.track_mut(vca).unwrap().mixer.solo = true;
+    assert_eq!(click(&s), base, "a soloed VCA silenced the click");
+    s.track_mut(vca).unwrap().mixer.solo = false;
+    // The Click track soloed itself mutes the other tracks, as any solo does.
+    s.track_mut(id).unwrap().mixer.solo = true;
+    assert_eq!(click(&s), base);
+    assert_eq!(music(&s), 0.0, "soloing the Click track left the music playing");
+    // Its own mute still silences it while another track is soloed.
+    s.track_mut(id).unwrap().mixer.solo = false;
+    s.track_mut(dc).unwrap().mixer.solo = true;
+    s.track_mut(id).unwrap().mixer.mute = true;
+    assert_eq!(click(&s), 0.0, "a muted Click track clicks while another track is soloed");
+    // An ordinary aux is still muted by another track's solo.
+    s.track_mut(id).unwrap().mixer.mute = false;
+    s.track_mut(id).unwrap().comments.clear();
+    assert!(solo_mutes(&s, s.track(id).unwrap()), "an ordinary aux escaped the solo");
 }
 
 #[test]
