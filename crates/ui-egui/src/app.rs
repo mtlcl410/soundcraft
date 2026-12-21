@@ -50,6 +50,7 @@ impl SoundApp {
             device_problem: None,
             input_problem: None,
             signal: Default::default(),
+            open_devices: SoundApp::open_audio_devices,
             recovered_notice: None,
             midi_inputs: None,
             midi_scan_at: 0.0,

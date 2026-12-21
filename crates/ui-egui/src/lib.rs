@@ -366,6 +366,12 @@ pub struct SoundApp {
     input_problem: Option<String>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
+    /// Opens the devices of a configuration at a reopen (`SoundApp::open_audio_devices`; tests
+    /// put in their own).
+    open_devices: fn(
+        std::sync::Arc<soundcraft_model::Session>,
+        &soundcraft_playback::AudioConfig,
+    ) -> (soundcraft_playback::Player, Option<soundcraft_playback::record::Recorder>),
     /// A device SoundCraft got back by itself (reopened after a reset, or back after an idle ASIO
     /// recovery): the notice shown and when, to leave the status line after
     /// `RECOVERED_NOTICE_TIME` (see `SoundApp::retire_recovered_notice`).
