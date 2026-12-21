@@ -48,8 +48,8 @@ impl OverEditLocked {
 
 /// An audio take that was not placed because it would change an edit-locked clip. Its file is in the
 /// session (the Clip List) all the same; the clip is kept here, with the names of the edit-locked
-/// clips it covers, until the next record pass ends or the session is replaced. While it is held, its
-/// file stays in the Clip List through Undo and Redo ([`LockedTakes::keep_files`]). Undo or Redo that
+/// clips it covers, until the next record pass ends or the session is replaced. While it is held and
+/// after, its file stays in the Clip List through Undo and Redo ([`LockedTakes::keep_files`]). Undo or Redo that
 /// takes its track away lets it go: a track made afterwards can take the same id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldTake {
@@ -63,6 +63,10 @@ pub struct HeldTake {
     /// Where the take's playlist was before each Delete Unused Playlists that moved or deleted it
     /// while the take was held, the latest last: Undo of that step takes the take back there.
     pub before_deletes: Vec<Option<usize>>,
+    /// The take's playlist as it was when Undo took it away (Undo of the New or Duplicate Playlist
+    /// that made it), at its place: Redo that brings back that same playlist there takes the take
+    /// back to it.
+    pub undone: Option<(usize, soundcraft_model::Playlist)>,
     /// The name of that playlist then: a check only. A take whose place now holds a playlist of
     /// another name is left out rather than placed there.
     pub playlist_name: String,
@@ -85,9 +89,25 @@ pub struct HeldTake {
 pub struct LockedTakes {
     pub cut: usize,
     pub held: Vec<HeldTake>,
+    /// The takes held before and no longer placeable: by an earlier pass, or placed or left out by
+    /// Place Held Takes. Their files came in without an undo step too, so they stay in the Clip
+    /// List through Undo and Redo as a held take's does ([`LockedTakes::keep_files`]).
+    pub(crate) released: Vec<HeldTake>,
 }
 
 impl LockedTakes {
+    /// A record pass ends: the takes an earlier pass held give way to this pass's, and their files
+    /// stay in the Clip List.
+    pub fn new_pass(&mut self) {
+        self.cut = 0;
+        self.released.append(&mut self.held);
+    }
+
+    /// Takes no longer placeable, whose files stay in the Clip List.
+    pub(crate) fn release(&mut self, takes: Vec<HeldTake>) {
+        self.released.extend(takes);
+    }
+
     /// Undo or Redo replaced `before` with `after`: let go of the takes whose track `after` does
     /// not have (a track made after that can take the same id, and a take must never land on
     /// another track), and follow each take's playlist to its place in `after`.
@@ -101,6 +121,7 @@ impl LockedTakes {
     /// other change keeps the places of the playlists still there.
     pub(crate) fn follow_history(&mut self, before: &Session, after: &Session, undo: bool) {
         self.held.retain(|h| after.track(h.track).is_some());
+        self.released.retain(|h| after.track(h.track).is_some());
         for h in &mut self.held {
             let (Some(b), Some(a)) = (before.track(h.track), after.track(h.track)) else { continue };
             let (was, now) = (b.playlists.len(), a.playlists.len());
@@ -112,7 +133,21 @@ impl LockedTakes {
             } else if !undo && now == 1 && was > 1 {
                 h.deleted_unused(b.active_playlist);
             } else {
-                h.playlist = h.playlist.filter(|at| *at < now);
+                match h.playlist {
+                    // Undo of the New or Duplicate Playlist that made the take's playlist.
+                    Some(at) if at >= now => {
+                        h.undone = b.playlists.get(at).cloned().map(|p| (at, p));
+                        h.playlist = None;
+                    }
+                    // Redo of it: the same playlist is back in its place.
+                    None if !undo => {
+                        if let Some((at, p)) = h.undone.take_if(|(at, p)| a.playlists.get(*at) == Some(p)) {
+                            h.playlist = Some(at);
+                            h.playlist_name = p.name;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -127,9 +162,11 @@ impl LockedTakes {
     }
 
     /// Undo or Redo replaced `before` with `after`: a held take's file that `after` no longer has
-    /// (the file came in with the pass, which made no undo step) is put back, with its audio, and
-    /// `after`'s next id is moved past it, so the take stays placeable with its own audio and no
-    /// later file takes its id. When `after` has another file under that id (a step on the Redo
+    /// because `after` is from before the file came in (with the pass, which made no undo step: its
+    /// next id is not past the file's) is put back, with its audio, and `after`'s next id is moved
+    /// past it, so the take stays placeable with its own audio and no later file takes its id. A
+    /// file cleared from the session after it came in stays cleared. The files of the takes no
+    /// longer held ([`LockedTakes::released`]) are kept the same way. When `after` has another file under that id (a step on the Redo
     /// list, which a pass of held takes leaves, made it before the pass), the take's file is put
     /// back under a new id and the take's clips follow it. So it is when `after` names the same file
     /// under that id with other audio: an undone take whose file left the folder, so the held take
@@ -137,10 +174,15 @@ impl LockedTakes {
     pub(crate) fn keep_files(&mut self, before: &Session, after: &mut std::sync::Arc<Session>) {
         // (the id in `before`, the id in `after`) of each file put back.
         let mut moved: Vec<(SourceId, SourceId)> = Vec::new();
-        for h in &mut self.held {
+        // (read before a file put back moves it on)
+        let next_id = after.next_id;
+        for h in self.held.iter_mut().chain(&mut self.released) {
             let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
             let held = names_file(before, id, path);
             if names_file(after, id, path) && !(held && other_audio(before, after, id)) {
+                continue;
+            }
+            if after.source(id).is_none() && next_id > id.0 {
                 continue;
             }
             let Some(src) = before.source(id).filter(|_| held) else { continue };
@@ -175,7 +217,7 @@ impl LockedTakes {
     /// or copies in another folder for Save As. A held take whose id named its file in `before`
     /// follows that id to the file `after` names.
     pub(crate) fn follow_save(&mut self, before: &Session, after: &Session) {
-        for h in &mut self.held {
+        for h in self.held.iter_mut().chain(&mut self.released) {
             let (Some(id), Some(file)) = (h.clip.source(), h.file.as_mut()) else { continue };
             if names_file(before, id, file)
                 && let Some(src) = after.source(id)
@@ -274,6 +316,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
             track,
             playlist: Some(playlist),
             before_deletes: Vec::new(),
+            undone: None,
             playlist_name: playlist_name.clone(),
             take,
             clip,
@@ -338,6 +381,8 @@ pub struct PlacedHeldTakes {
 /// touched, so the command makes no undo step.
 pub fn place_held_takes(e: &mut Engine) -> PlacedHeldTakes {
     let held = std::mem::take(&mut e.locked_takes.held);
+    // Placed or left out, their files stay in the Clip List through Undo and Redo.
+    e.locked_takes.release(held.clone());
     let mut out = PlacedHeldTakes::default();
     let mut placeable = Vec::new();
     for take in held.chunk_by(|a, b| (a.take, a.track) == (b.take, b.track)) {

@@ -1233,6 +1233,75 @@ fn a_held_take_keeps_its_file_in_the_clip_list_through_undo_and_redo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A take held over an edit-locked clip keeps its file in the Clip List after a later pass ends, though it can no
+/// longer be placed: a second held pass, then Undo of the lock, Redo, and Undo again after a new step has cut the
+/// Redo list, all keep both files with their audio. Place Held Takes places only the later take. A file the user
+/// clears from the Clip List after it came in stays cleared through Undo and Redo of that.
+#[test]
+fn an_earlier_held_take_keeps_its_file_in_the_clip_list_after_a_later_pass_and_undo() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-two-passes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (one, two) = (dir.join("Take_01.wav"), dir.join("Take_02.wav"));
+    std::fs::write(&one, wav_24k()).unwrap();
+    std::fs::write(&two, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, one)], None).is_empty(), "take 1 is held");
+    e.locked_takes.new_pass();
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, two)], None).is_empty(), "take 2 is held");
+    let file = |e: &Engine, name: &str| e.session().sources.iter().find(|s| s.name == name).map(|s| s.id);
+    let (id1, id2) = (file(&e, "Take_01").unwrap(), file(&e, "Take_02").unwrap());
+    for (step, act) in [("undo the lock", 0), ("redo it", 1), ("undo it again", 0), ("a new step", 2), ("undo that", 0)] {
+        match act {
+            0 => assert!(e.undo(), "{step}"),
+            1 => assert!(e.redo(), "{step}"),
+            _ => drop(new_track(&mut e)),
+        }
+        for (name, id) in [("Take_01", id1), ("Take_02", id2)] {
+            assert_eq!(file(&e, name), Some(id), "{step}: {name} stays in the Clip List");
+            assert!(e.session().pool.get(id).is_some(), "{step}: {name} keeps its audio");
+        }
+    }
+    assert!(e.session().next_id > id1.0.max(id2.0), "a later file never takes either id");
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "only the later take: {placed}");
+    let at = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 12_000).and_then(Clip::source);
+    assert_eq!(at, Some(id2), "the later take plays its own file");
+    // Cleared from the Clip List, the earlier take's file stays cleared through Undo and Redo of that.
+    run(&mut e, "clip.clear", json!({"sources": [id1.0]}));
+    assert!(e.undo());
+    assert_eq!(file(&e, "Take_01"), Some(id1), "Undo brings it back");
+    assert!(e.redo());
+    assert_eq!(file(&e, "Take_01"), None, "Redo clears it again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take held on a playlist made by Duplicate Playlist goes back to that playlist when Undo takes the playlist away
+/// and Redo brings it back: Place Held Takes places it there rather than leaving it out.
+#[test]
+fn a_held_take_on_a_duplicated_playlist_survives_undo_and_redo_of_the_duplicate() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-duplicate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty(), "the take is held");
+    assert_eq!(e.locked_takes.held[0].playlist, Some(1));
+    assert!(e.undo(), "undo the duplicate");
+    assert_eq!(e.locked_takes.held[0].playlist, None, "its playlist is gone");
+    assert!(e.redo(), "redo it");
+    assert_eq!(e.locked_takes.held[0].playlist, Some(1), "the take goes back to it");
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let tr = e.session().track(t).unwrap();
+    let got: Vec<_> = tr.playlists[1].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+    assert_eq!(got, [(0, 12_000, true), (12_000, 24_000, false), (36_000, 60_000, true)], "placed on the copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A held take's file keeps its own entry when Redo brings back a step whose file had the same id. A pass whose
 /// takes are all held makes no undo step, so the Redo list stays, and a step undone before the pass can hold a
 /// file of the id the take's file got. Redo then brings that file back, and the take's file is kept beside it
