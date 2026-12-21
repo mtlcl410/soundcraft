@@ -153,10 +153,10 @@ impl SoundApp {
     /// only the entries that arrived since the last frame, and works out the keys still down for
     /// where the pass would stop now (in a loop pass they end at the playhead): what a frame
     /// costs does not grow with the take, also in a loop pass where nothing arrives. The take is
-    /// read again from its start only when what it reads to changes: the session's tempo, sample
-    /// rate or MIDI Input Filter (which can change while the pass records), the take's range,
-    /// or a device name. Other session changes (a fader, automation written as the pass runs)
-    /// do not concern it.
+    /// read again from its start only when what it reads to changes: the session's tempo or sample
+    /// rate, the take's range, or a device name. Other session changes (a fader, automation
+    /// written as the pass runs) do not concern it, and neither does the MIDI Input Filter: the
+    /// pass keeps the one it started with, as its take does.
     pub(crate) fn update_midi_preview(&mut self) {
         if !self.engine.transport.recording || self.midi_take_inputs.is_empty() {
             if !self.midi_preview.tracks.is_empty() || self.midi_preview.taken > 0 {
@@ -179,16 +179,16 @@ impl SoundApp {
             None => live.devices.is_empty(),
         };
         let same_tracks = live.tracks.len() == self.midi_take_inputs.len()
-            && live.tracks.iter().zip(&self.midi_take_inputs).all(|(t, (id, route))| t.track == *id && t.route == *route);
+            && live.tracks.iter().zip(&self.midi_take_inputs).all(|(t, input)| t.track == input.track() && t.route == *input.route());
         if !same_tracks || !same_devices || live.taken > self.midi_take.len() || live.tracks.iter().any(|t| !t.take.made_for(s, range, pass)) {
             *live = MidiPreview {
                 tracks: self
                     .midi_take_inputs
                     .iter()
-                    .map(|(track, route)| MidiPreviewTrack {
-                        track: *track,
-                        route: route.clone(),
-                        take: MidiTakeBuilder::new(s, range, pass),
+                    .map(|input| MidiPreviewTrack {
+                        track: input.track(),
+                        route: input.route().clone(),
+                        take: MidiTakeBuilder::new(s, input, range, pass),
                         held: Vec::new(),
                     })
                     .collect(),
@@ -287,8 +287,36 @@ impl SoundApp {
             m.set_enabled(name, on);
             self.ui.midi_inputs_off = m.disabled().to_vec();
         }
-        // The session's own record of the devices in use follows the switch.
-        let _ = self.run("setup.midi_input_devices", json!({ if on { "enable" } else { "disable" }: [name] }));
+        // The session's own record of the devices in use follows the switch. The engine's command
+        // directly: `setup.midi_input_devices` in the app comes back here.
+        let _ = self.engine.execute("setup.midi_input_devices", &json!({ if on { "enable" } else { "disable" }: [name] }));
+    }
+
+    /// `setup.midi_input_devices` in the app: switches the named devices as the Playback Engine's
+    /// switches do (kept in the prefs, so a device switched off stays off when it is plugged in
+    /// again), and replies with the session's list and the devices' state. Without MIDI input
+    /// (`applied: false`) only the session's list changes, as headless.
+    pub(crate) fn midi_input_devices_command(&mut self, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+        for (key, on) in [("enable", true), ("disable", false)] {
+            let names: Vec<String> = p
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(|n| n.as_str()).take(64).map(str::to_string).collect())
+                .unwrap_or_default();
+            for name in names.iter().filter(|n| !n.trim().is_empty()) {
+                self.set_midi_input_enabled(name, on);
+            }
+        }
+        let mut out = self.engine.execute("setup.midi_input_devices", &json!({})).map_err(|e| e.to_string())?;
+        out["applied"] = json!(self.midi_inputs.is_some());
+        out["ports"] = json!(
+            self.midi_inputs.as_ref().map(|m| m
+                .ports()
+                .iter()
+                .map(|p| json!({"name": p.name, "enabled": p.enabled, "open": p.open}))
+                .collect::<Vec<_>>())
+        );
+        Ok(out)
     }
 }
 
@@ -573,16 +601,17 @@ mod tests {
         app.update_midi_preview();
         assert_eq!((app.midi_preview.built, app.midi_preview.read), (built, read + 1));
         assert_eq!(notes(&preview(&app, all)), [(60, 480, 80)]);
-        // A change of the MIDI Input Filter does change the take: it is worked out again.
+        // A change of the MIDI Input Filter applies to the next pass: the take, and so the
+        // preview, keeps the filter the pass started with and is not worked out again.
         app.run("setup.midi_input_filter", json!({"filter": ["cc"]})).unwrap();
         app.update_midi_preview();
-        assert_eq!(app.midi_preview.built, built + 1);
+        assert_eq!(app.midi_preview.built, built);
         assert_eq!(notes(&preview(&app, all)), [(60, 480, 80)]);
-        assert!(preview(&app, all).ctrls.is_empty());
+        assert!(!preview(&app, all).ctrls.is_empty());
     }
 
     #[test]
-    fn the_preview_follows_a_change_of_the_midi_input_filter_while_the_pass_records() {
+    fn the_preview_keeps_the_midi_input_filter_the_pass_started_with() {
         let (mut app, all, _) = midi_recording_app();
         app.engine.transport_requests.push(TransportRequest::Record);
         app.handle_transport(0.0);
@@ -590,12 +619,13 @@ mod tests {
         app.midi_take.extend([key(12_000, 0, 0x90, 60), key(18_000, 0, 0x80, 60)]);
         app.update_midi_preview();
         assert_eq!(notes(&preview(&app, all)).len(), 1);
-        // Notes are filtered out while the pass records, with nothing new played: the take would
-        // not hold the note, so neither does the preview.
+        // Notes are filtered out while the pass records: the filter applies to the next pass, so
+        // the take keeps this one's notes, and so does the preview, also those played after.
         app.run("setup.midi_input_filter", json!({"filter": ["notes"]})).unwrap();
         assert!(app.engine.transport.recording);
+        app.midi_take.extend([key(20_000, 0, 0x90, 62), key(22_000, 0, 0x80, 62)]);
         app.update_midi_preview();
-        assert!(notes(&preview(&app, all)).is_empty());
+        assert_eq!(notes(&preview(&app, all)).len(), 2);
     }
 
     #[test]
