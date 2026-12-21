@@ -301,6 +301,7 @@ fn silent_player() -> Player {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
