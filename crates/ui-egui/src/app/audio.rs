@@ -816,6 +816,10 @@ fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str) 
         IdleRecovery::None => return None,
         IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it.")),
         IdleRecovery::Waiting => (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back.")),
+        IdleRecovery::GaveUp => (
+            crate::localization::text("stopped providing audio at its configured rate"),
+            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        ),
     };
     Some(output_status(false, false, &format!("“{name}” {cause}"), then))
 }
@@ -834,7 +838,7 @@ fn input_status(recording: bool, what: &str, then: &str) -> String {
 /// information; one while monitoring ran means the input got ahead of the output.
 fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
     let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
-    let (n, t) = (trim.frames, trim.target);
+    let (n, t) = (trim.frames, trim.kept);
     if trim.running {
         log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
     } else {
@@ -946,6 +950,13 @@ mod reset_tests {
         assert_eq!(
             idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO").as_deref(),
             Some("Audio output: “Model Mixer ASIO” is available again. SoundCraft reopened it.")
+        );
+        // A driver still slow after the reopens allowed in a row is left to the user.
+        assert_eq!(
+            idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO").as_deref(),
+            Some(
+                "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. Use Reconnect audio device in Setup › Playback Engine."
+            )
         );
     }
 
