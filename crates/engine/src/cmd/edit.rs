@@ -971,23 +971,9 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     if p.get("clips").is_none() && p.get("clip").is_none() && e.session().edit.selected_clips.is_empty() && !range.is_empty() {
         return nudge_range(e, range, step);
     }
-    let mut ids = clip_ids_param(e, p);
-    let (step, runs) = if shuffle(e.session()) && !ids.is_empty() { shuffle_nudge_plan(e.session(), &mut ids, step) } else { (step, Vec::new()) };
+    let ids = clip_ids_param(e, p);
     let s = e.session_mut();
-    let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
-    if n > 0 {
-        // With Automation Follows Edit the points go with the clips, as in a Shuffle move. Runs go
-        // in the order the step points away from, latest first for a nudge forward, so a point a
-        // run has moved never lands where a run still to go picks points up.
-        let mut runs = runs;
-        runs.sort_by_key(|&(_, from, _)| from);
-        if step > 0 {
-            runs.reverse();
-        }
-        for (t, from, lock) in runs {
-            ops::follow_automation(s, t, from, (step, lock));
-        }
-    }
+    let (n, step) = nudge_clips(s, ids, step);
     s.edit.selection = s.edit.selection.shifted(step);
     if s.edit.selection.start < 0 {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
@@ -996,8 +982,8 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// Nudge the material in `range` on the selected tracks by `step`: the clips it only partly covers
-/// are separated at its edges, then every clip inside it moves, over whatever it lands on, and
-/// leaves a gap where it was. Locked clips stay put. The material stops at 0.
+/// are separated at its edges, then every clip inside it moves as a nudged clip does, and leaves a
+/// gap where it was. Locked clips stay put. The material stops at 0.
 fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> Result<Value> {
     let tracks: Vec<TrackId> = e.session().edit.selected_tracks.clone();
     // Separate on a copy, so a nudge that moves nothing leaves the clips whole.
@@ -1010,7 +996,7 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
     let moving: Vec<&Clip> = tracks.iter().filter_map(|&t| s.track(t)).flat_map(|tr| tr.clips().iter().filter(inside)).collect();
     let step = moving.iter().map(|c| c.start).min().map_or(step, |at| step.max(at.saturating_neg()));
     let ids: Vec<ClipId> = moving.iter().map(|c| c.id).collect();
-    let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(&mut s, &ids, step, &[]) };
+    let (n, step) = nudge_clips(&mut s, ids, step);
     if n > 0 {
         *e.session_mut() = s;
     }
@@ -1023,6 +1009,26 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
         s.edit.timeline_selection = s.edit.selection;
     }
     Ok(json!({"moved": n, "by": step}))
+}
+
+/// Move clips `ids` by a nudge's `step`. In Shuffle the later clips go along (see
+/// [`shuffle_nudge_plan`]), and with Automation Follows Edit each run's points go with them.
+/// Returns how many clips moved and the step.
+fn nudge_clips(s: &mut Session, mut ids: Vec<ClipId>, step: Samples) -> (usize, Samples) {
+    let (step, mut runs) = if shuffle(s) && !ids.is_empty() { shuffle_nudge_plan(s, &mut ids, step) } else { (step, Vec::new()) };
+    let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
+    if n > 0 {
+        // Runs go in the order the step points away from, latest first for a nudge forward, so a
+        // point a run has moved never lands where a run still to go picks points up.
+        runs.sort_by_key(|&(_, from, _)| from);
+        if step > 0 {
+            runs.reverse();
+        }
+        for (t, from, lock) in runs {
+            ops::follow_automation(s, t, from, (step, lock));
+        }
+    }
+    (n, step)
 }
 
 /// Shuffle keeps clips from covering each other, so a nudge there carries the later clips on each
@@ -1525,6 +1531,38 @@ mod tests {
         assert_eq!(r["by"], 10_000, "stopped short of the locked clip");
         assert_eq!(bounds(&e, t), [(20_000, 30_000, 0), (30_000, 40_000, 0), (60_000, 70_000, 0), (70_000, 80_000, 0)]);
         assert_eq!(e.session().track(t).unwrap().clips().len(), 4, "no clip covered");
+    }
+
+    /// In Shuffle a range nudge carries the later clips too, as a clip nudge does: nothing after the
+    /// range is covered, a nudge back stops at the material before it, and one that can't move
+    /// leaves the clips whole.
+    #[test]
+    fn shuffle_range_nudge_carries_the_later_clips() {
+        use soundcraft_model::AutoParam;
+        let (mut e, t, _) = trim_session(&[(0, 25_000, 0), (25_000, 5_000, 25_000), (30_000, 30_000, 30_000)]);
+        let s = e.session_mut();
+        s.edit.automation_follows_edit = true;
+        s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(40_000, 0.5);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 20_000, 0), (25_000, 30_000, 20_000), (30_000, 35_000, 25_000), (35_000, 65_000, 30_000)]);
+        let points = |e: &Engine| e.session().track(t).unwrap().automation[0].points.iter().map(|p| p.at).collect::<Vec<_>>();
+        assert_eq!(points(&e), [45_000], "the point moves with the carried clip");
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 20_000, 0), (20_000, 25_000, 20_000), (25_000, 30_000, 25_000), (30_000, 60_000, 30_000)]);
+        let r = e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(r["moved"], 0, "against the clip before: nothing moves");
+        assert_eq!(bounds(&e, t).len(), 4);
+
+        // Back inside one clip: nothing moves, and the clip stays whole.
+        let (mut e, t, _) = trim_session(&[(0, 60_000, 0)]);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 60_000, 0)]);
     }
 
     #[test]
