@@ -44,8 +44,8 @@ impl SoundApp {
     }
 
     /// Say that Play or Record cannot start on the lost output `name`. A Play after a refused
-    /// Record, with no Stop between, is refused as a record: Pro Tools records with Record, then
-    /// Play (Reference Guide p. 788).
+    /// Record, with no Stop between, is refused as a record: Record arms the pass and Play then
+    /// starts it.
     pub(super) fn refuse_lost_output(&mut self, name: &str, recording: bool) {
         let recording = recording || self.lost_refusal.as_ref().is_some_and(|(_, record)| *record);
         let text = if recording {
@@ -559,18 +559,23 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
-                        if self.player.as_ref().is_some_and(|p| p.lost()) {
+                        // Playing on from `at` drops the end and loop of the earlier selection.
+                        let played = match &self.player {
+                            Some(p) if !p.lost() => {
+                                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                                // False when the output was lost since the check.
+                                p.play(at, None, None)
+                            }
+                            Some(_) => false,
+                            None => true,
+                        };
+                        if !played {
                             let recording = self.engine.transport.recording;
                             // Stop first: finishing a recording sets its own status, which the
                             // Reconnect advice then replaces.
                             self.stop_play();
                             let _ = self.refuse_on_lost_output(recording);
                             continue;
-                        }
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            let _ = p.play(at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
@@ -706,8 +711,8 @@ mod tests {
         SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default())
     }
 
-    /// Pro Tools order (Reference Guide p. 788, steps 7 and 9): Record, then Play. Refused on a
-    /// lost output, the Play that follows a refused Record is the same record attempt.
+    /// Record, then Play, is one record attempt: refused on a lost output, the Play that follows a
+    /// refused Record is refused as a record too.
     #[test]
     fn play_after_a_refused_record_is_refused_as_a_record() {
         let mut app = app();
@@ -746,6 +751,29 @@ mod tests {
             app.handle_transport(0.0);
             assert!(!app.is_playing());
             assert!(app.ui.status.starts_with("Cannot record"), "Record, then Play: {}", app.ui.status);
+        }
+    }
+
+    /// A play from another place while playing (a click in the timeline) on an output lost
+    /// meanwhile stops the transport and says why, for Play and for a running record pass, instead
+    /// of moving a playhead nothing advances. The refusal comes from what `Player::play` returns,
+    /// so an output lost after the check is refused the same way.
+    #[test]
+    fn play_from_while_playing_on_a_lost_output_is_refused() {
+        for (stalled, recording) in [(false, false), (true, false), (false, true)] {
+            let mut app = app();
+            app.player = Some(soundcraft_playback::Player::lost_for_tests(app.engine.session_arc(), "UFX", stalled));
+            // Playing (and recording) when the output went.
+            app.engine.transport.playing = true;
+            app.engine.transport.recording = recording;
+            app.engine.transport.position = 24_000;
+            app.engine.transport_requests.push(TransportRequest::PlayFrom(96_000));
+            app.handle_transport(0.0);
+            assert!(!app.is_playing(), "the transport stops (stalled: {stalled}, recording: {recording})");
+            assert!(!app.engine.transport.recording, "no record pass runs on");
+            assert_ne!(app.engine.transport.position, 96_000, "the playhead does not jump to a place nothing plays");
+            let expected = if recording { "Cannot record: “UFX” is not running." } else { "Cannot play: “UFX” is not running." };
+            assert!(app.ui.status.starts_with(expected), "{}", app.ui.status);
         }
     }
 
