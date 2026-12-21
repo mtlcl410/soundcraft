@@ -49,6 +49,7 @@ impl SoundApp {
             punch: None,
             pass_moved: false,
             pass_ended: false,
+            play_end: None,
             recorder_failed: false,
             input_problem: None,
             midi_inputs: None,

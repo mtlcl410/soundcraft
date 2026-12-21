@@ -521,6 +521,8 @@ pub struct SoundApp {
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
+    /// Where the playing pass stops by itself: the end of its play range, `None` without one.
+    play_end: Option<Samples>,
     recorder_failed: bool,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
