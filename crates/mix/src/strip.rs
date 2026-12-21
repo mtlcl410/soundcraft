@@ -95,8 +95,11 @@ pub(crate) struct Strip {
     /// track inactive, or no longer a Click track) leaves what the line holds stale.
     click_block: u64,
     /// Frames for which a click generated before the click went off may still reach the
-    /// post-fader send tap: held in the line, then the inserts, then the aux alignment.
+    /// pre-fader send tap: held in the line, then the inserts.
     click_tail: usize,
+    /// Frames since that click passed the pre-fader tap: it reaches the post-fader one until the
+    /// aux alignment after the tap, as it stands, has passed it too. `usize::MAX` with none.
+    click_past: usize,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -189,6 +192,7 @@ impl Strip {
     pub(crate) fn forget_click(&mut self) {
         self.click_line.clear();
         self.click_tail = 0;
+        self.click_past = usize::MAX;
     }
 
     pub(crate) fn new() -> Self {
@@ -219,6 +223,7 @@ impl Strip {
             click_line: DelayLine::default(),
             click_block: 0,
             click_tail: 0,
+            click_past: usize::MAX,
             listening: false,
             outbuf: Vec::new(),
             failures: PluginFailures::default(),
@@ -444,11 +449,20 @@ fn play_click(s: &Session, strip: &mut Strip, live: &LiveInput<'_>, pos: Samples
     }
     strip.click_block = live.block;
     // After the line, the click passes the inserts (their latency) and, after the pre-fader tap,
-    // the alignment with the slowest aux return (as the last block set it).
+    // the alignment with the slowest aux return (as the last block set it). The two are counted
+    // apart, so a change in the alignment (another aux return's latency) moves only the second.
     let on = live.click != Click::Off;
-    let heard = (on || strip.click_tail > strip.align.len, on || strip.click_tail > 0);
-    strip.click_tail =
-        if on { live.click_delay.saturating_add(strip.latency).saturating_add(strip.align.len) } else { strip.click_tail.saturating_sub(frames) };
+    let pre = on || strip.click_tail > 0;
+    let heard = (pre, pre || strip.click_past < strip.align.len);
+    if on {
+        strip.click_tail = live.click_delay.saturating_add(strip.latency);
+        strip.click_past = 0;
+    } else if strip.click_tail > 0 {
+        strip.click_past = frames.saturating_sub(strip.click_tail);
+        strip.click_tail = strip.click_tail.saturating_sub(frames);
+    } else {
+        strip.click_past = strip.click_past.saturating_add(frames);
+    }
     let ch = strip.buf.len();
     if strip.click_buf.len() != ch {
         strip.click_buf.resize_with(ch, Vec::new);

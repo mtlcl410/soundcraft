@@ -300,6 +300,120 @@ fn a_click_tracks_send_age_keeps_the_held_click_until_it_has_passed_each_tap() {
     }
 }
 
+/// The alignment after the pre-fader tap can change while a click held back from before the
+/// click went off is still on its way (another aux return's latency changes): the pre-fader tap
+/// reads the click's age until the click has left the line, whatever the alignment, and the
+/// post-fader tap until the click has passed the alignment as it now stands.
+#[test]
+fn a_click_tracks_send_age_follows_the_held_click_when_the_alignment_changes() {
+    const FRAMES: usize = 512;
+    let mut s = Session::default();
+    s.edit.click = true;
+    let click = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
+    let t = s.track_mut(click).unwrap();
+    t.comments = crate::CLICK_TRACK_COMMENT.into();
+    let mut pre = soundcraft_model::SendSlot::new(Route::None);
+    pre.pre_fader = true;
+    t.mixer.sends[0] = Some(pre);
+    let busses = HashMap::new();
+    let (off, on) = (crate::click::Click::Off, crate::click::Click::Metronome);
+    let held = SignalAge::Known(960);
+    let none = SignalAge::Known(0);
+    // Each step: the click, then the alignment the block leaves (as `render_auxes` sets it after
+    // the strip), and the ages wanted at the pre- and post-fader taps.
+    type Step = (crate::click::Click, usize, SignalAge, SignalAge);
+    let cases: [(&str, &[Step]); 6] = [
+        // The click (960 frames held) goes off; another aux return then needs 960 frames.
+        (
+            "the alignment grows after the click goes off",
+            &[
+                (on, 0, held, held),
+                (off, 960, held, held),
+                (off, 960, held, held),
+                (off, 960, none, held),
+                (off, 960, none, held),
+                (off, 960, none, none),
+            ],
+        ),
+        (
+            "the alignment grows in the block the click goes off",
+            &[
+                (on, 960, held, held),
+                (off, 960, held, held),
+                (off, 960, held, held),
+                (off, 960, none, held),
+                (off, 960, none, held),
+                (off, 960, none, none),
+            ],
+        ),
+        (
+            "the alignment shrinks after the click goes off",
+            &[(on, 960, held, held), (off, 0, held, held), (off, 0, held, held), (off, 0, none, none)],
+        ),
+        ("the alignment grows, then shrinks", &[(on, 0, held, held), (off, 960, held, held), (off, 0, held, held), (off, 0, none, none)]),
+        (
+            "the click goes on again while the held click drains",
+            &[
+                (on, 0, held, held),
+                (off, 960, held, held),
+                (on, 960, held, held),
+                (off, 960, held, held),
+                (off, 960, held, held),
+                (off, 960, none, held),
+                (off, 960, none, held),
+                (off, 960, none, none),
+            ],
+        ),
+        ("no click yet: the alignment alone is no click", &[(off, 960, none, none), (off, 960, none, none)]),
+    ];
+    for (name, steps) in cases {
+        let mut strip = Strip::new();
+        strip.buf = vec![vec![0.0; FRAMES]];
+        strip.scratch = vec![0.0; FRAMES];
+        for (i, &(c, align, want_pre, want_post)) in steps.iter().enumerate() {
+            let live = LiveInput {
+                input: &[],
+                midi: &[],
+                ports: None,
+                midi_lost: 0,
+                monitor_only: false,
+                recording: false,
+                click: c,
+                click_delay: 960,
+                armed_input: ArmedInput::Clips,
+                block: i as u64 + 1,
+            };
+            let blk = Block { pos: (i * FRAMES) as i64, frames: FRAMES, any_solo: false };
+            process_strip(&s, s.track(click_id(&s)).unwrap(), &mut strip, &busses, &live, blk);
+            assert_eq!((strip.send_pre_age, strip.send_post_age), (want_pre, want_post), "{name}: block {i}");
+            strip.align.set(align, 1);
+        }
+    }
+    // A break in the click (a locate, a stop, the track inactive) forgets the held click: after
+    // it, neither tap reads its age, however long the alignment.
+    let mut strip = Strip::new();
+    strip.buf = vec![vec![0.0; FRAMES]];
+    strip.scratch = vec![0.0; FRAMES];
+    for (block, c, want) in [(1, on, held), (2, off, held), (4, off, none), (5, off, none)] {
+        let live = LiveInput {
+            input: &[],
+            midi: &[],
+            ports: None,
+            midi_lost: 0,
+            monitor_only: false,
+            recording: false,
+            click: c,
+            click_delay: 960,
+            armed_input: ArmedInput::Clips,
+            block,
+        };
+        let blk = Block { pos: block as i64 * FRAMES as i64, frames: FRAMES, any_solo: false };
+        process_strip(&s, s.track(click_id(&s)).unwrap(), &mut strip, &busses, &live, blk);
+        assert_eq!((strip.send_pre_age, strip.send_post_age), (want, want), "after a break: block {block}");
+        strip.align.set(960, 1);
+    }
+}
+
 fn click_id(s: &Session) -> soundcraft_model::TrackId {
     s.tracks.iter().find(|t| crate::is_click_track(t)).map(|t| t.id).unwrap()
 }
