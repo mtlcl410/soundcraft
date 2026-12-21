@@ -1,4 +1,4 @@
-use super::{BusId, Route, Session, Track, TrackKind};
+use super::{BusId, Route, Session, Track, TrackKind, is_click_track};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -175,8 +175,10 @@ pub(crate) fn any_solo(s: &Session) -> bool {
 
 /// The solo mutes `t`: it is on (`any_solo`, see [`any_solo`]) and `t` is neither soloed, Solo Safe nor fed by a
 /// soloed track. A VCA passes no audio, so the solo never mutes it: its fader still drives the members that sound.
+/// A Click track ([`is_click_track`]) is never muted by another track's solo either, so the click keeps time while
+/// tracks are soloed; its own mute still silences it.
 pub(crate) fn solo_muted(s: &Session, t: &Track, any_solo: bool) -> bool {
-    any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !soloed(s, t) && !receives_solo(s, t)
+    any_solo && t.kind != TrackKind::Vca && !t.mixer.solo_safe && !is_click_track(t) && !soloed(s, t) && !receives_solo(s, t)
 }
 
 /// [`solo_muted`] for displays, such as the implied-mute shade of a track's Mute key.
