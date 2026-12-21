@@ -1684,7 +1684,7 @@ fn click_sounds_on_every_beat_only_in_playback() {
     let beat = s.sample_rate.as_f64() as usize * 60 / 120; // 120 BPM quarter notes
     let len = beat * 8;
     s.edit.click = true;
-    // Offline renders (bounces, stems) never print the metronome.
+    // Offline renders (bounces, stems) never print the metronome without a Click track.
     let offline = render_range(&s, Range::new(0, len as i64), 512);
     assert!(offline.iter().all(|c| c.iter().all(|x| *x == 0.0)));
 
@@ -3134,18 +3134,50 @@ fn click_track_stays_in_time_with_delay_compensated_tracks() {
 }
 
 #[test]
-fn a_bounce_with_a_click_track_matches_playback_without_the_click() {
-    let len = 48_000;
+fn a_bounce_with_a_click_track_prints_the_click_as_playback_hears_it() {
+    let len = 48_000 * 2;
     let (mut s, _) = session_with_dc(0.25, len);
     let id = add_click_track(&mut s);
-    s.track_mut(id).unwrap().mixer.volume_db = 6.0;
-    // Offline renders (bounces, stems) never print the click, not even through a Click track.
+    s.track_mut(id).unwrap().mixer.volume_db = -6.0;
+    // An offline render prints the click through the Click track, as playback plays it.
     let bounce = render_range(&s, Range::new(0, len as i64), 512);
     let heard = render_playback(&s, len, 512, false);
-    assert!(peak_of(&heard) > peak_of(&bounce), "playback hears the click");
+    assert!(bounce == heard, "the bounce is what playback hears, the click included");
+    // Every beat clicks, the first of each bar louder.
+    let beat = 24_000;
+    let at = |b: usize| bounce[0][b * beat..b * beat + 200].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    assert!(at(0) > at(1) && at(1) > 0.25 && at(2) == at(1) && at(3) == at(1), "beats {:?}", (0..4).map(at).collect::<Vec<_>>());
+    // A range that starts between beats prints the same clicks as playback over it.
+    let part = render_range(&s, Range::new(10_000, len as i64), 512);
+    assert!(part[0][..] == heard[0][10_000..], "a bounce from mid-beat");
+    // A track insert's lookahead: the bounce drops the delay, and the click stays on the beat.
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let delayed = render_range(&s, Range::new(0, len as i64), 512);
+    assert!(delayed == bounce, "a delay-compensated bounce moved the click or the music");
+    s.tracks.retain(|t| t.id != latent);
+    // A stem: the Click track routed to a bus prints the click into the bus render too.
+    let bus = s.add_bus("Click bus", ChannelFormat::Mono);
+    s.track_mut(id).unwrap().mixer.output = Route::Bus(bus);
+    let stem = crate::render_bus(&s, bus, Range::new(0, len as i64), 512);
+    assert!(peak_of(&stem) > 0.1, "the stem of the Click track's bus has no click");
+    s.track_mut(id).unwrap().mixer.output = Route::Main;
+    // Options > Click off, or the click only while recording: nothing printed.
     s.edit.click = false;
-    let quiet = render_playback(&s, len, 512, false);
-    assert_eq!(bounce, quiet, "the bounce is playback without the click");
+    let off = render_range(&s, Range::new(0, len as i64), 512);
+    assert!(off == render_playback(&s, len, 512, false), "Options > Click off");
+    s.edit.click = true;
+    s.edit.set_flag("click.only_during_record", true);
+    assert!(render_range(&s, Range::new(0, len as i64), 512) == off, "a bounce is no recording pass");
+    s.edit.set_flag("click.only_during_record", false);
+    // A muted Click track prints nothing; with no Click track the click goes nowhere in a bounce.
+    s.track_mut(id).unwrap().mixer.mute = true;
+    assert!(render_range(&s, Range::new(0, len as i64), 512) == off, "a muted Click track");
+    s.track_mut(id).unwrap().mixer.mute = false;
+    s.tracks.retain(|t| t.id != id);
+    assert!(render_range(&s, Range::new(0, len as i64), 512) == off, "the click went to the main output of a bounce");
 }
 
 /// A hosted insert that only reports a lookahead: the audio passes through.
