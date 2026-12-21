@@ -406,8 +406,8 @@ impl SoundApp {
         // pass start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
-        // The takes an earlier pass held give way to this pass's.
-        self.engine.locked_takes = soundcraft_engine::io::LockedTakes::default();
+        // The takes an earlier pass held give way to this pass's; their files stay in the Clip List.
+        self.engine.locked_takes.new_pass();
         let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
