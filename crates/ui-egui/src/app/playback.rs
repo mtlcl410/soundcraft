@@ -1041,38 +1041,10 @@ mod tests {
         assert_eq!(app.placement_offset(48_000, None, app.ui.record_offset), 64);
     }
 
-    thread_local! {
-        /// This thread's log lines, while `logged` collects them.
-        static LOG_LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-    }
-
-    struct LogCapture;
-
-    impl log::Log for LogCapture {
-        fn enabled(&self, _: &log::Metadata) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record) {
-            LOG_LINES.with(|l| {
-                if let Some(lines) = l.borrow_mut().as_mut() {
-                    lines.push(record.args().to_string());
-                }
-            });
-        }
-        fn flush(&self) {}
-    }
-
-    /// What `f` logs on this thread; other tests' threads are not collected.
+    /// What `f` logs on this thread; other tests' threads are not collected. The test binary has
+    /// one logger (`crate::test_log`).
     fn logged(f: impl FnOnce()) -> Vec<String> {
-        static INSTALL: std::sync::Once = std::sync::Once::new();
-        INSTALL.call_once(|| {
-            if log::set_logger(&LogCapture).is_ok() {
-                log::set_max_level(log::LevelFilter::Info);
-            }
-        });
-        LOG_LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
-        f();
-        LOG_LINES.with(|l| l.borrow_mut().take().unwrap_or_default())
+        crate::test_log::logged(f)
     }
 
     /// A MIDI-only pass after an audio take does not arm the recorder, which still holds that
