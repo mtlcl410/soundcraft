@@ -68,8 +68,8 @@ impl SoundApp {
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player. When a
-    /// shared ASIO capture fails and takes the output down with it, reopen the output so playback
-    /// goes on.
+    /// shared ASIO capture fails and takes the output down with it, the devices open again so
+    /// playback goes on (`input_open_failed`).
     pub(super) fn ensure_input(&mut self) {
         if self.recorder.is_some() || self.recorder_failed {
             return;
