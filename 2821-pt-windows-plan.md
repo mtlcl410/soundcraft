@@ -1,0 +1,61 @@
+# #2821 reference alignment + 5 batched CodeRabbit threads (2026-12-21 pt): Windows runs
+
+PR #2821 (Retrospective Record), PR branch `pt8/retrospective-record` stays at **0bf0f5c8e** (not pushed).
+
+| Branch (fork mtlcl410, TEST ONLY) | Head | Host |
+|---|---|---|
+| wintest/2821-pt | e03a41264 (0bf0f5c8e + one commit) | WASAPI |
+| wintest/2821-pt-with-1737 | a8294e2ed (756569fed + wintest/2821-pt; hand-resolved: #1737's `latch_record_before_jump` stays in Play/Locate, `rolling = false` in Stop, `settle_take_tail` in start_play/Locate) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+
+`git fetch fork wintest/2821-pt wintest/2821-pt-with-1737`; check both heads with `git log -1 --format=%H`.
+
+What changed (reference measured in batch 11, case 11-19):
+- A key held over the loop end is ONE note, as long as it was held, running past the loop end (the clip stays the
+  loop). The round mark now carries the exact number of rounds (was capped at two).
+- A locate while playing (`transport.locate`, ruler click, or `transport.play {from}` while playing) starts the
+  buffer over: notes before it and a key held across it are dropped; the clip starts where the playback landed.
+- Retrospective Record while playing makes the clip up to the playhead and starts over from there: a second one
+  adds only what was played since.
+- CodeRabbit: events that arrive between the callback's MIDI read and an applied Stop are kept ahead of the Stop
+  mark (4997676453); an event heard more than one short loop round back is placed by every round, not before Play
+  (4997676463); Play after a playback that ended by itself starts a fresh buffer (4997676471); the reply has
+  `confirmed` and the status line says when the Stop mark did not come in time (4997676476). 4997676467 no longer
+  applies (moves start over).
+
+Rules as in pub-windows-plan.md: fresh SOUNDCRAFT_CONFIG_DIR, `--control 0`, no system setting changed, private
+target dir per worktree (delete it afterwards). JOBS: CARGO_BUILD_JOBS=4 for the build, 2 for tests; never two
+builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; Model 12 48 kHz; 120 bpm.
+
+1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`.
+   New tests: playback `retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds`,
+   `retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds`,
+   `retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark`,
+   `a_locate_while_playing_is_marked_like_a_play_after_what_was_played_before_it`; engine
+   `a_retrospective_take_keeps_a_note_let_go_past_the_clip_end_whole_and_the_clip_after_it`; ui-egui
+   `retrospective_record::{a_key_held_over_the_loop_end_is_one_note_running_past_it,
+   a_key_held_over_several_rounds_is_one_note_as_long_as_it_was_held, a_locate_while_playing_starts_over_where_it_lands,
+   a_locate_inside_the_loop_starts_over_round_the_same_loop, a_retrospective_record_while_playing_starts_over_from_the_playhead,
+   a_play_after_the_playback_ended_by_itself_starts_over, a_stop_the_engine_never_marked_is_told}`.
+2. Regression on each host: RR1-RR5, RR7, RR8 (x10), RR9 variant as in the 0bf0f5c8e runs. Same results expected;
+   RR8 replies now carry `confirmed: true`.
+3. New cases on each host (same shapes as the Mac script
+   `pt-compare/g12/handson-mac/retrospective-record/run_cr.py`, tags in brackets):
+   - PT1 [RR10 shape] loop 1.0-2.0, C3 on at 1.8 (round 0), off at 1.2 in round 1 (x2) and round 2 (x2), E3 1.3-1.5.
+     Expect ONE C3 from ~1.8 s whose length is the held time (~0.4 s / ~1.4 s), past the clip end; clip 48000+48000; E3 as played.
+   - PT2 no loop, play 0: C3 at 1.0, D3 on at 1.8, `transport.locate` 6.0 at 2.0, D3 off 0.3 s later, E3 at ~7.0,
+     Stop ~7.5 (x3). Expect one clip from 288000 to the stop with E3 only (no C3, no D3).
+   - PT2b loop 1.0-3.0: C3 at 1.3, locate 2.0 at ~1.6, E3 0.25 s later (x3). Expect clip 48000+96000, E3 only.
+   - PT2c two quick locates (6.0, then 9.0 0.3 s later), D3 held across both, E3 at ~9.9 (x3). Expect clip from 432000, E3 only.
+   - PT3 play 0, C3 at 1.0, Retro at 2.0 while playing (playback continues), E3 at 3.0, Stop 3.5, Retro, Retro (x3).
+     Expect clip 0..~96000 with C3, clip ~96000..stop with E3 only, third Retro recorded 0.
+   - PT5 select 0-1.0, Play (ends by itself), at once `transport.play {from: 3.0}`, E3 0.4 s later, Stop (x5).
+     Expect a clip from 144000 with E3.
+   - ADV1 loop 1.0-1.5, C3 on at 1.3, off after 3 wraps (x2): one C3, length = held time.
+   - ADV2 loop 1.0-2.0, C3 on at 1.8, locate 1.5 in round 1, C3 off, E3 (x3): C3 dropped, E3 kept.
+   - ADV3 one playback: C3, Retro, D3, Retro, E3, Retro, C4, Stop, Retro, Retro: clips C3 | D3 | E3 | C4, last recorded 0.
+   - ADV4 Stop/Play burst x10 (D3 played, three Stop+Play pairs back to back, C3, Stop + Retro at once): clip holds C3 only, confirmed true.
+   - ADV5 loop 1.0-2.0, C3 held over a wrap, play from 5.0, C3 off, D3 at 5.5, locate 1.5, E3 (x3): only E3.
+4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
+   per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
+
+Mac Core Audio results at e03a41264: running now; added to this file in a later plans commit (expected values above are the pass criteria).
