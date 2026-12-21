@@ -2404,6 +2404,10 @@ fn idle_recovery_status(outcome: soundcraft_playback::IdleRecovery, name: &str) 
         IdleRecovery::None => return None,
         IdleRecovery::Reopened => (crate::localization::text("is available again"), crate::localization::text("SoundCraft reopened it.")),
         IdleRecovery::Waiting => (crate::localization::text("is unavailable"), crate::localization::text("SoundCraft reopens it when it is back.")),
+        IdleRecovery::GaveUp => (
+            crate::localization::text("stopped providing audio at its configured rate"),
+            crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        ),
     };
     Some(output_status(false, false, &format!("“{name}” {cause}"), then))
 }
@@ -2422,7 +2426,7 @@ fn input_status(recording: bool, what: &str, then: &str) -> String {
 /// information; one while monitoring ran means the input got ahead of the output.
 fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
     let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
-    let (n, t) = (trim.frames, trim.target);
+    let (n, t) = (trim.frames, trim.kept);
     if trim.running {
         log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
     } else {
@@ -2568,6 +2572,13 @@ mod reset_tests {
         assert_eq!(
             idle_recovery_status(IdleRecovery::Reopened, "Model Mixer ASIO").as_deref(),
             Some("Audio output: “Model Mixer ASIO” is available again. SoundCraft reopened it.")
+        );
+        // A driver still slow after the reopens allowed in a row is left to the user.
+        assert_eq!(
+            idle_recovery_status(IdleRecovery::GaveUp, "Model Mixer ASIO").as_deref(),
+            Some(
+                "Audio output: “Model Mixer ASIO” stopped providing audio at its configured rate. Use Reconnect audio device in Setup › Playback Engine."
+            )
         );
     }
 
@@ -3123,6 +3134,17 @@ mod signal_tests {
         r
     }
 
+    /// A stand-in for opening `DEV`: its output runs, and its input opens at the configured rate.
+    fn opens_dev(
+        session: std::sync::Arc<soundcraft_model::Session>,
+        cfg: &soundcraft_playback::AudioConfig,
+    ) -> (soundcraft_playback::Player, Option<Recorder>) {
+        let mut p = soundcraft_playback::Player::without_device(session);
+        p.silent = false;
+        p.device_name = DEV.into();
+        (p, Some(Recorder::detached(DEV, cfg.sample_rate.unwrap_or(48_000), 12)))
+    }
+
     fn noise(r: &Recorder) {
         let mut block = vec![0.0f32; 256 * 12];
         block[2] = 3e-6;
@@ -3238,6 +3260,7 @@ mod signal_tests {
     #[test]
     fn an_input_silent_at_a_new_rate_goes_back_to_the_rate_it_delivered_at_once() {
         let mut app = app();
+        app.open_devices = opens_dev;
         let system = app.ui.audio.system.clone();
         app.signal.heard = Some(OpenInput { system: system.clone(), device: DEV.into(), rate: 48_000 });
         app.ui.audio.sample_rate = Some(44_100);
@@ -3254,26 +3277,16 @@ mod signal_tests {
         );
         assert_eq!(app.ui.audio.sample_rate, Some(48_000), "back to the rate the input delivered at");
         assert!(app.player.is_some(), "the devices were reopened");
-        // Said only when the input runs at 48 kHz again; this machine's devices decide.
-        let reached = !app.player.as_ref().is_none_or(|p| p.silent) && app.recorder.as_ref().is_some_and(|r| r.sample_rate == 48_000);
-        if reached {
-            assert_eq!(app.ui.status, note);
-            // ASIO4ALL answers the reopen with a reset: its reopen keeps the fallback's news.
-            app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), false);
-            assert!(app.reopen_pending.is_some());
-            assert_eq!(app.ui.status, note, "the frame before the reopen keeps the news too");
-            app.watch_output();
-            // The news stays only when the reopen brought back the input that asked; this
-            // machine's devices decide whether it did. Otherwise the input's failure is said.
-            if !app.player.as_ref().is_none_or(|p| p.silent) && app.recorder.is_some() {
-                assert_eq!(app.ui.status, note);
-            } else {
-                assert_ne!(app.ui.status, note);
-                assert!(!app.ui.status.is_empty(), "the failed reopen is said");
-            }
-        } else {
-            assert_ne!(app.ui.status, note);
-        }
+        // Said once the input runs at 48 kHz again.
+        assert!(app.recorder.as_ref().is_some_and(|r| r.sample_rate == 48_000), "the input reopened at 48 kHz");
+        assert_eq!(app.ui.status, note);
+        // ASIO4ALL answers the reopen with a reset: its reopen keeps the fallback's news.
+        app.input_trouble(soundcraft_playback::record::Trouble::Reset(format!("“{DEV}” asked to be reopened")), false);
+        assert!(app.reopen_pending.is_some());
+        assert_eq!(app.ui.status, note, "the frame before the reopen keeps the news too");
+        app.watch_output();
+        assert!(app.recorder.is_some(), "the reopen brought the input back");
+        assert_eq!(app.ui.status, note);
         // The user chooses 44.1 kHz again (Apply): its silence is said, not overruled.
         let mut again = app.ui.audio.clone();
         again.sample_rate = Some(44_100);

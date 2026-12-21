@@ -1434,9 +1434,18 @@ struct RingState {
     window_frames: usize,
     window_calls: u32,
     window_need: usize,
-    /// The most input frames one push brought since the ring was made or last cleared: the
-    /// input's period, which the output may have to wait through for the next.
+    /// The most input frames one push brought since the ring was made or last cleared, and from
+    /// the first running trim on, in the last trim window and this one: the input's period, which
+    /// the output may have to wait through for the next. A long push once (an input that held
+    /// back, then caught up) ages out with its windows; a steady period comes in every window.
     period: usize,
+    /// The most input frames one push brought in this trim window.
+    window_period: usize,
+    /// Pushes since the output last settled the ring, and whether one of its settles since the
+    /// ring was made or last cleared found another number than one: the input runs on a thread
+    /// of its own, not in step with the output (see [`TRIM_WINDOW_OWN_THREAD`]).
+    pushes: u32,
+    own_thread: bool,
 }
 
 /// Input frames the reader keeps beyond what it outputs: it interpolates between the frame at its
@@ -1448,13 +1457,23 @@ const LOOKAHEAD: usize = 1;
 const TRIM_WINDOW: f64 = 0.1;
 const TRIM_WINDOW_CALLS: u32 = 4;
 
+/// The window once the input showed it runs on a thread of its own (an output callback found no
+/// new input, or more than one push of it). Woken by one clock (ALSA through PipeWire), the two
+/// callbacks still swap order now and then, and the depth sits a period higher between two swaps;
+/// each side can also find the ring held by the other and skip it. A window shorter than the time
+/// between two swaps or skips can see only the higher depth, and a trim to it leaves the next swap
+/// or lost push short: silence. A second covers both as measured there.
+const TRIM_WINDOW_OWN_THREAD: f64 = 1.0;
+
 /// A trim of the monitor ring to report (see [`InputRing::take_trim`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorTrim {
     /// Input frames dropped.
     pub frames: usize,
-    /// Input frames kept: the target depth (see [`InputRing::target`]).
-    pub target: usize,
+    /// Input frames kept: what was buffered after the trim, at least the target depth of the
+    /// callback that made it (see [`InputRing::target`]) and, on a running trim, the largest of its
+    /// window.
+    pub kept: usize,
     /// The input's rate in Hz (0 when unknown).
     pub rate: u32,
     /// Dropped while monitoring ran, not when the output started reading.
@@ -1480,6 +1499,9 @@ pub struct InputRing {
     /// depth then (see [`InputRing::settle`]).
     depth: AtomicUsize,
     target: AtomicUsize,
+    /// The input frames the output's last [`InputRing::settle`] asked for, plus one; 0 when its
+    /// next read has settled the ring already.
+    settle_need: AtomicUsize,
     /// Input frames dropped to keep the target since the ring was made or the count was taken.
     trimmed: AtomicU64,
     /// A trim of more than two output buffers not reported yet, when the output started reading
@@ -1505,12 +1527,16 @@ impl InputRing {
                 window_calls: 0,
                 window_need: 0,
                 period: 0,
+                window_period: 0,
+                pushes: 0,
+                own_thread: false,
             }),
             channels: std::sync::atomic::AtomicUsize::new(ch),
             rate,
             cap: frames * ch,
             depth: AtomicUsize::new(0),
             target: AtomicUsize::new(0),
+            settle_need: AtomicUsize::new(0),
             trimmed: AtomicU64::new(0),
             started_notice: AtomicU64::new(0),
             running_notice: AtomicU64::new(0),
@@ -1522,6 +1548,8 @@ impl InputRing {
         if let Ok(mut s) = self.state.try_lock() {
             let frames = samples.len() / self.channels.load(Ordering::Relaxed).max(1);
             s.period = s.period.max(frames);
+            s.window_period = s.window_period.max(frames);
+            s.pushes = s.pushes.saturating_add(u32::from(frames > 0));
             s.data.extend(samples.iter().copied().map(finite));
             while s.data.len() > self.cap {
                 s.data.pop_front();
@@ -1537,6 +1565,11 @@ impl InputRing {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
         }
         let Ok(mut s) = self.state.try_lock() else { return };
+        // The first read after the output settled the ring settles it, under this lock.
+        let need = self.settle_need.swap(0, Ordering::Relaxed);
+        if need > 0 {
+            self.settle_locked(&mut s, need - 1, ch);
+        }
         // Input frames consumed per output frame.
         let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
         for f in 0..frames {
@@ -1572,6 +1605,10 @@ impl InputRing {
             s.window_calls = 0;
             s.window_need = 0;
             s.period = 0;
+            s.window_period = 0;
+            s.pushes = 0;
+            s.own_thread = false;
+            self.settle_need.store(0, Ordering::Relaxed);
             self.depth.store(0, Ordering::Relaxed);
         }
     }
@@ -1590,21 +1627,30 @@ impl InputRing {
     /// So, as a jitter buffer does: the first time the output reads, the oldest frames beyond the
     /// target are dropped, keeping at least one period of the input (the most one push brought):
     /// input on a thread of its own may bring nothing for that long. After that, the fewest frames buffered at the start of a callback are
-    /// watched over a short window ([`TRIM_WINDOW`]); input and output on threads of their own
-    /// (WASAPI, two devices) make that number swing by up to a buffer, but a backlog keeps it up
-    /// for the whole window. When it stayed more than half an output buffer above the target (the
+    /// watched over a short window ([`TRIM_WINDOW`]), or a second once a callback found no new
+    /// input or more than one push of it ([`TRIM_WINDOW_OWN_THREAD`]); input and output on
+    /// threads of their own (WASAPI, ALSA, two devices) make that number swing by up to a buffer,
+    /// but a backlog keeps it up for the whole window. When it stayed more than half an output buffer above the target (the
     /// largest buffer the output asked for in that window, plus [`LOOKAHEAD`]), or more than the
-    /// input's period beyond that buffer where the period is longer, what was never needed in
+    /// input's period beyond that buffer where the period is longer (the most one push brought in
+    /// that window or the one before, so one long push ages out), what was never needed in
     /// that window is dropped; with what a drifting input adds during a
-    /// window, the monitor then stays within a buffer of the target. Real-time safe: the same `try_lock` as the
-    /// reader, and no allocation.
+    /// window, the monitor then stays within a buffer of the target.
+    ///
+    /// This takes no lock: the callback's first read ([`InputRing::pop_into`]) does all of the
+    /// above under its own. Both callbacks only `try_lock` the ring, and on ALSA through PipeWire
+    /// one clock wakes them together: a lock of its own at the start of the output callback is
+    /// where the input's push came in and lost its period. Real-time safe, and no allocation.
     pub fn settle(&self, frames: f64, session_rate: u32) {
-        let ch = self.channels.load(Ordering::Relaxed).max(1);
-        let Ok(mut s) = self.state.try_lock() else { return };
         let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
         let need = (frames.max(0.0) * step).ceil() as usize;
+        self.target.store(need + LOOKAHEAD, Ordering::Relaxed);
+        self.settle_need.store(need + 1, Ordering::Relaxed);
+    }
+
+    /// [`InputRing::settle`] for a read of `need` input frames, under the reader's lock.
+    fn settle_locked(&self, s: &mut RingState, need: usize, ch: usize) {
         let target = need + LOOKAHEAD;
-        self.target.store(target, Ordering::Relaxed);
         // Frames the reader has moved past go first, as it would drop them itself.
         while s.phase >= 1.0 && s.data.len() >= 2 * ch {
             s.data.drain(..ch);
@@ -1612,13 +1658,18 @@ impl InputRing {
         }
         let held = s.data.len() / ch;
         let running = s.settled;
+        if running && s.pushes != 1 {
+            s.own_thread = true;
+        }
+        s.pushes = 0;
         let excess = if running {
             s.low = s.low.min(held);
             s.window_frames += need;
             s.window_calls += 1;
             s.window_need = s.window_need.max(need);
             let rate = if self.rate == 0 { 48_000.0 } else { f64::from(self.rate) };
-            if s.window_calls < TRIM_WINDOW_CALLS || (s.window_frames as f64) < rate * TRIM_WINDOW {
+            let window = if s.own_thread { TRIM_WINDOW_OWN_THREAD } else { TRIM_WINDOW };
+            if s.window_calls < TRIM_WINDOW_CALLS || (s.window_frames as f64) < rate * window {
                 0
             } else {
                 let low = std::mem::replace(&mut s.low, usize::MAX);
@@ -1630,6 +1681,8 @@ impl InputRing {
                 // An input on a thread of its own swings by up to its period (the start keeps
                 // one): that much above the target is its phase, not a backlog.
                 let slack = (most / 2).max(s.period.saturating_sub(most));
+                // The next window looks at the period of this one and its own.
+                s.period = std::mem::take(&mut s.window_period);
                 if low > keep + slack { low - keep } else { 0 }
             }
         } else {
@@ -1647,7 +1700,7 @@ impl InputRing {
             // and the first time while monitoring runs (later ones are only counted).
             if excess > 2 * need && !(running && self.warned.swap(true, Ordering::Relaxed)) {
                 let slot = if running { &self.running_notice } else { &self.started_notice };
-                slot.store(pack_trim(excess, target), Ordering::Relaxed);
+                slot.store(pack_trim(excess, held - excess), Ordering::Relaxed);
             }
         }
         self.depth.store(held - excess, Ordering::Relaxed);
@@ -1678,7 +1731,7 @@ impl InputRing {
             let n = slot.swap(0, Ordering::Relaxed);
             (n != 0).then(|| MonitorTrim {
                 frames: usize::try_from(n >> 32).unwrap_or(usize::MAX),
-                target: usize::try_from(n & u64::from(u32::MAX)).unwrap_or(usize::MAX),
+                kept: usize::try_from(n & u64::from(u32::MAX)).unwrap_or(usize::MAX),
                 rate: self.rate,
                 running,
             })
@@ -1686,11 +1739,11 @@ impl InputRing {
     }
 }
 
-/// A trim notice: `frames` dropped << 32 | `target`, each saturated to 32 bits. Never 0: only
+/// A trim notice: `frames` dropped << 32 | `kept`, each saturated to 32 bits. Never 0: only
 /// trims of more than two output buffers are noted.
-fn pack_trim(frames: usize, target: usize) -> u64 {
+fn pack_trim(frames: usize, kept: usize) -> u64 {
     let part = |n: usize| u64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    (part(frames) << 32) | part(target)
+    (part(frames) << 32) | part(kept)
 }
 
 #[cfg(test)]
@@ -1817,6 +1870,12 @@ mod ring_tests {
         (read, late)
     }
 
+    /// An output callback that settles the ring and reads nothing: its settle is done by its read.
+    fn settle_only(ring: &InputRing, frames: f64) {
+        ring.settle(frames, 48_000);
+        ring.pop_into(&mut [], 0, 48_000);
+    }
+
     /// Whether `read` counts up by one from its first frame: nothing dropped, repeated or silent.
     fn contiguous(read: &[f32]) -> bool {
         read.windows(2).all(|w| w[1] == w[0] + 1.0)
@@ -1843,7 +1902,7 @@ mod ring_tests {
             assert_eq!((ring.depth(), ring.target()), (n + LOOKAHEAD, n + LOOKAHEAD), "{n}");
             assert_eq!(ring.trimmed(false), (20_000 - LOOKAHEAD) as u64, "{n}");
             let trim = ring.take_trim().unwrap();
-            assert_eq!((trim.frames, trim.target, trim.running), (20_000 - LOOKAHEAD, n + LOOKAHEAD, false), "{n}");
+            assert_eq!((trim.frames, trim.kept, trim.running), (20_000 - LOOKAHEAD, n + LOOKAHEAD, false), "{n}");
             assert_eq!(ring.take_trim(), None, "{n}: reported once");
             assert_eq!(ring.trimmed(true), (20_000 - LOOKAHEAD) as u64);
             assert_eq!(ring.trimmed(false), 0, "{n}: the count was taken");
@@ -1851,7 +1910,7 @@ mod ring_tests {
     }
 
     /// A trim when the output started that the UI has not read yet is not replaced by one while
-    /// monitoring runs: each is reported, with the target of the callback that made it.
+    /// monitoring runs: each is reported, with what it kept.
     #[test]
     fn a_trim_when_the_output_started_and_one_while_monitoring_are_both_reported() {
         let ring = InputRing::new(1, 48_000);
@@ -1860,17 +1919,18 @@ mod ring_tests {
             ring.push(&[0.0; 64]);
         }
         ring.push(&[0.0; 20_000 % 64]);
-        ring.settle(64.0, 48_000);
+        settle_only(&ring, 64.0);
         // A backlog while monitoring runs, at 256 frames now: trimmed once it stayed for a window
-        // (20 callbacks of 256 frames are 0.107 s).
+        // (callbacks that find no new input: an input on a thread of its own, so a second; 190
+        // callbacks of 256 frames are 1.01 s).
         ring.push(&[0.0; 20_000]);
-        for _ in 0..20 {
-            ring.settle(256.0, 48_000);
+        for _ in 0..190 {
+            settle_only(&ring, 256.0);
         }
         let started = ring.take_trim().unwrap();
-        assert_eq!((started.frames, started.target, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
+        assert_eq!((started.frames, started.kept, started.running), (20_000 - 64 - LOOKAHEAD, 64 + LOOKAHEAD, false));
         let running = ring.take_trim().unwrap();
-        assert_eq!((running.target, running.running), (256 + LOOKAHEAD, true), "the target when it was trimmed");
+        assert_eq!((running.kept, running.running), (256 + LOOKAHEAD, true), "what it kept: the target when it was trimmed");
         assert!(running.frames > 2 * 256, "{}", running.frames);
         assert_eq!(ring.take_trim(), None);
     }
@@ -1953,13 +2013,146 @@ mod ring_tests {
     fn a_trim_keeps_the_largest_request_of_its_window() {
         let ring = InputRing::new(1, 48_000);
         ring.push(&[0.0; 20_000]);
-        ring.settle(512.0, 48_000);
+        settle_only(&ring, 512.0);
         ring.push(&[0.0; 1_000]);
-        for frames in [512.0; 9].into_iter().chain([64.0; 4]) {
-            ring.settle(frames, 48_000);
+        // Callbacks that find no new input: an input on a thread of its own, so a second's window.
+        for frames in [512.0; 90].into_iter().chain([64.0; 30]) {
+            settle_only(&ring, frames);
         }
         assert!(ring.trimmed(false) > 0, "the backlog was trimmed");
         assert!(ring.depth() > 512, "depth {} after the trim: a 512-frame read would come up short", ring.depth());
+        // The notice says what the trim kept, not the 65-frame target of the callback that made it.
+        let running = std::iter::from_fn(|| ring.take_trim()).find(|t| t.running).unwrap();
+        assert_eq!(running.kept, ring.depth());
+    }
+
+    /// One long input period (the input held back for 8,192 frames, then brought them in one
+    /// push, among 64-frame ones) protects the backlog it left only for a window or two: once the
+    /// input is back to its usual cadence the running trim takes the monitor back to its target
+    /// (it stayed 8,193 frames, 170 ms, behind). An input that held back runs on a thread of its
+    /// own, so its windows are a second long.
+    #[test]
+    fn a_long_input_period_once_does_not_keep_a_backlog_for_good() {
+        let ring = InputRing::new(1, 48_000);
+        let mut out = vec![vec![0.0; 64]];
+        ring.push(&[0.0; 65]);
+        let mut cycle = |ring: &InputRing, input: usize| {
+            ring.push(&vec![0.0; input]);
+            ring.settle(64.0, 48_000);
+            ring.pop_into(&mut out, 64, 48_000);
+        };
+        for _ in 0..100 {
+            cycle(&ring, 64);
+        }
+        for k in 0..128 {
+            cycle(&ring, if k == 127 { 8_192 } else { 0 });
+        }
+        for _ in 0..2_250 {
+            cycle(&ring, 64);
+        }
+        assert!(ring.depth() <= 2 * 64 + LOOKAHEAD, "{} frames behind three seconds later", ring.depth());
+        // A sustained period longer than the output's buffer is still the input's phase.
+        let ring = InputRing::new(1, 48_000);
+        ring.push(&[0.0; 481]);
+        let before = ring.trimmed(false);
+        for k in 0..1_500 {
+            if k % 15 == 14 {
+                ring.push(&[0.0; 480]);
+            }
+            ring.settle(32.0, 48_000);
+            let mut out = vec![vec![0.0; 32]];
+            ring.pop_into(&mut out, 32, 48_000);
+        }
+        assert_eq!(ring.trimmed(false), before, "a steady 480-frame period is not trimmed");
+    }
+
+    /// Input and output on threads of their own woken by one clock (ALSA through PipeWire): each
+    /// cycle brings one period, but the order of the two callbacks flips now and then, so one
+    /// output callback finds no new input and a later one finds two periods. The depth sits a
+    /// period higher for most of the time and dips for a few callbacks. A window that saw only the
+    /// high part is not a backlog: trimmed to it, the next dip read short and went silent
+    /// (1,024 frames every 20 callbacks, before the trim window was 0.5 s).
+    #[test]
+    fn a_flip_in_callback_order_now_and_then_is_not_trimmed() {
+        for n in [512, 1024] {
+            // Input periods before each output callback: 1 a cycle, but none after a swap and
+            // two at the swap back.
+            let mut periods = [1; 20];
+            periods[..4].copy_from_slice(&[0, 1, 1, 2]);
+            let ring = InputRing::new(1, 48_000);
+            let mut next = 0u32;
+            let mut push = |ring: &InputRing| {
+                ring.push(&(next..next + n as u32).map(|i| i as f32).collect::<Vec<_>>());
+                next += n as u32;
+            };
+            push(&ring);
+            let mut out = vec![vec![0.0; n]];
+            let mut read = Vec::new();
+            for k in 1..20 * 48_000 / n {
+                (0..periods[k % 20]).for_each(|_| push(&ring));
+                ring.settle(n as f64, 48_000);
+                ring.pop_into(&mut out, n, 48_000);
+                read.extend_from_slice(&out[0]);
+                assert!(ring.depth() <= 2 * n + LOOKAHEAD, "{n}: {} frames behind", ring.depth());
+            }
+            let gap = read.windows(2).position(|w| w[1] != w[0] + 1.0);
+            assert_eq!(gap, None, "{n}: a callback after a swap read short (frame {gap:?})");
+            assert_eq!(ring.trimmed(false), (n - 1) as u64, "{n}: only the start trimmed, down to a period and a frame");
+        }
+    }
+
+    /// The input and output callbacks each `try_lock` the ring, and on threads of their own the
+    /// other side sometimes holds it: an output callback that cannot read plays a buffer of
+    /// silence and leaves that buffer in the ring, and an input callback that cannot push loses
+    /// its period. The two cancel out: what the skipped read left covers the lost period. Trimmed
+    /// in between, the lost period read short a second time (as measured on Linux with PipeWire:
+    /// the trim added to the silence `main` has there).
+    #[test]
+    fn a_skipped_read_then_a_lost_push_go_silent_once() {
+        for n in [512, 1024] {
+            let ring = InputRing::new(1, 48_000);
+            ring.push(&vec![1.0; n]);
+            let mut out = vec![vec![0.0; n]];
+            let mut silent = 0;
+            for k in 0..200 {
+                // The other side holds the ring: the output callback at 50, the input at 65.
+                let held = |at: usize| (k == at).then(|| ring.state.lock().unwrap());
+                {
+                    let _held = held(65);
+                    ring.push(&vec![1.0; n]);
+                }
+                {
+                    let _held = held(50);
+                    ring.settle(n as f64, 48_000);
+                    ring.pop_into(&mut out, n, 48_000);
+                }
+                silent += out[0].iter().filter(|x| **x == 0.0).count();
+            }
+            assert_eq!(silent, n, "{n}: only the skipped read is silent");
+            assert!(ring.depth() <= n + LOOKAHEAD, "{n}: {} frames behind at the end", ring.depth());
+        }
+    }
+
+    /// The output callback settles the ring without a lock of its own: its first read settles it,
+    /// under the read's lock. On ALSA through PipeWire both callbacks wake on one clock, and a lock
+    /// taken at the start of the output callback is where the input's push came in, lost its
+    /// period and left a read short, with nothing trimmed. An input that holds the ring while the
+    /// output settles no longer skips the settle either.
+    #[test]
+    fn settling_takes_no_lock_of_its_own() {
+        let ring = InputRing::new(1, 48_000);
+        for period in (0..20_000).map(|i| i as f32).collect::<Vec<_>>().chunks(256) {
+            ring.push(period);
+        }
+        {
+            // The input is pushing while the output callback settles.
+            let _push = ring.state.lock().unwrap();
+            ring.settle(256.0, 48_000);
+        }
+        let mut out = vec![vec![0.0; 256]];
+        ring.pop_into(&mut out, 256, 48_000);
+        assert_eq!(out[0][0], (20_000 - 257) as f32, "the read settled the ring first");
+        assert_eq!((ring.depth(), ring.trimmed(false)), (257, 20_000 - 257));
     }
 
     /// Takes do not come from the monitor ring: the input callback queues each block for the take
@@ -1974,12 +2167,12 @@ mod ring_tests {
         let dir = std::env::temp_dir().join(format!("soundcraft-trim-take-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let take = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, ONE_FILE).unwrap();
-        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16), 2));
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 18), 2));
         shared.armed.store(true, Ordering::Release);
         let sh = Arc::clone(&shared);
         let writer = std::thread::spawn(move || write_takes(&sh, vec![take], 1));
         let ring = InputRing::new(1, 48_000);
-        let input: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+        let input: Vec<f32> = (0..144_000).map(|i| i as f32 / 144_000.0).collect();
         let mut owed = 0;
         let mut out = vec![vec![0.0f32; 64]];
         for (k, block) in input.chunks(64).enumerate() {
