@@ -29,8 +29,8 @@ pub(crate) struct PluginSlot {
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
     pub(crate) failed: bool,
-    /// Left out while Low Latency Monitoring plays the track's input past it (it delays audio):
-    /// it starts afresh when it comes back, so it does not replay audio from before.
+    /// Left out while Low Latency Monitoring plays the track's input past it: it starts afresh
+    /// when it comes back, so it does not replay audio from before.
     pub(crate) held: bool,
 }
 
@@ -41,8 +41,8 @@ pub(crate) struct Strip {
     /// delayed by another track's latency.
     pub(crate) monitoring: bool,
     /// Low Latency Monitoring is on and this block plays the live input to the main path: the
-    /// track's inserts that delay audio and its sends are left out (the master faders' inserts
-    /// stay). A track routed to a bus is left alone.
+    /// track's inserts, with or without delay, and its sends are left out (the master faders'
+    /// inserts stay). A track routed to a bus is left alone.
     pub(crate) low_latency: bool,
     /// Inserts left out by Low Latency Monitoring this block, one bit per slot.
     pub(crate) low_latency_inserts: u32,
@@ -418,9 +418,9 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
 }
 
 /// Run the active inserts in order; records their latency and the first gain reduction. With
-/// Low Latency Monitoring on a live input to the main path (`strip.low_latency`), an insert that
-/// delays audio is left out (held) and adds no latency; it starts afresh when it runs again.
-/// Inserts without delay keep running.
+/// Low Latency Monitoring on a live input to the main path (`strip.low_latency`), every active
+/// insert is left out (held), whether it delays audio or not, and adds no latency; it starts
+/// afresh when it runs again.
 fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
@@ -433,7 +433,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport) 
             continue;
         }
         apply_params(slot, ins, t, i, pos);
-        if low_latency && slot.plugin.latency() > 0 {
+        if low_latency {
             slot.held = true;
             strip.low_latency_inserts |= 1u32.checked_shl(i as u32).unwrap_or(0);
             continue;
@@ -570,8 +570,7 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
     if t.format.channels().min(MAX_CHANNELS) == n { t.format } else { ChannelFormat::for_channels(n) }
 }
 
-/// The option that plays a live input to the main path past its track's delaying inserts and
-/// sends.
+/// The option that plays a live input to the main path past its track's inserts and sends.
 pub(crate) const LOW_LATENCY_MONITORING: &str = "options.low_latency_monitoring";
 
 /// Record insert latency without processing audio, so this block can compensate for it.

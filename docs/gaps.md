@@ -57,10 +57,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
   Options › Low Latency Monitoring (all systems): a monitored input whose track goes to the main
-  path skips that track's inserts that delay audio and its sends (both drawn in their own colour
-  in the Mix and Edit windows); the mix no longer waits for those inserts, which start afresh when
-  monitoring ends. The master faders' inserts, inserts without delay, and tracks routed to a bus
-  are left as they are.
+  path skips all that track's inserts, with or without delay, and its sends (both drawn in their
+  own colour in the Mix and Edit windows); the mix no longer waits for those inserts, which start
+  afresh when monitoring ends. The master faders' inserts and tracks routed to a bus are left as
+  they are.
 - **Missing:** routing to physical channels (I/O Setup), one duplex stream on one clock (input and
   output are still separate cpal streams), latency reporting and record-offset compensation, ASIO
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and

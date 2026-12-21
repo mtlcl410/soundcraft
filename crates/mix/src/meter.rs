@@ -12,8 +12,8 @@ pub struct StripMeter {
     /// Gain reduction of the first dynamics insert, dB.
     pub gain_reduction_db: f32,
     pub plugin_failures: PluginFailures,
-    /// Inserts (bit per slot) that Low Latency Monitoring takes out of the path this block: they
-    /// delay audio and the strip plays its live input to the main path.
+    /// Inserts (bit per slot) that Low Latency Monitoring takes out of the path this block: every
+    /// active insert while the strip plays its live input to the main path.
     pub low_latency_inserts: u32,
     /// Low Latency Monitoring takes this strip's sends out of the path this block.
     pub low_latency_sends: bool,

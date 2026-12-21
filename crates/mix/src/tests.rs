@@ -2284,11 +2284,12 @@ fn monitored_track(s: &mut Session) -> TrackId {
     mon
 }
 
-/// With Low Latency Monitoring on, a monitored input is heard past the inserts on its own track
-/// that delay audio (a lookahead limiter), and the mix no longer waits for them; inserts without
-/// delay keep running. Off, the limiter delays it by its lookahead, as before.
+/// With Low Latency Monitoring on, a monitored input is heard past every insert on its own
+/// track, the ones that delay audio (a lookahead limiter) and the ones that don't (a polarity
+/// inverter), and the mix no longer waits for them. Off, both run and the limiter delays it by
+/// its lookahead, as before.
 #[test]
-fn low_latency_monitoring_plays_the_input_past_its_own_delaying_inserts() {
+fn low_latency_monitoring_plays_the_input_past_all_its_inserts() {
     for pdc in [true, false] {
         let heard = |low_latency: bool| {
             let mut s = Session::default();
@@ -2301,7 +2302,9 @@ fn low_latency_monitoring_plays_the_input_past_its_own_delaying_inserts() {
             let (left, eng) = render_monitored(&mut s, 8, |b| (b == 2).then_some(100), |_| low_latency);
             let at = left.iter().position(|x| x.abs() > 0.05).expect("the impulse comes through");
             if low_latency {
-                assert!(left[at] < 0.0, "the polarity inverter (no delay) still runs");
+                assert!(left[at] > 0.0, "the polarity inverter (no delay) is out of the path too");
+            } else {
+                assert!(left[at] < 0.0, "off: the polarity inverter runs");
             }
             (at as i64 - (2 * 512 + 100), eng.latency)
         };
@@ -2400,8 +2403,8 @@ fn low_latency_monitoring_leaves_a_track_routed_to_a_bus_alone() {
 }
 
 /// The meter tells the screen which inserts and sends Low Latency Monitoring has taken out of the
-/// path, so they can be drawn apart: here the limiter in slot B and the send, not the inverter in
-/// slot A. Off, or when monitoring stops, nothing is marked.
+/// path, so they can be drawn apart: here the inverter in slot A, the limiter in slot B and the
+/// send, but not the bypassed insert in slot C. Off, or when monitoring stops, nothing is marked.
 #[test]
 fn the_meter_marks_what_low_latency_monitoring_takes_out_of_the_path() {
     let marks = |low_latency: bool, monitor: bool| {
@@ -2410,11 +2413,14 @@ fn the_meter_marks_what_low_latency_monitoring_takes_out_of_the_path() {
         t.mixer.input_monitor = monitor;
         t.mixer.inserts[0] = Some(Insert::new("invert"));
         t.mixer.inserts[1] = Some(Insert::new("maximizer"));
+        let mut bypassed = Insert::new("invert");
+        bypassed.bypass = true;
+        t.mixer.inserts[2] = Some(bypassed);
         let (_, eng) = render_monitored(&mut s, 2, |_| None, |_| low_latency);
         let m = &eng.meters[&mon];
         (m.low_latency_inserts, m.low_latency_sends)
     };
-    assert_eq!(marks(true, true), (0b10, true));
+    assert_eq!(marks(true, true), (0b11, true));
     assert_eq!(marks(false, true), (0, false));
     assert_eq!(marks(true, false), (0, false));
 }
