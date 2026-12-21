@@ -6,8 +6,8 @@ The PRs are NOT changed. The review fixes sit on fork test branches and wait for
 
 | Role | Branch (fork) | Head |
 |---|---|---|
-| #1843 (WASAPI and ASIO) | `wintest/1843-rv` | **84e75ae68** |
-| #1846 (WASAPI) | `wintest/1846-rv` | **37d93fbe2** |
+| #1843 (WASAPI and ASIO) | `wintest/1843-rv` | **2c278858c** |
+| #1846 (WASAPI) | `wintest/1846-rv` | **ab4ab0a80** |
 | old #1843 head, for comparison only (D) | PR head `617351d0d` (`git fetch origin pull/1843/head`) | 617351d0d |
 
 `git fetch fork wintest/1843-rv wintest/1846-rv` and check each head with `git log -1 --format=%H`.
@@ -16,7 +16,9 @@ What changed since `617351d0` (s0lidr0ck and MintTee reviews):
 - merge of `main` `53350787` (13 conflicts; `callback.rs` and `lib.rs` on the audio path). The zh-Hans/pt-BR catalogs are now `main`'s.
 - the chase leaves out CC 120-127; at one position only bank select goes before Program Change; tracks sharing a
   port and channel get every bank/program before any other controller.
-- ports are opened on a short-lived thread of their own, not on the MIDI output worker.
+- ports are opened on a short-lived thread of their own, not on the MIDI output worker, and a port that is not
+  listed is not opened at all (no MIDI client per retry; on macOS a client per retry delayed another port's
+  notes by up to 3 ms).
 - the UI lists MIDI output ports only while a track is routed or a MIDI output menu is open, with one kept client.
 
 Rules: fresh `SOUNDCRAFT_CONFIG_DIR` per run, `--control 0`, no system setting changed, private target dir per head,
@@ -40,7 +42,7 @@ Mac known failures, also on `main` `53350787` there: clippy `cognitive_complexit
 `toolbar_keyboard_activation…`, `toolbar_fit…1470…` (macOS-only test), `plugin_drag::an_instrument_dropped…`.
 Report any other failure and whether it also fails on `main` `53350787`.
 
-## B. #1843 on WASAPI (release build of 84e75ae68)
+## B. #1843 on WASAPI (release build of 2c278858c)
 1. Notes on the chosen channel at clip timing to a virtual port; Stop sends Note-Off, CC64 0, CC123; Mute on a MIDI track releases the sounding note.
 2. MIDI against audio, compensation on and off, with the same method as at `617351d0` (12-10: about -1 ms with compensation; median about -17 ms, worst -34 ms without). Report median/worst for both.
 3. Locate while stopped then Play: bank/program, controllers, then the note (4/4). Locate while playing a held note: old Note-Off and pedal up, then the chase, then the new note (4/4).
@@ -55,9 +57,13 @@ Repeat B.1, B.2 (alignment on and off) and B.3. Restore p5 and run c25 after.
 ## D. Optional comparison
 B.5 on `617351d0d` (opening on the worker), to see whether the old head shows the hitch on Windows.
 
-## E. #1846 on WASAPI (release build of 37d93fbe2)
+## E. #1846 on WASAPI (release build of ab4ab0a80)
 The MIDI Thru smoke between two virtual ports as in `1846-windows-plan.md` sections B/C (unarmed silent; armed note, CC1 and
 Note-Off re-channelled 1 -> 3; held note across Play/Stop gets one Note-Off; locate while holding leaves nothing hanging;
 input-monitored thrus; clip + thru on one track each go out once), plus thru latency p50/max from `ui.inspect`.
+
+Mac results at 2c278858c (UFX, Core Audio): MIDI against audio through a virtual port, compensation on: median
++0.02 ms (256) / +0.01 ms (64); off: -6.69 ms (256) / -2.67 ms (64), the reported lead; same as 617351d0. Unplug of a
+virtual port while another plays to IAC: the other port's intervals stay within 0.27 ms (3 runs).
 
 Report per head: SHA, PASS/FAIL table per step, numbers for B.2/B.5/C, and any warnings.
