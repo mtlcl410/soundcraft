@@ -496,7 +496,7 @@ pub struct SoundApp {
     punch: Option<Range>,
     recorder_failed: bool,
     /// The refusal of Play or Record on a lost output last shown, and whether a Record was refused
-    /// since the last Stop (a Play then is the same record attempt, as in Pro Tools' Record, Play).
+    /// since the last Stop (a Play then is the same record attempt: Record arms, Play starts).
     lost_refusal: Option<(String, bool)>,
     /// The output stopped asking for audio, and whether Reconnect reopened it since, and when
     /// (see `app::Stall`).
