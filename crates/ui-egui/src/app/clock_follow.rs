@@ -27,6 +27,9 @@ pub(crate) struct Host {
     /// External start waiting for the first real output timestamp, superseded by a new transport
     /// command. It survives an output reconnect, which does not wait for it.
     waiting_start: Option<(i64, i64)>,
+    /// A Song Position skipped while a take recorded here: it cues the stopped position once the
+    /// transport stops, unless a newer transport message came first.
+    skipped_position: Option<i64>,
     // Fixed pulse and device timestamp at Start/Continue; later edits preserve this origin.
     anchor: Option<(i64, i64)>,
     device_time: device_time::DeviceTime,
@@ -279,6 +282,13 @@ impl SoundApp {
             self.clock_follow.history = Default::default();
             self.clock_follow.grid_dirty = false;
         }
+        if !self.engine.transport.recording
+            && !self.is_playing()
+            && let Some(pulse) = self.clock_follow.skipped_position.take()
+            && events.iter().all(|e| matches!(e, Action::Stop))
+        {
+            events.insert(0, Action::Position(pulse));
+        }
         // A Stop earlier in this pass ends the take when the transport handles it; a position
         // after it then cues the next start as it does while stopped.
         let mut stopping = false;
@@ -286,13 +296,18 @@ impl SoundApp {
             // A position from a master that is not running cues its next Continue; while a take
             // records here it would stop the transport and leave what is played next unrecorded.
             // The take keeps running, and the master's next Continue still starts at that position
-            // once the take has ended. A Start still ends the take and plays from the top.
-            if let Action::Position(_) = event
+            // once the take has ended, and the stopped cursor shows it then. A Start still ends the
+            // take and plays from the top.
+            if let Action::Position(pulse) = event
                 && self.engine.transport.recording
                 && !stopping
             {
                 log::info!("MIDI clock: a position message while recording is ignored; the take keeps running");
+                self.clock_follow.skipped_position = Some(pulse);
                 continue;
+            }
+            if !matches!(event, Action::Stop) {
+                self.clock_follow.skipped_position = None;
             }
             self.clock_follow.pending_cue = None;
             self.clock_follow.armed_cue = None;

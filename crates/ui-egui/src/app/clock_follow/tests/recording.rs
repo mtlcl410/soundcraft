@@ -50,6 +50,11 @@ fn a_position_from_a_stopped_master_does_not_end_a_local_take() {
         (1, start, 24_000),
         "what was played after the position message was not recorded"
     );
+    // Stopped now, the stopped cursor shows the master's position, cued for its next Continue.
+    app.service_clock_follow();
+    app.handle_transport(0.);
+    assert_eq!(app.clock_follow.pending_cue, Some(384), "the skipped position was not cued after the take");
+    assert_eq!(app.position(), 384_000, "the stopped cursor is not at the master's position");
     std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
 }
 
@@ -98,6 +103,7 @@ fn a_position_right_after_a_stop_moves_the_stopped_cursor() {
     assert!(!app.is_playing() && !app.engine.transport.recording);
     assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1, "the take is placed");
     assert_eq!(app.clock_follow.pending_cue, Some(384), "the position after the Stop was dropped");
+    assert_eq!(app.position(), 384_000, "the stopped cursor is not at the position");
     std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
 }
 
