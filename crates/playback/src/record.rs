@@ -289,7 +289,8 @@ impl Recorder {
 
     /// The input latency the audio backend reports: from when an input callback's first frame was
     /// captured to the callback. `None` before the stream reported one, or after it was lost.
-    /// The last callback's report, for timing; the window shows [`Recorder::recent_input_latency`].
+    /// The last callback's report; the window and the commands show
+    /// [`Recorder::recent_input_latency`].
     pub fn input_latency(&self) -> Option<std::time::Duration> {
         self.shared.input_latency.get()
     }

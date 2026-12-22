@@ -2444,6 +2444,26 @@ fn latent_keyboard_session(frames: u64) -> (AudioState, std::sync::mpsc::Sender<
 }
 
 #[test]
+fn recorded_midi_keeps_the_output_latency_after_the_stream_reported_an_error_but_keeps_running() {
+    // ASIO4ALL asks for a reset shortly after an open, and the stream keeps calling back: the
+    // window then shows the latency as not reported, but a key played into the running stream is
+    // still placed where it was heard, as before the latency was shown.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    st.shared.output_latency.lose();
+    assert_eq!(st.shared.output_latency.get(), None, "the lost stream's figure is not shown");
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(3_000);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [49_024 - 96 - 480]);
+}
+
+#[test]
 fn recorded_midi_is_placed_where_it_was_heard_one_output_latency_before_the_rendered_position() {
     // 480 frames (10 ms) from a callback to when its first frame is heard.
     let (mut st, tx, feed) = latent_keyboard_session(480);

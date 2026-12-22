@@ -433,10 +433,12 @@ impl AudioState {
     /// reports (from a callback to when its first frame is heard), in session frames at the
     /// transport speed `speed`. The device buffer is filled with whole blocks, so the next frame
     /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
-    /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
-    /// `rate` is the session's sample rate the frames are counted at.
+    /// stream has not reported a latency (the silent clock, WASAPI, or before its first report);
+    /// a stream marked lost that still calls back keeps its last report (see
+    /// [`crate::latency::ReportedLatency::timing`]). `rate` is the session's sample rate the
+    /// frames are counted at.
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+        self.shared.output_latency.timing().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.

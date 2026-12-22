@@ -4,24 +4,22 @@
 //! WASAPI: the device position and stream latency, for the input only, see [`report_of`]; Core
 //! Audio: the I/O buffer plus the device latency and safety offset).
 //!
-//! Two figures are kept per stream. Code that times audio by the latency uses the last report as
-//! it came ([`ReportedLatency::get`]). The window and the commands show the typical full-period
-//! report of the last half to one second of audio ([`ReportedLatency::recent`]). WASAPI times each
-//! input callback against the clock when cpal reads it, so its report varies from one callback to
-//! the next. A TASCAM Model 12 input in shared mode (48 kHz, 480-frame period) read the full-period
-//! figure (482–498) in runs of a few callbacks, runs of a small residual (0–116) between them,
-//! now and then the full figure plus 48 or 96, and after a late wake about two periods (cpal
-//! drains every pending packet, and the oldest is two periods old). The last report jumps between
+//! Two figures are kept per stream. Code that times audio by the latency (recorded MIDI) uses the
+//! last report as it came ([`ReportedLatency::timing`]; [`ReportedLatency::get`] is the same
+//! figure, hidden once the stream is lost). The window and the commands show the typical
+//! full-period report of the last half to one second of audio ([`ReportedLatency::recent`]).
+//! WASAPI times each input callback against the clock when cpal reads it, so its report varies
+//! from one callback to the next. A TASCAM Model 12 input in shared mode (48 kHz, 480-frame
+//! period) read the full-period figure (482–498) in runs of a few callbacks, runs of a small
+//! residual (0–116) between them, now and then the full figure plus 48 or 96, and after a late
+//! wake about two periods (cpal drains every pending packet, and the oldest is two periods old). The last report jumps between
 //! these, the smallest is the residual, and the largest is an outlier.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 /// A report longer than this is treated as missing: it would come from a mismatched clock.
 const PLAUSIBLE: Duration = Duration::from_secs(1);
-
-/// Stored once the stream is lost: nothing is reported from then on.
-const LOST: u64 = u64::MAX;
 
 /// The shown figure covers the current bucket of this fraction of a second of audio and the
 /// bucket before it, so between 0.5 and 1 s. Half a second holds about 50 WASAPI shared periods
@@ -38,8 +36,10 @@ const KEPT: usize = 128;
 #[derive(Debug)]
 pub struct ReportedLatency {
     /// The last plausible report, nanoseconds + 1 (0: nothing reported, so a zero-latency report
-    /// stays visible); [`LOST`] once the stream failed.
+    /// stays visible).
     last: AtomicU64,
+    /// The stream's error callback said it is gone: its figures are no longer shown.
+    lost: AtomicBool,
     /// The last [`KEPT`] plausible reports, each its nanoseconds (a plausible report fits in 32
     /// bits) with the number of its bucket + 1 in the high 32 bits; 0 is an empty slot.
     kept: [AtomicU64; KEPT],
@@ -59,6 +59,7 @@ impl Default for ReportedLatency {
     fn default() -> ReportedLatency {
         ReportedLatency {
             last: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
             kept: std::array::from_fn(|_| AtomicU64::new(0)),
             next: AtomicUsize::new(0),
             bucket: AtomicU64::new(0),
@@ -70,8 +71,9 @@ impl Default for ReportedLatency {
 
 impl ReportedLatency {
     /// Record one callback's report, for a callback of `frames` frames at `rate` Hz. A missing or
-    /// implausible report keeps the last valid one, and a lost stream keeps reporting nothing.
-    /// Only the stream's audio callback calls this.
+    /// implausible report keeps the last valid one. A lost stream that still calls back keeps
+    /// its reports for [`ReportedLatency::timing`], but shows none. Only the stream's audio
+    /// callback calls this.
     pub fn observe(&self, report: Option<Duration>, frames: usize, rate: u32) {
         let rate = u64::from(rate.max(1));
         let handled = self.frames.load(Relaxed).saturating_add(frames as u64);
@@ -87,31 +89,35 @@ impl ReportedLatency {
         let callback = (frames as u64).saturating_mul(1_000_000_000) / rate;
         self.period[(bucket % 2) as usize].fetch_max(callback, Relaxed);
         if let Some(latency) = report.filter(|d| *d <= PLAUSIBLE) {
-            let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX).min(LOST - 2);
+            let nanos = u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX).min(u64::MAX - 1);
             let slot = self.next.load(Relaxed);
             self.kept[slot].store(((bucket + 1) << 32) | nanos, Relaxed);
             self.next.store((slot + 1) % KEPT, Relaxed);
-            let mut seen = self.last.load(Relaxed);
-            while seen != LOST {
-                match self.last.compare_exchange_weak(seen, nanos + 1, Relaxed, Relaxed) {
-                    Ok(_) => break,
-                    Err(now) => seen = now,
-                }
-            }
+            self.last.store(nanos + 1, Relaxed);
         }
     }
 
-    /// The stream failed (its error callback said it is gone): its figures are no longer the
-    /// device's, so nothing is reported until a new stream replaces it.
+    /// The stream failed (its error callback said it is gone): nothing is shown or reported by
+    /// the commands until a new stream, with a new `ReportedLatency`, replaces it.
     pub fn lose(&self) {
-        self.last.store(LOST, Relaxed);
+        self.lost.store(true, Relaxed);
     }
 
-    /// The last plausible report, or `None` before the stream reported one or after it was lost.
-    /// This is the figure for timing.
+    /// The last plausible report, or `None` before the stream reported one or after it was lost:
+    /// [`ReportedLatency::timing`] as a reader outside the audio path sees it.
     pub fn get(&self) -> Option<Duration> {
+        if self.lost.load(Relaxed) { None } else { self.timing() }
+    }
+
+    /// The last plausible report whether or not the stream was marked lost, `None` before the
+    /// first: what recorded MIDI is placed by. Some ASIO drivers (ASIO4ALL) raise a stream error
+    /// soon after an open and keep calling back, so MIDI played into the running stream is still
+    /// placed where it was heard. A stream that really stopped calls back no more, so it places
+    /// no MIDI, and the stream a Reconnect opens starts with nothing reported: its own first
+    /// callback reports its latency before it places any MIDI.
+    pub fn timing(&self) -> Option<Duration> {
         match self.last.load(Relaxed) {
-            0 | LOST => None,
+            0 => None,
             v => Some(Duration::from_nanos(v - 1)),
         }
     }
@@ -129,8 +135,11 @@ impl ReportedLatency {
     /// A window with no full-period report (an input with nothing buffered) shows the median of
     /// all its reports.
     pub fn recent(&self) -> Option<Duration> {
+        if self.lost.load(Relaxed) {
+            return None;
+        }
         let last = match self.last.load(Relaxed) {
-            0 | LOST => return None,
+            0 => return None,
             v => v - 1,
         };
         let bucket = self.bucket.load(Relaxed);
@@ -158,7 +167,7 @@ impl ReportedLatency {
 
 /// A report as the window and the commands show it: a zero report is what a backend gives when it
 /// does not know (seen with a Windows virtual input), so it is shown as not reported.
-/// `Player::output_latency` and `Recorder::input_latency` (for timing) still return it as given.
+/// [`ReportedLatency::timing`] (recorded MIDI) still takes it as given.
 pub fn shown(latency: Option<Duration>) -> Option<Duration> {
     latency.filter(|l| !l.is_zero())
 }
@@ -316,15 +325,25 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_stream_reports_nothing_and_its_late_callbacks_are_ignored() {
+    fn a_lost_stream_shows_nothing_but_keeps_its_last_report_for_timing() {
         let latency = ReportedLatency::default();
         latency.observe(Some(Duration::from_micros(6750)), 480, 48_000);
         latency.lose();
         assert_eq!(latency.get(), None, "a dead stream's figures are not shown");
         assert_eq!(latency.recent(), None);
-        latency.observe(Some(Duration::from_micros(6750)), 480, 48_000);
+        latency.observe(Some(Duration::from_micros(5896)), 480, 48_000);
         assert_eq!(latency.get(), None, "a callback after the error does not bring them back");
         assert_eq!(latency.recent(), None);
+        assert_eq!(latency.timing(), Some(Duration::from_micros(5896)), "recorded MIDI still takes the stream's last report");
+    }
+
+    #[test]
+    fn a_lost_stream_that_never_reported_times_nothing() {
+        let latency = ReportedLatency::default();
+        latency.lose();
+        assert_eq!(latency.timing(), None);
+        latency.observe(None, 480, 48_000);
+        assert_eq!((latency.get(), latency.recent(), latency.timing()), (None, None, None));
     }
 
     #[test]
