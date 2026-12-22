@@ -1,15 +1,15 @@
 //! Latency and timing for placing takes. The latency the audio backend reports for each open
 //! stream: how long after an output callback its first frame is heard, and how long before an
 //! input callback its first frame was captured. Both come from cpal's callback timestamps (ASIO:
-//! the driver's output and input latencies; WASAPI and Core Audio: the device position and stream
-//! latency). Also the stamps of when session samples were heard ([`HeardStamps`]) and captured,
-//! told on the stream clock ([`clock_seconds`]; on Core Audio the host time moved by the device
-//! latency), and from them a take's [`placement_offset`], with [`nearest_round`] for loop
-//! recording.
+//! the driver's output and input latencies; Core Audio: the device position and stream latency;
+//! WASAPI: the same, for the input only, see [`report_of`]). Also the stamps of when session
+//! samples were heard ([`HeardStamps`]) and captured, told on the stream clock
+//! ([`clock_seconds`]; on Core Audio the host time moved by the device latency), and from them a
+//! take's [`placement_offset`], with [`nearest_round`] for loop recording.
 
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
@@ -166,6 +166,9 @@ pub struct Heard {
     /// The loop the callback rendered, as its length in session samples; `None` without one. A
     /// record start is told by the loop its stamp was taken in, not by one set or cleared since.
     pub round: Option<f64>,
+    /// The main mix's delay compensation `when` includes, in session samples (0 with compensation
+    /// off): a take is placed earlier by it also when the devices report no timing.
+    pub compensation: usize,
 }
 
 /// What the output callbacks say about when session samples are heard: the first sample of the
@@ -186,6 +189,9 @@ pub struct HeardStamps {
     /// Record passes the UI has begun ([`HeardStamps::begin_record`]): a record stamp answers only
     /// for the latest.
     records: AtomicU64,
+    /// The main mix's delay compensation the latest stamp was moved by, in session samples (see
+    /// [`HeardStamps::compensation`]).
+    compensation: AtomicUsize,
 }
 
 impl HeardStamps {
@@ -206,6 +212,19 @@ impl HeardStamps {
         if let Ok(mut l) = self.last.try_lock() {
             *l = Some(heard);
         }
+    }
+
+    /// Note the delay compensation of the main mix (session samples) that the latest callback's
+    /// stamp includes.
+    pub(crate) fn note_compensation(&self, samples: usize) {
+        self.compensation.store(samples, Relaxed);
+    }
+
+    /// The main mix's delay compensation in session samples, as the latest stamp included it: a
+    /// sample rendered now is heard that much later than the output latency alone says. 0 with
+    /// compensation off, and before any callback played.
+    pub fn compensation(&self) -> usize {
+        self.compensation.load(Relaxed)
     }
 
     /// The UI begins a record pass, before it tells the audio thread: the stamp the audio thread
@@ -281,6 +300,35 @@ impl HeardStamps {
     /// the sample, else projected from the latest callback at the speed it rendered.
     pub fn heard_at(&self, sample: f64, rate: f64) -> Option<(Moment, f64)> {
         self.heard_from(sample, rate).map(|(heard, stamp)| (heard, stamp.speed))
+    }
+
+    /// The main mix's delay compensation (session samples) included in the stamp that tells when
+    /// `sample`, the record start of the latest record pass, was heard: the stamp latched as the
+    /// pass began, else the latest pass or callback (see [`HeardStamps::take_start_heard`]). 0
+    /// before any stamp. Placement takes it also when the devices report no latency, since the
+    /// mix delays what is heard by it whatever the driver says.
+    pub fn take_start_compensation(&self, sample: f64, rate: f64) -> usize {
+        self.record_start(sample, rate)
+            .map(|(_, begun)| begun)
+            .or_else(|| self.heard_from(sample, rate).map(|(_, stamp)| stamp))
+            .map_or(0, |h| h.compensation)
+    }
+
+    /// How long the input keeps taking in after a punch-out for the main mix's delay
+    /// compensation: the longer of the latest stamp's (the last punched sample still leaves the
+    /// mix that much later) and that of the stamp of `record_start`, the latest record pass's
+    /// start (the take is placed earlier by it, see [`HeardStamps::take_start_compensation`]),
+    /// each at the transport speed its callback rendered at, which a Stop putting the speed back
+    /// does not change. Zero before any stamp.
+    pub fn punch_compensation(&self, record_start: f64, rate: f64) -> Duration {
+        let time = |h: Heard| Duration::try_from_secs_f64(h.compensation as f64 / (rate * h.speed).max(1.0)).unwrap_or_default();
+        let latest = self.last.lock().ok().and_then(|l| *l).map(time);
+        let start = self
+            .record_start(record_start, rate)
+            .map(|(_, begun)| begun)
+            .or_else(|| self.heard_from(record_start, rate).map(|(_, stamp)| stamp))
+            .map(time);
+        latest.max(start).unwrap_or_default()
     }
 
     /// [`HeardStamps::heard_at`], with the stamp it comes from.
@@ -399,7 +447,6 @@ pub(crate) fn device_shares_stream_clock(device: &cpal::Device) -> bool {
 ///
 /// With `device_latency` (Core Audio, see [`coreaudio_device_latency`]) the time is the callback's
 /// host time less that latency; otherwise it is cpal's capture time.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn capture_clock(info: &cpal::InputCallbackInfo, device_latency: Option<Duration>, shared: bool) -> Option<f64> {
     let t = info.timestamp();
     shared.then(|| device_latency.map_or_else(|| clock_seconds(t.capture), |l| from_host_time(clock_seconds(t.callback), l, true)))
@@ -434,19 +481,34 @@ pub(crate) fn from_host_time(host_time: f64, device_latency: Duration, input: bo
 /// trip the converters show; cpal's capture and playback times give twice the buffer and both
 /// safety offsets more. `None` when the device or the property cannot be read; that stream then
 /// stamps no time on the stream clock (see [`clock_usable`]) and the callback timing places the
-/// take (see [`placement_offset`]).
+/// take (see [`placement_offset`]). So does a device whose name another device of the same
+/// direction shares: the property is read from a device found by its name, which could then be
+/// the other one.
 #[cfg(target_os = "macos")]
 pub(crate) fn coreaudio_device_latency(device: &cpal::Device, input: bool, rate: u32) -> Option<Duration> {
-    use coreaudio::audio_unit::macos_helpers::{audio_unit_from_device_id_uninitialized, get_device_id_from_name};
+    use coreaudio::audio_unit::macos_helpers::{
+        audio_unit_from_device_id_uninitialized, get_audio_device_ids, get_audio_device_supports_scope, get_device_name,
+    };
     use coreaudio::audio_unit::{Element, Scope};
     /// `kAudioDevicePropertyLatency` ('ltnc').
     const DEVICE_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
     let name = crate::devices::device_name(device)?;
-    let id = get_device_id_from_name(&name, input)?;
-    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let scope = if input { Scope::Input } else { Scope::Output };
+    let named = get_audio_device_ids()
+        .ok()?
+        .into_iter()
+        .filter(|id| get_device_name(*id).is_ok_and(|n| n == name) && get_audio_device_supports_scope(*id, scope).unwrap_or_default());
+    let id = only(named)?;
+    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let frames: u32 = unit.get_property(DEVICE_LATENCY, scope, Element::Output).ok()?;
     Some(Duration::from_secs_f64(f64::from(frames) / f64::from(rate.max(1))))
+}
+
+/// The one item of `items`: `None` when there is none, or more than one to tell apart.
+#[cfg(any(target_os = "macos", test))]
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
 }
 
 /// Elsewhere the backends' own capture and playback times are used as they are.
@@ -468,8 +530,21 @@ pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration>
     t.playback.checked_duration_since(t.callback)
 }
 
+/// The output report of one callback of a stream of the audio system `host` (cpal's host name), as
+/// it is taken: `None` (not reported) on WASAPI and where the system is not known.
+///
+/// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position, plus
+/// the stream latency. The device position is already the sample playing at the speakers
+/// (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum was not the
+/// same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a TASCAM Model 12,
+/// whose shared-mode period is 480). Taking nothing leaves recorded MIDI where the engine rendered
+/// it, and an audio take placed by the record offset and the delay compensation alone (the device
+/// timing needs both latencies).
+pub(crate) fn report_of(host: Option<&str>, report: Option<Duration>) -> Option<Duration> {
+    host.filter(|h| *h != "WASAPI").and(report)
+}
+
 /// Input latency of one callback: from when its first frame was captured to the callback.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn input_report(info: &cpal::InputCallbackInfo) -> Option<Duration> {
     let t = info.timestamp();
     t.callback.checked_duration_since(t.capture)
@@ -495,6 +570,16 @@ mod tests {
 
     use super::*;
     use cpal::{InputCallbackInfo, InputStreamTimestamp, OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
+
+    /// A Core Audio device is found by its name: one whose name another device of the same
+    /// direction shares is not told apart, and its latency is not read (the callback timing then
+    /// places the take).
+    #[test]
+    fn a_device_name_two_devices_share_names_neither() {
+        assert_eq!(only([7].into_iter()), Some(7));
+        assert_eq!(only([7, 9].into_iter()), None);
+        assert_eq!(only(std::iter::empty::<u32>()), None);
+    }
 
     fn at(micros: u64) -> StreamInstant {
         StreamInstant::from_micros(micros)
@@ -527,12 +612,18 @@ mod tests {
         let stamps = HeardStamps::default();
         stamps.begin_record();
         // The punch at sample 1_100: the first callback after it outputs sample 1_000 at 10 s.
-        let mut pending =
-            Some((stamps.latest_record(), Heard { sample: 1_000.0, when: moment(10.0), speed: 1.0, output_latency: None, round: Some(4_800.0) }));
+        let mut pending = Some((
+            stamps.latest_record(),
+            Heard { sample: 1_000.0, when: moment(10.0), speed: 1.0, output_latency: None, round: Some(4_800.0), compensation: 0 },
+        ));
         stamps.record_begun(&mut pending);
         assert_eq!(pending, None);
         // Rounds later the latest callback outputs sample 1_000 again, at 10.3 s.
-        stamps.record(Heard { sample: 1_000.0, when: moment(10.3), speed: 1.0, output_latency: None, round: None }, false, &mut None);
+        stamps.record(
+            Heard { sample: 1_000.0, when: moment(10.3), speed: 1.0, output_latency: None, round: None, compensation: 0 },
+            false,
+            &mut None,
+        );
         let start = 1_100.0;
         let heard_then = 10.0 + 100.0 / rate;
         let captured = moment(heard_then - 0.08);
@@ -544,8 +635,10 @@ mod tests {
         let (projected, _) = stamps.heard_at(start, rate).unwrap();
         assert_eq!(placement_offset(nearest_round(projected, captured, 0.1), captured, rate, None), -960);
         // A record start just after a wrap from the latched sample is heard just after it.
-        let mut pending =
-            Some((stamps.latest_record(), Heard { sample: 4_790.0, when: moment(20.0), speed: 1.0, output_latency: None, round: Some(4_800.0) }));
+        let mut pending = Some((
+            stamps.latest_record(),
+            Heard { sample: 4_790.0, when: moment(20.0), speed: 1.0, output_latency: None, round: Some(4_800.0), compensation: 0 },
+        ));
         stamps.record_begun(&mut pending);
         let (heard, _) = stamps.record_start_heard(10.0, rate).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (120.0 + 20.0 / rate)).abs() < 1e-9), "{heard:?}");
@@ -565,17 +658,54 @@ mod tests {
         let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: Some(100.0 + s) };
         let stamps = HeardStamps::default();
         stamps.begin_record();
-        let mut pending =
-            Some((stamps.latest_record(), Heard { sample: 32.0, when: moment(10.0), speed: 1.0, output_latency: None, round: Some(4_800.0) }));
+        let mut pending = Some((
+            stamps.latest_record(),
+            Heard { sample: 32.0, when: moment(10.0), speed: 1.0, output_latency: None, round: Some(4_800.0), compensation: 0 },
+        ));
         stamps.record_begun(&mut pending);
         let (heard, _) = stamps.take_start_heard(4_784.0, rate, None, None).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (110.0 - 48.0 / rate)).abs() < 1e-9), "{heard:?}");
         // A stamp taken without a loop is not wrapped by one set since.
         stamps.begin_record();
-        let mut pending = Some((stamps.latest_record(), Heard { sample: 32.0, when: moment(20.0), speed: 1.0, output_latency: None, round: None }));
+        let mut pending = Some((
+            stamps.latest_record(),
+            Heard { sample: 32.0, when: moment(20.0), speed: 1.0, output_latency: None, round: None, compensation: 0 },
+        ));
         stamps.record_begun(&mut pending);
         let (heard, _) = stamps.take_start_heard(4_784.0, rate, Some(4_800.0), None).unwrap();
         assert!(heard.clock.is_some_and(|c| (c - (120.0 + 4_752.0 / rate)).abs() < 1e-9), "{heard:?}");
+    }
+
+    /// The punch tail waits for the delay compensation at the speed its stamps rendered at (a Stop
+    /// that puts the speed back to 1 does not halve it), and for the record start's compensation
+    /// when an insert removed since has lowered the latest one.
+    #[test]
+    fn a_punch_tail_waits_for_the_compensation_of_its_stamps() {
+        let rate = 48_000.0;
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: None };
+        let heard = |sample: f64, speed: f64, compensation: usize| Heard {
+            sample,
+            when: moment(sample / rate),
+            speed,
+            output_latency: None,
+            round: None,
+            compensation,
+        };
+        let stamps = HeardStamps::default();
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::ZERO);
+        stamps.begin_record();
+        // 480 samples of compensation at half speed: 20 ms.
+        let mut pending = Some((stamps.latest_record(), heard(0.0, 0.5, 480)));
+        stamps.record_begun(&mut pending);
+        stamps.record(heard(4_800.0, 0.5, 480), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(20));
+        // The latent insert is removed during the pass: the take is still placed by the 480.
+        stamps.record(heard(9_600.0, 0.5, 0), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(20));
+        // One added: the latest stamp's is the longer.
+        stamps.record(heard(14_400.0, 1.0, 1_440), false, &mut None);
+        assert_eq!(stamps.punch_compensation(0.0, rate), Duration::from_millis(30));
     }
 
     /// cpal moves a Core Audio stream of the default device to the new default: from then on it
@@ -600,8 +730,12 @@ mod tests {
         let moment = |s: f64| Moment { at: shift(t0, s).unwrap(), clock: Some(100.0 + s) };
         let stamps = HeardStamps::default();
         assert_eq!(stamps.take_start_heard(0.0, rate, None, None), None, "nothing heard yet");
-        stamps.record(Heard { sample: 0.0, when: moment(10.0), speed: 1.0, output_latency: None, round: None }, true, &mut None);
-        stamps.record(Heard { sample: 4_800.0, when: moment(10.1), speed: 1.0, output_latency: None, round: None }, false, &mut None);
+        stamps.record(Heard { sample: 0.0, when: moment(10.0), speed: 1.0, output_latency: None, round: None, compensation: 0 }, true, &mut None);
+        stamps.record(
+            Heard { sample: 4_800.0, when: moment(10.1), speed: 1.0, output_latency: None, round: None, compensation: 0 },
+            false,
+            &mut None,
+        );
         stamps.begin_record();
         assert_eq!(stamps.take_start_heard(0.0, rate, None, None), Some((moment(10.0), None)), "the pass start");
         let (later, _) = stamps.take_start_heard(9_600.0, rate, None, None).unwrap();
@@ -617,22 +751,26 @@ mod tests {
         let stamps = HeardStamps::default();
         let moment = |s: u64| Moment { at: epoch() + Duration::from_secs(s), clock: Some(s as f64) };
         let mut pending = None;
-        stamps.record(Heard { sample: 0.0, when: moment(1), speed: 1.0, output_latency: None, round: None }, true, &mut pending);
+        stamps.record(Heard { sample: 0.0, when: moment(1), speed: 1.0, output_latency: None, round: None, compensation: 0 }, true, &mut pending);
         assert_eq!(pending, None);
         // A second Play from the same sample, at half speed, while the UI reads the pass; the
         // latest callback after it also renders on from elsewhere before the pass is published.
-        let start = Heard { sample: 0.0, when: moment(10), speed: 0.5, output_latency: None, round: None };
+        let start = Heard { sample: 0.0, when: moment(10), speed: 0.5, output_latency: None, round: None, compensation: 0 };
         {
             let _reading = stamps.pass.lock().unwrap();
             stamps.record(start, true, &mut pending);
         }
         assert_eq!(pending, Some(start), "kept for the next callback");
-        let later = Heard { sample: 48_000.0, when: moment(12), speed: 0.5, output_latency: None, round: None };
+        let later = Heard { sample: 48_000.0, when: moment(12), speed: 0.5, output_latency: None, round: None, compensation: 0 };
         *stamps.last.lock().unwrap() = Some(later);
         // Until then the old pass's stamp does not answer for the new pass: the latest callback
         // tells it, two seconds before at half speed.
         assert_eq!(stamps.heard_at(0.0, 48_000.0), Some((moment(10), 0.5)), "not the old pass's start");
-        stamps.record(Heard { sample: 48_512.0, when: moment(13), speed: 0.5, output_latency: None, round: None }, false, &mut pending);
+        stamps.record(
+            Heard { sample: 48_512.0, when: moment(13), speed: 0.5, output_latency: None, round: None, compensation: 0 },
+            false,
+            &mut pending,
+        );
         assert_eq!(pending, None);
         assert_eq!(stamps.heard_at(0.0, 48_000.0), Some((start.when, 0.5)), "the new pass's start and its speed");
     }
@@ -693,9 +831,13 @@ mod tests {
         assert_eq!(stamps.heard_at(1_000.0, 48_000.0), None);
         // Play from 1_000; the first callback's first sample is heard at t0, 100 s on the clock.
         let start = Moment { at: t0, clock: Some(100.0) };
-        stamps.record(Heard { sample: 1_000.0, when: start, speed: 1.0, output_latency: None, round: None }, true, &mut None);
+        stamps.record(Heard { sample: 1_000.0, when: start, speed: 1.0, output_latency: None, round: None, compensation: 0 }, true, &mut None);
         // Later callbacks move the latest stamp on.
-        stamps.record(Heard { sample: 49_000.0, when: start.shifted(1.0).unwrap(), speed: 1.0, output_latency: None, round: None }, false, &mut None);
+        stamps.record(
+            Heard { sample: 49_000.0, when: start.shifted(1.0).unwrap(), speed: 1.0, output_latency: None, round: None, compensation: 0 },
+            false,
+            &mut None,
+        );
         assert_eq!(stamps.heard_at(1_000.0, 48_000.0), Some((start, 1.0)), "the pass start is exact");
         // A punch at 25_000 is projected from the latest callback: half a second after the start.
         let (punch, _) = stamps.heard_at(25_000.0, 48_000.0).unwrap();
@@ -709,7 +851,11 @@ mod tests {
         let t0 = Instant::now();
         let start = Moment { at: t0, clock: Some(100.0) };
         // At half speed 48_000 session samples go by in two seconds.
-        stamps.record(Heard { sample: 49_000.0, when: start.shifted(2.0).unwrap(), speed: 0.5, output_latency: None, round: None }, false, &mut None);
+        stamps.record(
+            Heard { sample: 49_000.0, when: start.shifted(2.0).unwrap(), speed: 0.5, output_latency: None, round: None, compensation: 0 },
+            false,
+            &mut None,
+        );
         let (punch, speed) = stamps.heard_at(25_000.0, 48_000.0).unwrap();
         assert_eq!(speed, 0.5, "with the speed of the stamp it was projected from");
         assert!(punch.at.duration_since(t0).abs_diff(Duration::from_secs(1)) < Duration::from_micros(1), "{punch:?}");
@@ -781,7 +927,6 @@ mod tests {
     /// the round trip of the callbacks, that clock would place the take 240 samples late; the
     /// callbacks place it there instead. Where one clock serves both streams it still decides.
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn streams_that_count_from_their_own_start_are_placed_by_the_callbacks() {
         let rate = 48_000.0;
         let t = Instant::now() + Duration::from_secs(1);
@@ -862,7 +1007,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn input_latency_is_from_capture_to_the_callback() {
         // ASIO: capture = callback - the driver's input latency (283 frames at 48 kHz here).
         let info = InputCallbackInfo::new(InputStreamTimestamp { callback: at(2_000_000), capture: at(1_994_104) });

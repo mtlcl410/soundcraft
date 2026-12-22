@@ -425,6 +425,12 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     // The record offset calibrates this machine's interface, not a window layout.
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
+    // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
+    // `ui.set` does.
+    st.color_palette_hold = app.ui.color_palette_hold;
+    st.color_palette_held = app.ui.color_palette_held;
+    st.color_palette_target = app.ui.color_palette_target;
+    st.color_palette_item = app.ui.color_palette_item;
     #[cfg(any(unix, windows))]
     {
         st.media_catalog = app.ui.media_catalog.clone();
@@ -537,12 +543,13 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     {
         debug.entry(from.to_string()).or_default().1 = Some(format!("{} (message {count} of all devices)", midi_event_text(&e)));
     }
-    let mut toggle = None;
+    // A drag across the switches can change several in one frame: apply each of them.
+    let mut toggles = Vec::new();
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
             if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
-                toggle = Some((p.name.clone(), on));
+                toggles.push((p.name.clone(), on));
             }
             match (p.enabled, p.open) {
                 (false, _) => ui.weak("off"),
@@ -556,7 +563,7 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.end_row();
         }
     });
-    if let Some((name, on)) = toggle {
+    for (name, on) in toggles {
         app.set_midi_input_enabled(&name, on);
     }
     for p in &ports {
