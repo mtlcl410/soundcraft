@@ -280,11 +280,12 @@ mod tests {
     }
 }
 
-/// Whether a track needs the audio input opened: an audio track (or an aux) that is
+/// Whether a track needs the audio input opened: an active audio track (or an aux) that is
 /// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
-/// arming one does not open an audio device or complain that there is none.
+/// arming one does not open an audio device or complain that there is none. An inactive track
+/// keeps its record and monitor buttons but records and monitors nothing, so it takes no input.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
-    s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+    s.tracks.iter().any(|t| !t.kind.is_midi() && !t.inactive && (t.mixer.input_monitor || t.mixer.record_arm))
 }
 
 #[cfg(test)]
@@ -384,6 +385,27 @@ mod audio_input_tests {
         assert!(wants_audio_input(&s));
         s.track_mut(vox).unwrap().mixer.input_monitor = false;
         s.track_mut(vox).unwrap().mixer.record_arm = true;
+        assert!(wants_audio_input(&s));
+    }
+
+    #[test]
+    fn an_inactive_audio_track_does_not_ask_for_the_audio_input() {
+        let mut s = Session::default();
+        let vox = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(vox).unwrap().inactive = true;
+        for (arm, monitor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let track = s.track_mut(vox).unwrap();
+            track.mixer.record_arm = arm;
+            track.mixer.input_monitor = monitor;
+            assert!(!wants_audio_input(&s), "inactive, armed {arm}, monitored {monitor}: it keeps its buttons but takes no input");
+        }
+        // Made active again, the same buttons open the input.
+        s.track_mut(vox).unwrap().inactive = false;
+        assert!(wants_audio_input(&s));
+        // An active armed track next to an inactive one still opens it.
+        let gtr = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        s.track_mut(vox).unwrap().inactive = true;
+        s.track_mut(gtr).unwrap().mixer.record_arm = true;
         assert!(wants_audio_input(&s));
     }
 }
