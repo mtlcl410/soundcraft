@@ -2,7 +2,7 @@
 //! record pass into MIDI clips.
 
 use super::{Range, Samples, SoundApp, json};
-use soundcraft_engine::io::{MidiPass, MidiTakeEvent};
+use soundcraft_engine::io::{MidiPass, MidiRecordFilter, MidiRecordInput, MidiTakeEvent};
 use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 
 /// What was played on the MIDI inputs outside record passes, for Event › Retrospective Record.
@@ -43,6 +43,10 @@ pub(crate) struct RetroBuffer {
     awaiting: Option<u64>,
     /// The audio engine's mark of the Stop of this playback came in: nothing of it follows.
     stop_seen: bool,
+    /// The MIDI Input Filter in effect when the playback (or what the buffer holds of it) started:
+    /// it keeps out of the clip what a record pass started then would keep out
+    /// ([`SoundApp::begin_retro`]). Without it, the one in effect at Retrospective Record.
+    filter: Option<MidiRecordFilter>,
 }
 
 impl RetroBuffer {
@@ -55,11 +59,13 @@ impl RetroBuffer {
     }
 
     /// Retrospective Record made a clip while the playback runs: the buffer starts over at the
-    /// playhead `at`, still filled by the audio engine as before, round the same loop.
-    fn restart(&mut self, at: Samples) {
+    /// playhead `at`, still filled by the audio engine as before, round the same loop, keeping out
+    /// what `filter` (in effect now) does.
+    fn restart(&mut self, at: Samples, filter: MidiRecordFilter) {
         let (engine, looped) = (self.engine, self.looped);
         self.begin(at, looped);
         self.engine = engine;
+        self.filter = Some(filter);
     }
 
     /// Let the oldest events go past [`soundcraft_engine::io::MAX_RETRO_EVENTS`], counted as lost.
@@ -138,6 +144,7 @@ impl RetroBuffer {
         self.engine = false;
         self.awaiting = None;
         self.stop_seen = false;
+        self.filter = None;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -302,6 +309,13 @@ impl SoundApp {
         }
     }
 
+    /// A playback starts at `from` (round `looped`), or the running one moved there: Retrospective
+    /// Record starts over, keeping out what the MIDI Input Filter in effect now does.
+    pub(crate) fn begin_retro(&mut self, from: Samples, looped: Option<Range>) {
+        self.retro.begin(from, looped);
+        self.retro.filter = Some(soundcraft_engine::io::midi_record_filter(&self.engine));
+    }
+
     /// Take in what the audio thread kept of MIDI played outside record passes.
     pub(crate) fn collect_retro(&mut self) {
         let Some(m) = &self.midi_inputs else { return };
@@ -352,12 +366,15 @@ impl SoundApp {
             self.tell_unconfirmed_stop(confirmed);
             return Ok(json!({"recorded": 0, "reason": message, "confirmed": confirmed}));
         }
-        let s = self.engine.session();
-        let mut inputs: Vec<(soundcraft_model::TrackId, soundcraft_model::Route)> = s
+        // The MIDI Input Filter as it was when the playback started, as a record pass keeps it.
+        let filter = self.retro.filter.unwrap_or_else(|| soundcraft_engine::io::midi_record_filter(&self.engine));
+        let e = &self.engine;
+        let s = e.session();
+        let mut inputs: Vec<MidiRecordInput> = s
             .tracks
             .iter()
             .filter(|t| t.kind.is_midi() && !t.inactive && (t.mixer.record_arm || t.mixer.input_monitor))
-            .map(|t| (t.id, t.mixer.input.clone()))
+            .filter_map(|t| MidiRecordInput::of_track(e, t.id, filter))
             .collect();
         let named = p.get("track").is_some_and(|t| !t.is_null());
         if inputs.is_empty() {
@@ -376,7 +393,7 @@ impl SoundApp {
                     "record-enable, monitor or select a MIDI or instrument track to put the notes on".into()
                 });
             };
-            inputs = vec![(t, s.track(t).map_or(soundcraft_model::Route::None, |x| x.mixer.input.clone()))];
+            inputs = MidiRecordInput::of_track(e, t, filter).into_iter().collect();
         }
         let played = self.retro.played();
         let looped = self.retro.looped;
@@ -425,7 +442,10 @@ impl SoundApp {
         } else {
             // Made while playing: what is played from here on is the next one's.
             match self.retro.pass {
-                Some((_, None)) => self.retro.restart(stop),
+                Some((_, None)) => {
+                    let now = soundcraft_engine::io::midi_record_filter(&self.engine);
+                    self.retro.restart(stop, now);
+                }
                 _ => self.retro.clear(),
             }
             self.ui.status = if lost > 0 {
@@ -436,7 +456,7 @@ impl SoundApp {
         }
         self.tell_unconfirmed_stop(confirmed);
         Ok(
-            json!({"recorded": notes, "clips": take.clips, "tracks": inputs.iter().map(|(t, _)| t.0).collect::<Vec<_>>(), "lost": lost, "confirmed": confirmed}),
+            json!({"recorded": notes, "clips": take.clips, "tracks": inputs.iter().map(|i| i.track().0).collect::<Vec<_>>(), "lost": lost, "confirmed": confirmed}),
         )
     }
 
@@ -1053,6 +1073,52 @@ mod tests {
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["confirmed"], true);
             assert!(!app.ui.status.contains("may be missing"), "{}", app.ui.status);
+        }
+
+        /// (pitch, start) of the notes and the controllers' ticks in each clip on `t`.
+        fn contents(app: &SoundApp, t: TrackId) -> Vec<(usize, usize)> {
+            app.engine
+                .session()
+                .track(t)
+                .unwrap()
+                .clips()
+                .iter()
+                .map(|c| match &c.content {
+                    ClipContent::Midi { sequence } => (sequence.notes.len(), sequence.ctrls.len()),
+                    _ => (0, 0),
+                })
+                .collect()
+        }
+
+        #[test]
+        fn the_midi_input_filter_keeps_out_of_the_clip_what_a_record_pass_would() {
+            let (mut app, keys, _) = app();
+            app.run("setup.midi_input_filter", json!({"filter": ["cc"]})).unwrap();
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(26_000, 0xB0, 1, 64), ev(30_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(contents(&app, keys), [(1, 0)], "the controller is filtered out");
+        }
+
+        #[test]
+        fn the_midi_input_filter_in_effect_when_the_playback_started_applies() {
+            let (mut app, keys, _) = app();
+            // Play (no audio engine here), then switch the filter on during the playback: what a
+            // record pass started with the playback would keep is kept.
+            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Play);
+            app.handle_transport(0.0);
+            app.run("setup.midi_input_filter", json!({"filter": ["cc"]})).unwrap();
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(26_000, 0xB0, 1, 64), ev(30_000, 0x80, 60, 0)]);
+            app.engine.transport.position = 48_000;
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(contents(&app, keys), [(1, 1)]);
+            // Made while playing, the buffer starts over with the filter in effect now.
+            app.retro.keep(&[ev(60_000, 0x90, 62, 100), ev(62_000, 0xB0, 1, 64), ev(66_000, 0x80, 62, 0)]);
+            app.engine.transport.position = 96_000;
+            app.stop_play();
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(contents(&app, keys), [(1, 1), (1, 0)]);
         }
 
         #[test]

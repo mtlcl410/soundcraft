@@ -94,7 +94,13 @@ place it up to its lateness early, but never before what was played ahead of it:
 order things were played in.
 
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
+with the session. System Exclusive and real-time messages are not currently recorded, so their
+filter settings do not change a take. A filter change during recording applies to the next pass,
+so it cannot remove notes already played in this one.
+Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
+play incoming messages independently of this recording filter.
 
 ## Retrospective Record
 
@@ -118,7 +124,9 @@ the transport plays, Retrospective Record makes the clip up to the playhead and 
 there, so using it again adds only what was played since; used after Stop, it empties it, so a
 second one adds nothing. If the audio engine does not confirm the Stop in time, the status line
 says that the last notes played may be missing. Punching out while the transport plays on starts it
-over from there. Opening or starting another session lets it go. Input Quantize applies, on the
+over from there. Opening or starting another session lets it go. The MIDI Input Filter keeps out of the clip what a
+record pass started with the playback would keep out (the filter in effect when the playback began or
+last started over: a locate, a punch-out, or a Retrospective Record while playing). Input Quantize applies, on the
 session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
 Performance brings back the notes as played. One **Undo** removes the clip.
 
