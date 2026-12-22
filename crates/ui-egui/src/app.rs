@@ -51,6 +51,7 @@ impl SoundApp {
             pass_moved: false,
             pass_ended: false,
             recorder_failed: false,
+            input_problem: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

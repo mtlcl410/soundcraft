@@ -862,8 +862,14 @@ impl AudioState {
         let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
-        // The next output frame: `read` frames into the pending block, which ends at `pos`.
-        let sample = self.pos as f64 - self.pending_len as f64 + self.read;
+        // The next output frame: `read` frames into the pending block, which ends at `pos`. Once
+        // that block is used up at the loop end, the next one starts at the loop start
+        // (`render_next`), so that is where the frame is.
+        let unread = self.read - self.pending_len as f64;
+        let sample = match self.looped {
+            Some(l) if unread >= 0.0 && self.pos >= l.end => l.start as f64 + unread,
+            _ => self.pos as f64 + unread,
+        };
         let round = self.looped.map(|l| l.len() as f64);
         Some(super::latency::Heard { sample, when, speed, output_latency, round, compensation: 0 })
     }
@@ -1013,6 +1019,11 @@ impl AudioState {
             return;
         }
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
+        // The input this callback reads is kept at its target depth first: a backlog would delay
+        // the monitor for as long as it lasted (see `InputRing::settle`).
+        if let Some(ring) = &self.input {
+            ring.settle(callback_frames as f64 * step, self.session.sample_rate.hz());
+        }
         if !midi_live {
             self.drop_midi();
         }
