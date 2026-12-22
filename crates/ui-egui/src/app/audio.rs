@@ -39,20 +39,20 @@ impl SoundApp {
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
-        if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
+        if self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
-            Ok(r) => {
+        let audio = &self.ui.audio;
+        let open = || soundcraft_playback::record::Recorder::open_with(audio);
+        let chosen = |r: &soundcraft_playback::record::Recorder| audio.input.as_deref().is_none_or(|want| want == r.device_name);
+        match open_input(&mut self.recorder, &mut self.recorder_failed, &mut self.lost_input, open, chosen) {
+            Ok(Some(r)) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
-                self.recorder = Some(r);
             }
-            Err(e) => {
-                self.recorder_failed = true;
-                self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
-            }
+            Ok(None) => {}
+            Err(e) => self.ui.status = crate::localized_format!("No audio input: {e}", e = e),
         }
     }
 
@@ -117,8 +117,14 @@ impl SoundApp {
     }
 
     /// When a device the pass needs is gone (the output; the input too for audio tracks), say so
-    /// and return true: Record Ready and the record-now keys are refused until Reconnect.
+    /// and return true: Record Ready and the record-now keys are refused until Reconnect, a device
+    /// change, or (the input) the chosen input opening again after another session dropped it,
+    /// which is tried here first.
     pub(super) fn refuse_on_lost_device(&mut self, audio_tracks: bool) -> bool {
+        if audio_tracks && self.lost_input.is_some() {
+            // Another session dropped the lost input since: if it opens now, it is back.
+            self.ensure_input();
+        }
         let mut lost: Vec<&str> = [self.lost_output.as_deref(), self.lost_input.as_deref().filter(|_| audio_tracks)].into_iter().flatten().collect();
         // One interface named the same on both sides is said once.
         lost.dedup();
@@ -203,6 +209,35 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
     }
 }
 
+/// Open the input into `slot` with `open`, unless it is open already or failed since the devices
+/// were last reopened (`failed`): the input just opened, `Ok(None)` when nothing was tried, or why it
+/// failed. A loss noted earlier (`lost`, kept when another session dropped that input) is over only
+/// when `back` says the input that opened is the one chosen: a missing device opens the default
+/// instead, and that must not quietly record from another input.
+fn open_input<'a, R>(
+    slot: &'a mut Option<R>,
+    failed: &mut bool,
+    lost: &mut Option<String>,
+    open: impl FnOnce() -> Result<R, String>,
+    back: impl FnOnce(&R) -> bool,
+) -> Result<Option<&'a R>, String> {
+    if slot.is_some() || *failed {
+        return Ok(None);
+    }
+    match open() {
+        Ok(r) => {
+            if back(&r) {
+                *lost = None;
+            }
+            Ok(Some(slot.insert(r)))
+        }
+        Err(e) => {
+            *failed = true;
+            Err(e)
+        }
+    }
+}
+
 /// Open the new device of `cfg` with `open` in place of the one in `slot`, and return it; the caller
 /// stores it, which closes the old one if it is still there.
 ///
@@ -259,6 +294,38 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], gr: f32, dt: f32)
 /// arming one does not open an audio device or complain that there is none.
 pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
     s.tracks.iter().any(|t| !t.kind.is_midi() && (t.mixer.input_monitor || t.mixer.record_arm))
+}
+
+#[cfg(test)]
+mod open_input_tests {
+    use super::open_input;
+
+    /// An input lost in one session, then dropped when another opened (`ResetSession`): once it
+    /// opens again the loss is forgotten; while it still fails, the loss stays and it is not retried.
+    #[test]
+    fn an_input_that_opens_again_forgets_the_earlier_loss() {
+        let (mut slot, mut failed, mut lost) = (None::<&str>, false, Some("“Mic” is unavailable".to_string()));
+        let chosen = |r: &&str| *r == "Mic";
+        assert_eq!(
+            open_input(&mut slot, &mut failed, &mut lost, || Err("no audio input device".into()), chosen),
+            Err("no audio input device".into())
+        );
+        assert!(failed && lost.is_some(), "a failed open keeps the loss");
+        assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || panic!("not retried until the devices reopen"), chosen), Ok(None));
+        failed = false;
+        assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || Ok("Mic"), chosen), Ok(Some(&"Mic")));
+        assert!(slot.is_some() && lost.is_none(), "the input is back: {lost:?}");
+        assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || panic!("open already"), chosen), Ok(None));
+    }
+
+    /// The chosen input is still missing and the default one opened in its place: the loss stays,
+    /// so an audio pass is still refused instead of recording from another input.
+    #[test]
+    fn a_default_input_opened_in_place_of_the_lost_one_keeps_the_loss() {
+        let (mut slot, mut failed, mut lost) = (None::<&str>, false, Some("“Mic” is unavailable".to_string()));
+        assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || Ok("Built-in Microphone"), |r| *r == "Mic"), Ok(Some(&"Built-in Microphone")));
+        assert!(lost.is_some());
+    }
 }
 
 #[cfg(test)]

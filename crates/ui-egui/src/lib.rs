@@ -469,7 +469,8 @@ pub struct SoundApp {
     /// Cleared when the transport starts or the devices reopen.
     record_ready_lost: Option<(f64, String)>,
     /// The output and input lost since the devices were last opened (what the status line said of
-    /// each): a pass that needs one is refused until Reconnect or a device change.
+    /// each): a pass that needs one is refused until Reconnect or a device change, or (the input)
+    /// until the chosen input opens again after another session dropped it.
     lost_output: Option<String>,
     lost_input: Option<String>,
     pub quit_requested: bool,
