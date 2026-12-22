@@ -2,10 +2,12 @@
 
 PR #2821 (Retrospective Record), PR branch `pt8/retrospective-record` stays at **0bf0f5c8e** (not pushed).
 
-| Branch (fork mtlcl410, TEST ONLY) | Head | Host |
+| Branch (fork mtlcl410, TEST ONLY, fast-forward pushed 2026-12-22) | Head | Host |
 |---|---|---|
-| wintest/2821-pt | e03a41264 (0bf0f5c8e + one commit) | WASAPI |
-| wintest/2821-pt-with-1737 | a8294e2ed (756569fed + wintest/2821-pt; hand-resolved: #1737's `latch_record_before_jump` stays in Play/Locate, `rolling = false` in Stop, `settle_take_tail` in start_play/Locate) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+| wintest/2821-pt | 10a593155ee56b04af8a54fee2ad7e89feec5520 (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
+| wintest/2821-pt-with-1737 | 4dc885e0c59fde4bb539dd6132cf74d6bbefc407 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+
+This REPLACES the 12-21 version of this item (mq89 on e03a41264 / a8294e2ed): run only these heads.
 
 `git fetch fork wintest/2821-pt wintest/2821-pt-with-1737`; check both heads with `git log -1 --format=%H`.
 
@@ -16,6 +18,14 @@ What changed (reference measured in batch 11, case 11-19):
   buffer over: notes before it and a key held across it are dropped; the clip starts where the playback landed.
 - Retrospective Record while playing makes the clip up to the playhead and starts over from there: a second one
   adds only what was played since.
+- Main merged (reviewer request): the MIDI Input Filter in effect when the playback began (or the buffer last started
+  over) keeps messages out of the retrospective clip.
+- A second Retro round a loop ADDS its notes to the loop clip the first made (first notes kept); one Undo takes back only
+  the second. Outside a loop the second clip starts where the first ended and does not cut it.
+- Adversarial fixes (two rounds): a late callback never places an event before the last one kept; a Locate past the loop
+  end lands at the loop start; Retro after the engine marked the end does not start over; round marks are not counted as
+  lost; outside a loop the second clip starts where the first ended; what is kept up to a Stop just after a wrap is placed
+  round the loop; input lost on the way in is counted as lost (also when nothing is kept).
 - CodeRabbit: events that arrive between the callback's MIDI read and an applied Stop are kept ahead of the Stop
   mark (4997676453); an event heard more than one short loop round back is placed by every round, not before Play
   (4997676463); Play after a playback that ended by itself starts a fresh buffer (4997676471); the reply has
@@ -26,7 +36,8 @@ Rules as in pub-windows-plan.md: fresh SOUNDCRAFT_CONFIG_DIR, `--control 0`, no 
 target dir per worktree (delete it afterwards). JOBS: CARGO_BUILD_JOBS=4 for the build, 2 for tests; never two
 builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; Model 12 48 kHz; 120 bpm.
 
-1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`.
+1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`
+   (Mac: 165 / 830 / 789 at 10a593155; 228 / 840 / 814 at 4dc885e0c).
    New tests: playback `retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds`,
    `retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds`,
    `retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark`,
@@ -55,10 +66,15 @@ builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; M
    - ADV3 one playback: C3, Retro, D3, Retro, E3, Retro, C4, Stop, Retro, Retro: clips C3 | D3 | E3 | C4, last recorded 0.
    - ADV4 Stop/Play burst x10 (D3 played, three Stop+Play pairs back to back, C3, Stop + Retro at once): clip holds C3 only, confirmed true.
    - ADV5 loop 1.0-2.0, C3 held over a wrap, play from 5.0, C3 off, D3 at 5.5, locate 1.5, E3 (x3): only E3.
+   - FLT (Input Filter) play 0, `setup.midi_input_filter {filter: [cc]}` BEFORE Play, C3 + CC1 at ~0.5 s, Stop, Retro
+     (x2): clip has the note and NO controller. Then `{mode: all}` before Play and `{filter: [cc]}` switched on DURING the
+     playback (x2): the controller IS kept (filter from playback start). Reset with `{mode: all}` (`{filter: []}` does not clear it).
+   - LOOP2 loop 1.0-3.0: C3 at 1.5, Retro at 2.2 while playing, E3 at 1.3 in the next round, Stop, Retro (x3): ONE clip
+     48000+96000 holding C3 and E3; one Undo leaves C3 only.
 4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
    per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
 
-Mac Core Audio results at e03a41264 (all PASS, xruns 0): PT1 one C3 of 19300 (1 wrap, held 0.399 s) / 67275 (2 wraps,
-held 1.401 s); PT2 clip from 288000 with E3 only; PT2b clip 48000+96000 E3 only; PT2c clip from 432000 E3 only; PT3 two
-clips (C3 | E3), third recorded 0; PT5 clip from 144000 with E3; ADV1 one C3 of 62300 (held 1.297 s); ADV2-ADV5 as expected;
-RR8 10/10 confirmed; RR7 is now one note from the end of the round before running past the loop end (~14900 long).
+Mac Core Audio results at 10a593155 (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
+PT2 / PT2b / PT2c clip from the locate target with E3 only; PT3 two clips (C3 | E3), third recorded 0; PT5 clip from 144000;
+ADV1 one C3 of 62275 (1.295 s); ADV2-ADV5 as expected; RR8 10/10 confirmed; FLT (1,0) x2 and (1,1) x2; LOOP2 one clip with
+C3 and E3, one Undo leaves C3.
