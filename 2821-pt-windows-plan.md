@@ -4,8 +4,8 @@ PR #2821 (Retrospective Record), PR branch `pt8/retrospective-record` stays at *
 
 | Branch (fork mtlcl410, TEST ONLY, fast-forward pushed 2026-12-22) | Head | Host |
 |---|---|---|
-| wintest/2821-pt | 10a593155ee56b04af8a54fee2ad7e89feec5520 (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
-| wintest/2821-pt-with-1737 | 4dc885e0c59fde4bb539dd6132cf74d6bbefc407 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+| wintest/2821-pt | 49dfb0341faf61f06a15d195a97f2cbc9a45910c (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
+| wintest/2821-pt-with-1737 | a7b813d6c306c1b19d47e2d4656a4aaa09962057 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
 
 This REPLACES the 12-21 version of this item (mq89 on e03a41264 / a8294e2ed): run only these heads.
 
@@ -20,6 +20,8 @@ What changed (reference measured in batch 11, case 11-19):
   adds only what was played since.
 - Main merged (reviewer request): the MIDI Input Filter in effect when the playback began (or the buffer last started
   over) keeps messages out of the retrospective clip.
+- A second Retro of the same playback clears and stretches nothing: each note goes into the MIDI clip where it was played
+  (the first clip, also after it was trimmed or cut), else into a new clip over that free stretch.
 - A second Retro round a loop ADDS its notes to the loop clip the first made (first notes kept); one Undo takes back only
   the second. Outside a loop the second clip starts where the first ended and does not cut it.
 - Adversarial fixes (two rounds): a late callback never places an event before the last one kept; a Locate past the loop
@@ -37,7 +39,7 @@ target dir per worktree (delete it afterwards). JOBS: CARGO_BUILD_JOBS=4 for the
 builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; Model 12 48 kHz; 120 bpm.
 
 1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`
-   (Mac: 165 / 830 / 789 at 10a593155; 228 / 840 / 814 at 4dc885e0c).
+   (Mac: 165 / 833 / 789 at 49dfb0341faf61f06a15d195a97f2cbc9a45910c; 228 / 843 / 814 at a7b813d6c306c1b19d47e2d4656a4aaa09962057).
    New tests: playback `retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds`,
    `retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds`,
    `retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark`,
@@ -69,12 +71,15 @@ builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; M
    - FLT (Input Filter) play 0, `setup.midi_input_filter {filter: [cc]}` BEFORE Play, C3 + CC1 at ~0.5 s, Stop, Retro
      (x2): clip has the note and NO controller. Then `{mode: all}` before Play and `{filter: [cc]}` switched on DURING the
      playback (x2): the controller IS kept (filter from playback start). Reset with `{mode: all}` (`{filter: []}` does not clear it).
+   - F2 loop 1.0-3.0: C3 at 1.3, D3 at 2.5, Retro at 2.8 while playing, `edit.separate {tracks: [keys], at: 96000}`, E3 at
+     1.6 in the next round, Stop, Retro (x3): two pieces, 48000+48000 with C3 and E3, 96000+48000 with D3; nothing cleared;
+     one Undo removes only E3.
    - LOOP2 loop 1.0-3.0: C3 at 1.5, Retro at 2.2 while playing, E3 at 1.3 in the next round, Stop, Retro (x3): ONE clip
      48000+96000 holding C3 and E3; one Undo leaves C3 only.
 4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
    per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
 
-Mac Core Audio results at 10a593155 (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
+Mac Core Audio results at 10a593155 (full set) and 49dfb0341faf61f06a15d195a97f2cbc9a45910c (subset PT2 / FLT / LOOP2 / F2, all PASS, xruns 0) (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
 PT2 / PT2b / PT2c clip from the locate target with E3 only; PT3 two clips (C3 | E3), third recorded 0; PT5 clip from 144000;
 ADV1 one C3 of 62275 (1.295 s); ADV2-ADV5 as expected; RR8 10/10 confirmed; FLT (1,0) x2 and (1,1) x2; LOOP2 one clip with
 C3 and E3, one Undo leaves C3.
