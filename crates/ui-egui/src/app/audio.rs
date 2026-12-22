@@ -1,4 +1,8 @@
-use super::{MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+use super::{Engine, MeterDisplay, OutputTrouble, Player, SoundApp, Trouble};
+
+pub(super) fn install_live_plugins(engine: &mut Engine, player: &Player) {
+    engine.set_live_plugins(Some(player.live_plugins()));
+}
 
 impl SoundApp {
     /// Whether the meters are live: while playing, and while monitored inputs are heard (input-monitored
@@ -23,12 +27,6 @@ impl SoundApp {
         self.settle_take_tail();
         self.ui.audio = cfg;
         let at = self.position();
-        if let Some(p) = &self.player {
-            p.stop();
-            // The old player's plugin instances go away with it; their editor windows must be
-            // closed here, on the main thread, or they would stay on screen orphaned.
-            p.close_editors();
-        }
         self.reopen_audio();
         if let Some(p) = &self.player {
             p.locate(at);
@@ -52,8 +50,10 @@ impl SoundApp {
     /// Close the open audio devices and open those of `ui.audio`, input first (see
     /// [`Self::open_audio_devices`]).
     fn reopen_audio(&mut self) {
-        // The old streams close before the new ones open, so the new input is the first stream
-        // the driver calls back.
+        // The engine lets go of the old player's live plugins and its editors close here, on the
+        // main thread (see `retire_player`); the old streams close before the new ones open, so the
+        // new input is the first stream the driver calls back.
+        self.retire_player();
         self.player = None;
         self.recorder = None;
         self.recorder_failed = false;
@@ -61,7 +61,7 @@ impl SoundApp {
         self.attach_midi(&player);
         let opened = input.is_some();
         self.recorder = input;
-        self.player = Some(player);
+        self.set_player(Some(player));
         if opened {
             self.input_back();
         }
@@ -176,10 +176,6 @@ impl SoundApp {
             self.stop_play();
         }
         self.settle_take_tail();
-        if let Some(p) = &self.player {
-            // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
-            p.close_editors();
-        }
         self.reopen_audio();
     }
 }
