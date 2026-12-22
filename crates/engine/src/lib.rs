@@ -81,6 +81,11 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Why `transport.half_speed` is refused in Record Ready: the pass would record at half speed,
+/// which is not available yet. Record Ready stays on.
+pub const HALF_SPEED_RECORD_REFUSED: &str =
+    "half-speed recording is not available yet. Record Ready stays on: press Play or Space to record at normal speed; Record again or Stop cancels.";
+
 /// Requests for the transport/audio engine, drained by the host app each frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum TransportRequest {

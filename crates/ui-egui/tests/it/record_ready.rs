@@ -189,3 +189,69 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
         assert_eq!(selected(&h), [false, false], "{os:?}");
     }
 }
+
+#[test]
+fn play_edit_in_record_ready_starts_the_pass_at_the_selection() {
+    for start in ["command", "key"] {
+        let mut h = armed();
+        h.state_mut().run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
+        h.run_steps(2);
+        click(&mut h, "transport.record_ready");
+        if start == "key" {
+            key(&mut h, Key::OpenBracket, Modifiers::ALT);
+        } else {
+            h.state_mut().run("transport.play_selection", json!({})).unwrap();
+            h.run_steps(2);
+        }
+        assert_eq!(state(&mut h), (false, true, true), "{start}: Play Edit records as Play does: {}", h.state().ui.status);
+        let at = h.state().position();
+        assert!((2 * RATE..2 * RATE + RATE / 2).contains(&at), "{start}: the pass starts at the punch-in: {at}");
+    }
+}
+
+#[test]
+fn half_speed_in_record_ready_keeps_it_and_says_half_speed_recording_is_not_available() {
+    for start in ["command", "key"] {
+        let mut h = armed();
+        click(&mut h, "transport.record_ready");
+        if start == "key" {
+            key(&mut h, Key::Space, Modifiers::SHIFT);
+        } else {
+            let refused = h.state_mut().run("transport.half_speed", json!({}));
+            assert!(refused.as_ref().is_err_and(|e| e.contains("half-speed recording is not available")), "scripts see the refusal: {refused:?}");
+            h.run_steps(2);
+        }
+        assert_eq!(state(&mut h), (true, false, false), "{start}: nothing plays or records, Record Ready stays");
+        let status = h.state().ui.status.clone();
+        assert!(status.contains("half-speed recording is not available") && status.contains("Record again or Stop cancels"), "{start}: {status}");
+        click(&mut h, "transport.play");
+        assert_eq!(state(&mut h), (false, true, true), "{start}: Play still records");
+        assert!(!h.state().ui.status.contains("half-speed"), "{start}: the message goes with Record Ready: {}", h.state().ui.status);
+    }
+}
+
+#[test]
+fn play_edit_in_record_ready_records_as_play_does_with_pre_roll_or_an_insertion_point() {
+    // With pre-roll on, the pass starts before the punch-in, as from Play.
+    let mut h = armed();
+    let app = h.state_mut();
+    app.run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
+    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+    app.run("options.pre_roll", json!({"length": RATE / 2})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    h.state_mut().run("transport.play_selection", json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(state(&mut h), (false, true, true));
+    let at = h.state().position();
+    assert!((3 * RATE / 2..2 * RATE).contains(&at), "the pass starts with the pre-roll: {at}");
+    // With only an insertion point, the pass records on from it, as from Play.
+    let mut h = armed();
+    h.state_mut().run("transport.locate", json!({"at": RATE})).unwrap();
+    h.run_steps(2);
+    click(&mut h, "transport.record_ready");
+    h.state_mut().run("transport.play_selection", json!({})).unwrap();
+    h.run_steps(20);
+    assert_eq!(state(&mut h), (false, true, true), "it keeps recording past the insertion point");
+    assert!(h.state().position() > RATE, "{}", h.state().position());
+}

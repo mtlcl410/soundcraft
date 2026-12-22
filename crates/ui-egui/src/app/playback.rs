@@ -15,6 +15,11 @@ pub(crate) fn automation_step_due(pos: Samples, last: Samples, step: Samples) ->
 /// The status line in Record Ready.
 const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
 
+/// The status line when Half-Speed is refused in Record Ready, as the command's error shows it.
+fn half_speed_refused() -> String {
+    crate::localization::error_text(&soundcraft_engine::EngineError::Unsupported(soundcraft_engine::HALF_SPEED_RECORD_REFUSED.into()).to_string())
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -126,7 +131,7 @@ impl SoundApp {
     }
 
     /// Leave Record Ready without recording: nothing is recorded and no undo step is made. Its
-    /// status line message goes with it; a later message stays. The log names the caller, so an
+    /// status line messages (armed, half speed refused) go with it; a later message stays. The log names the caller, so an
     /// unexpected end can be traced.
     #[track_caller]
     pub(crate) fn leave_record_ready(&mut self) {
@@ -134,7 +139,7 @@ impl SoundApp {
             return;
         }
         log::info!("Record Ready off ({})", std::panic::Location::caller());
-        if self.ui.status == crate::localization::text(RECORD_READY) {
+        if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
             self.ui.status.clear();
         }
     }
@@ -595,10 +600,16 @@ impl SoundApp {
                     }
                     self.engine.transport.position = at;
                 }
+                // In Record Ready, Play Edit starts the pass as Play does.
+                TransportRequest::PlaySelection if self.record_ready() => self.start_recording(None),
                 TransportRequest::PlaySelection => {
                     let sel = self.engine.session().edit.selection;
                     self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
                 }
+                // A pass cannot record at half speed: Record Ready stays for Play, and says so (as
+                // `transport.half_speed` does once Record Ready is on; this is a request queued
+                // in the same batch before it was).
+                TransportRequest::HalfSpeed if self.record_ready() => self.ui.status = half_speed_refused(),
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
                         p.set_speed(0.5);
@@ -886,5 +897,16 @@ mod tests {
             assert!(!app.record_ready());
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
         }
+    }
+
+    /// Record Ready and Half-Speed queued in one batch (the command could not refuse it yet):
+    /// Half-Speed is still refused, Record Ready stays and nothing plays.
+    #[test]
+    fn half_speed_queued_with_record_ready_in_one_batch_is_refused() {
+        let mut app = armed("instrument");
+        app.engine.transport_requests.extend([TransportRequest::RecordReady, TransportRequest::HalfSpeed]);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, half_speed_refused());
     }
 }
