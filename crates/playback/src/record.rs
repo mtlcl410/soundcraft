@@ -709,7 +709,7 @@ mod tests {
         let mut r = recorder(&shared);
         r.arm_after(Vec::new(), ONE_FILE, 24_000).unwrap();
         let t = std::time::Instant::now();
-        shared.latch_first_capture(t, Some(10.0), true);
+        shared.latch_first_capture(t, Some(10.0), Some(std::time::Duration::ZERO));
         let moment = r.first_capture().unwrap();
         let _ = r.finish();
         let d = moment.at.saturating_duration_since(t);
@@ -738,7 +738,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
         // The first armed input frame: 2.25 ms before the first output callback.
-        shared.latch_first_capture(t0 - Duration::from_micros(2_000), None, true);
+        shared.latch_first_capture(t0 - Duration::from_micros(2_000), None, Some(std::time::Duration::ZERO));
         for k in 0..400 {
             st.callback_at = Some(at(k));
             st.fill(&mut [0.0; 512], 2);
@@ -779,7 +779,7 @@ mod tests {
                 // callback `k`, 2 ms (the input latency) before it, on the same clock reading.
                 let left = if punch.is_some() { st.shared.countoff_left.load(Ordering::Relaxed) } else { countoff.length() };
                 r.arm_after(Vec::new(), ONE_FILE, usize::try_from(left).unwrap()).unwrap();
-                shared.latch_first_capture(at(k) - Duration::from_micros(2_000), Some(clock(k) - 0.002), true);
+                shared.latch_first_capture(at(k) - Duration::from_micros(2_000), Some(clock(k) - 0.002), Some(std::time::Duration::ZERO));
                 st.shared.heard.begin_record();
                 tx.send(crate::Cmd::Recording(true, 0)).unwrap();
             };
