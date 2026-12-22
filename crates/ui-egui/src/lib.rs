@@ -253,6 +253,13 @@ impl UiState {
         self.announcement.clone_from(&self.status);
         self.announcements += 1;
     }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -634,8 +641,14 @@ pub struct SoundApp {
     /// on the previous pass's stale input.
     pointer_down: bool,
     wants_keyboard: bool,
+    /// Where a dropped audio file becomes an IR Reverb's response: its window, track and slot (last frame's rects).
+    pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
+    /// their order: of targets that overlap, the one in front takes a drop.
+    pub(crate) sample_drop_fronts: Vec<usize>,
+    pub(crate) impulse_drop_fronts: Vec<usize>,
     /// Files dropped on the window, captured at the start of the UI pass before the font gate.
     pending_drops: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)>,
     /// Dropped files the side panels did not claim, for the native/browser shell to open or import.
@@ -703,6 +716,15 @@ pub struct SoundApp {
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
+    /// When a lost device last cancelled Record Ready (uptime), and what was lost: the other side of
+    /// the same device, lost a moment later, adds itself to that message instead of replacing it.
+    /// Cleared when the transport starts or the devices reopen.
+    record_ready_lost: Option<(f64, String)>,
+    /// The output and input lost since the devices were last opened (what the status line said of
+    /// each): a pass that needs one is refused until Reconnect or a device change, or (the input)
+    /// until the chosen input opens again after another session dropped it.
+    lost_output: Option<String>,
+    lost_input: Option<String>,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
