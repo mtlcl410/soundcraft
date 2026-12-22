@@ -296,6 +296,70 @@ fn a_lost_or_stalled_device_is_reported_once() {
     assert_eq!((fault.trouble(false), fault.trouble(true)), (Some(OutputTrouble::Gone), None));
 }
 
+/// A player on the silent clock, which needs no audio device.
+fn silent_player() -> Player {
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+        heard: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let (gtx, grx) = channel();
+    Player::silent_clock(shared, tx, rx, 48_000, Mutex::new(Side::new(48_000.0, grx)), gtx)
+}
+
+#[test]
+fn a_lost_output_refuses_play_even_after_the_loss_was_reported() {
+    let p = silent_player();
+    assert!(!p.lost());
+    assert!(p.play(0, None, None));
+    assert!(p.is_playing());
+    p.stop();
+    p.fault.gone.store(true, Ordering::Relaxed);
+    assert_eq!(p.trouble(), Some(OutputTrouble::Gone));
+    assert_eq!(p.trouble(), None, "reported once");
+    assert!(p.lost(), "still lost after it was reported");
+    assert!(!p.play(0, None, None), "a lost output does not start");
+    assert!(!p.is_playing(), "the transport must not sit at a playhead nothing advances");
+}
+
+/// An output that stopped asking for audio (seen on Windows right after a Model 12 replug) is
+/// as unusable as a lost one: once the stall is reported, Play is refused until a reconnect,
+/// instead of a transport stuck at 0 and a take of nothing.
+#[test]
+fn a_stalled_output_stays_lost_after_the_stall_was_reported() {
+    let fault = Fault::default();
+    assert!(!fault.lost());
+    assert_eq!(fault.trouble(true), Some(OutputTrouble::Stalled));
+    assert!(fault.lost(), "a stalled output cannot play");
+    assert_eq!(fault.trouble(false), None, "reported once");
+    assert!(fault.lost(), "still lost once the transport stopped and the stall is no longer measured");
+}
+
+#[test]
+fn a_player_made_lost_or_stalled_for_tests_refuses_play() {
+    let session = Arc::new(soundcraft_model::Session::default());
+    for stalled in [false, true] {
+        let p = Player::lost_for_tests(Arc::clone(&session), "UFX", stalled);
+        assert!(p.lost());
+        assert!(!p.play(0, None, None));
+        assert_eq!(p.device_name, "UFX");
+    }
+}
+
+#[test]
+fn an_output_whose_engine_failed_refuses_play() {
+    let p = silent_player();
+    let mut out = [0.0f32; 8];
+    guarded_block(&p.fault, &p.shared, &mut out, |_| std::panic::panic_any("a bug in the mix"));
+    assert!(p.lost());
+    assert!(!p.play(0, None, None));
+    assert!(!p.is_playing());
+}
+
 #[test]
 fn underruns_and_late_callbacks_are_counted_until_taken() {
     use std::time::Duration;
@@ -1273,6 +1337,48 @@ fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
     // Never made, nothing to unload.
     side.prepare(&s, &StateGenerations::from([((t, 0), 2)]));
     assert!(side.take_failed().is_empty());
+}
+
+#[test]
+fn side_makes_a_reverb_again_for_each_response_it_is_given() {
+    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let audio = || std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] }));
+    s.pool.insert(SourceId(1), audio());
+    s.pool.insert(SourceId(2), audio());
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("ir_reverb"));
+    let made = side.prepare(&s, &Default::default());
+    assert_eq!(
+        made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(),
+        vec![(t, 0, "ir_reverb")],
+        "made here even without a response"
+    );
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
+    respond(&mut s, Some(SourceId(1)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty(), "the same response is not worked out twice");
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    // Other audio under the same source id (another session opened): made again.
+    s.pool.insert(SourceId(2), audio());
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    // A response whose audio is not there: a reverb with none, which passes the track.
+    respond(&mut s, Some(SourceId(3)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1, "given a response again, it is made again");
+    // Cleared: a reverb without a response is made here too, so the one that goes is freed here.
+    respond(&mut s, None);
+    assert_eq!(side.prepare(&s, &Default::default()).len(), 1);
+    assert!(side.prepare(&s, &Default::default()).is_empty());
+    s.track_mut(t).unwrap().mixer.inserts[0] = None;
+    side.prepare(&s, &Default::default());
+    assert!(side.shadow.is_empty());
 }
 
 #[test]
