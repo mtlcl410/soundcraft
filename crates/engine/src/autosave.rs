@@ -1082,8 +1082,15 @@ mod tests {
         std::fs::create_dir_all(take.parent().unwrap()).unwrap();
         let audio: Vec<u8> = (0..480).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
         std::fs::write(&take, [craft_audio::wav_float_header(48_000, 1, 100).unwrap(), audio].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
-        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 128,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
+        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
         drop(w);
@@ -1091,14 +1098,14 @@ mod tests {
         assert!(left[0].recording);
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
-        assert_eq!(clips(&r), [(48_000, 480)], "all of the take, its last second included");
+        assert_eq!(clips(&r), [(48_000, 352, 128)], "keep the corrected origin and all audio after the trim");
         discard(&left[0]);
         let w = Autosaver::new(root.clone());
         w.write(r.session_arc(), None, Some(plan));
         drop(w);
         let mut again = Engine::default();
         recover(&mut again, &leftovers(&root)[0]).unwrap();
-        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
+        assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 352, 128)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1118,7 +1125,14 @@ mod tests {
         std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 2), [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
         std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 100).unwrap(), audio(250)].concat()).unwrap();
-        let plan = Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -1150,6 +1164,7 @@ mod tests {
             start: 48_000,
             pass: None,
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
+            placement_offset: 0,
             rate: 48_000,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
@@ -1159,7 +1174,7 @@ mod tests {
         drop(w);
         // Stop places the punch; the session it gives is never autosaved.
         let placed = crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
-        assert_eq!(placed.len(), 1);
+        assert_eq!(placed.clips.len(), 1);
         let mut r = Engine::default();
         recover(&mut r, &leftovers(&root)[0]).unwrap();
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
@@ -1189,7 +1204,14 @@ mod tests {
         // The last second of the take isn't in its header yet.
         let header = crate::io::take_header(&take, 48_000, 1, 400).unwrap();
         std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -1247,7 +1269,14 @@ mod tests {
             let header = crate::io::take_header(&path, 48_000, 1, part.len() as u64).unwrap();
             std::fs::write(&path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
         }
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take, channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -1323,6 +1352,7 @@ mod tests {
             start: 120,
             pass: None,
             punch: None,
+            placement_offset: 0,
             rate: 48_000,
             takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
         };
@@ -1333,7 +1363,7 @@ mod tests {
         let takes = vec![(vox, vox_take.clone()), (vox, part.clone()), (gtr, gtr_take.clone())];
         let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
         std::fs::rename(&aside, &part).unwrap();
-        assert_eq!(placed.len(), 2);
+        assert_eq!(placed.clips.len(), 2);
         assert_eq!((clips(&e, vox), clips(&e, gtr)), (vec![(120, 1_200)], vec![(120, 500)]));
         assert_eq!(kept, Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() }), "only the take Stop couldn't finish");
 
@@ -1371,9 +1401,16 @@ mod tests {
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         for punch in [Some(soundcraft_time::Range::new(5_000, 6_000)), None] {
             let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-            let plan = Recording { start: 120, pass: None, punch, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch,
+                placement_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+            };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
-            assert_eq!((placed.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
+            assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
             assert!(!take.exists(), "{punch:?}: removed or published");
         }
     }
@@ -1397,7 +1434,14 @@ mod tests {
             soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
         let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
         let take = managed_take(&media, "Vox_01.wav", &audio, &[1_000]);
-        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take.clone(), channels: 1 }] };
+        let plan = Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+        };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
@@ -1437,7 +1481,14 @@ mod tests {
             std::fs::write(&take, [take_header(1, 48_000, 300).unwrap(), audio(300)].concat()).unwrap();
             std::fs::write(take_part(&take, 2), &second).unwrap();
             std::fs::write(take_part(&take, 3), [take_header(1, 48_000, 200).unwrap(), audio(200)].concat()).unwrap();
-            let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+            let plan = Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1 }],
+            };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
             drop(w);
@@ -1487,6 +1538,7 @@ mod tests {
             start: 0,
             pass: None,
             punch: None,
+            placement_offset: 0,
             rate: 48_000,
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
         };

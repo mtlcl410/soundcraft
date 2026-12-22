@@ -150,6 +150,7 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -413,6 +414,7 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     };
     let fault = Fault::default();
     let mut out = [0.5f32; 8];
@@ -477,6 +479,7 @@ fn audio_state_plays_and_stops_at_end() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -496,6 +499,7 @@ fn short_device_callbacks_render_short_mix_blocks() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -506,6 +510,20 @@ fn short_device_callbacks_render_short_mix_blocks() {
 }
 
 fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> AudioState {
+    audio_output_state_and_commands(format, channels).0
+}
+
+/// [`audio_output_state`], with the sender of its commands.
+fn audio_output_state_and_commands(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
+    audio_output_state_with(format, channels, |_| {})
+}
+
+/// [`audio_output_state_and_commands`], with the session changed by `setup` first.
+fn audio_output_state_with(
+    format: soundcraft_model::ChannelFormat,
+    channels: Vec<Vec<f32>>,
+    setup: impl FnOnce(&mut Session),
+) -> (AudioState, std::sync::mpsc::Sender<Cmd>) {
     use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
     let mut s = Session::default();
     s.edit.click = false;
@@ -515,17 +533,521 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
     s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels })));
     let id = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "output", SourceId(5), 0, 0, frames as i64));
+    setup(&mut s);
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-    st
+    (st, tx)
+}
+
+/// The UI stops a half-speed pass by sending Stop and only then putting the speed back: the
+/// callback that renders at full speed reads the Stop first and publishes no full-speed stamp,
+/// so the take is still timed at the speed it was played.
+#[test]
+fn a_callback_after_a_half_speed_stop_publishes_no_full_speed_stamp() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    st.shared.speed.store(500, Ordering::Relaxed);
+    let t0 = Instant::now();
+    st.callback_at = Some(t0);
+    st.fill(&mut [0.0; 512], 2);
+    st.callback_at = Some(t0 + Duration::from_millis(5));
+    st.fill(&mut [0.0; 512], 2);
+    let before = st.shared.heard.heard_at(64.0, 48_000.0);
+    assert_eq!(before.map(|(_, speed)| speed), Some(0.5));
+    // `Player::stop`, then `Player::set_speed(1.0)`, as `stop_play` does.
+    tx.send(Cmd::Stop).unwrap();
+    st.shared.speed.store(1000, Ordering::Release);
+    st.callback_at = Some(t0 + Duration::from_millis(10));
+    st.fill(&mut [0.0; 512], 2);
+    assert_eq!(st.shared.heard.heard_at(64.0, 48_000.0), before, "the half-speed stamps still tell the pass");
+}
+
+/// A record pass begun as a pass starts at `from` (a punch from stop, with `end` its selection's
+/// end and post-roll, or none without a selection), and an output that has played on 40
+/// callbacks of 256 frames: the state, the command sender, when callback `k` runs, and when the
+/// record start `from` was heard (the first fill, 6.75 ms of output latency on).
+fn recording_from(
+    from: Samples,
+    end: Option<Samples>,
+) -> (AudioState, std::sync::mpsc::Sender<Cmd>, impl Fn(u32) -> std::time::Instant, std::time::Instant) {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    // `start_recording` from stop: `Player::set_recording(true)`, then the pass from the record start.
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from, end, looped: None }).unwrap();
+    let t0 = Instant::now();
+    let at = move |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..40 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let heard = at(0) + Duration::from_micros(6_750);
+    (st, tx, at, heard)
+}
+
+fn near(got: std::time::Instant, want: std::time::Instant) -> bool {
+    got.max(want).duration_since(got.min(want)) < std::time::Duration::from_micros(2)
+}
+
+/// A PlayFrom while recording (a punch's post-roll, or a take without a selection, which records
+/// until Stop) starts a new pass from another position. The take was placed by when its record
+/// start would be heard as projected from that pass: a jump of a second or more forward put that
+/// a second or more from the capture, and the take was placed without the device timing; a jump
+/// back moved the take by the jump. The moment latched as the record pass began does not move.
+#[test]
+fn a_playfrom_while_recording_does_not_move_when_the_take_start_was_heard() {
+    use std::time::Duration;
+    // A punch 3-5 s with 0.5 s pre-roll and 2 s post-roll, and a take at 3 s without a selection.
+    for (from, end) in [(120_000, Some(336_000)), (144_000, None)] {
+        // Forward 2 s, and back 24_576 (0.51 s), from 40 callbacks in (10_240 samples).
+        for jump in [96_000, -24_576] {
+            let (mut st, tx, at, heard) = recording_from(from, end);
+            let target = from + 10_240 + jump;
+            tx.send(Cmd::Play { from: target, end: None, looped: None }).unwrap();
+            for k in 40..60 {
+                st.callback_at = Some(at(k));
+                st.fill(&mut [0.0; 512], 2);
+            }
+            let (got, _) = st.shared.heard.take_start_heard(from as f64, 48_000.0, None, None).unwrap();
+            assert!(near(got.at, heard), "{from} {jump}: {got:?} vs {heard:?}");
+            // Projected from the new pass, it would be off by the jump (bar the 20 callbacks since).
+            let (projected, _) = st.shared.heard.heard_at(from as f64, 48_000.0).unwrap();
+            let off = projected.at.max(heard).duration_since(projected.at.min(heard));
+            assert!(off > Duration::from_millis(400), "{from} {jump}: projected only {off:?} off");
+        }
+    }
+}
+
+/// A punch on the fly with no selection, then a PlayFrom and a Locate while it records: the
+/// record start, a sample into the pass, is still heard when it was as the pass began.
+#[test]
+fn a_punch_on_the_fly_keeps_when_its_start_was_heard_through_a_playfrom_and_a_locate() {
+    use std::time::{Duration, Instant};
+    for (label, jump) in [("PlayFrom", Cmd::Play { from: 240_000, end: None, looped: None }), ("Locate", Cmd::Locate(96_000))] {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+        for k in 0..5 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // `start_recording` while playing: `Player::set_recording(true)`, then the playhead.
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        let start = st.shared.position.load(Ordering::Relaxed);
+        for k in 5..40 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        tx.send(jump).unwrap();
+        for k in 40..60 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // The callback after the command outputs sample 1_280 (5 × 256).
+        let want = at(5) + Duration::from_micros(6_750) + Duration::from_secs_f64((start - 1_280) as f64 / 48_000.0);
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
+        let (projected, _) = st.shared.heard.heard_at(start as f64, 48_000.0).unwrap();
+        assert!(projected.at.max(want).duration_since(projected.at.min(want)) > Duration::from_millis(400), "{label}: {projected:?}");
+    }
+}
+
+/// A punch on the fly and a PlayFrom or a Locate read by the same callback: the record start is
+/// still heard when the sample it was punched in at would have been, not as the first sample after
+/// the jump (2 s on at 48 kHz, which the one-second check alone would not catch at 0.5 s).
+#[test]
+fn a_punch_and_a_jump_read_by_one_callback_keep_when_the_record_start_was_heard() {
+    use std::time::{Duration, Instant};
+    for (label, jump) in [("PlayFrom", Cmd::Play { from: 120_000, end: None, looped: None }), ("Locate", Cmd::Locate(24_000))] {
+        let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+        st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+        for k in 0..5 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // `start_recording` while playing, then the jump, before the next callback reads either.
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        let start = st.shared.position.load(Ordering::Relaxed);
+        tx.send(jump).unwrap();
+        for k in 5..25 {
+            st.callback_at = Some(at(k));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        // That callback would have output sample 1_280 (5 × 256), the punch-in point.
+        assert_eq!(start, 1_280);
+        let want = at(5) + Duration::from_micros(6_750);
+        let (got, _) = st.shared.heard.take_start_heard(start as f64, 48_000.0, None, None).unwrap();
+        assert!(near(got.at, want), "{label}: {got:?} vs {want:?}");
+    }
+}
+
+/// Loop recording and a punch during loop playback are timed as before: the loop record start is
+/// the pass start, stamped exactly, and a punch keeps the round it began in.
+#[test]
+fn loop_takes_are_timed_by_the_pass_start_and_the_round_they_began_in() {
+    use std::time::{Duration, Instant};
+    let looped = Range::new(0, 4_800);
+    // Loop recording: the pass begins at the loop start, three rounds and more go by.
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..70 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let want = at(0) + Duration::from_micros(6_750);
+    let (got, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    assert!(near(got.at, want), "{got:?} vs {want:?}");
+    assert_eq!(Some(got), st.shared.heard.heard_at(0.0, 48_000.0).map(|(h, _)| h), "as the pass stamp placed it");
+    // A punch while the loop plays: as `Player::record_start_heard` placed it.
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    let start = st.shared.position.load(Ordering::Relaxed) as f64;
+    for k in 5..70 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (latched, _) = st.shared.heard.record_start_heard(start, 48_000.0).unwrap();
+    assert_eq!(st.shared.heard.take_start_heard(start, 48_000.0, Some(4_800.0), None).map(|(h, _)| h), Some(latched));
+}
+
+/// A record start stamped before the output reported a latency is the callback's time alone,
+/// and says so: the take is placed without the device timing, even once the stream reports one
+/// (a later 10 ms report would time a stamp that lacks those 10 ms). A stamp taken with a report
+/// keeps it, even once the stream is lost (the output went away during the take).
+#[test]
+fn a_record_stamp_keeps_the_output_latency_it_was_taken_with() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    st.callback_at = Some(at(0));
+    st.fill(&mut [0.0; 512], 2);
+    st.shared.output_latency.observe(Some(Duration::from_millis(10)));
+    for k in 1..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    assert_eq!(latency, None, "stamped before any report");
+    assert!(near(heard.at, at(0)), "the callback's time alone: {heard:?}");
+    // A punch while it plays, stamped with the report, then the output is lost.
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    let start = st.shared.position.load(Ordering::Relaxed) as f64;
+    for k in 5..10 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    st.shared.output_latency.lose();
+    let (_, latency) = st.shared.heard.take_start_heard(start, 48_000.0, None, None).unwrap();
+    assert_eq!(latency, Some(Duration::from_millis(10)), "the report the stamp was taken with");
+}
+
+/// A punch on the fly while a loop plays: the callback after the record command latches when the
+/// record start is heard in that round, and later rounds do not move it.
+#[test]
+fn a_punch_during_loop_playback_keeps_the_round_it_began_in() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    let looped = Range::new(0, 4_800);
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(looped) }).unwrap();
+    // 256 frames a callback at 48 kHz.
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    // `Player::set_recording(true)`, then the playhead the UI reads as the record start.
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    let start = st.shared.position.load(Ordering::Relaxed);
+    // Three rounds and more follow.
+    for k in 5..70 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    // The callback after the command outputs sample 1_280 (5 × 256).
+    let want = at(5) + Duration::from_micros(6_750) + Duration::from_secs_f64((start - 1_280) as f64 / 48_000.0);
+    let (heard, speed) = st.shared.heard.record_start_heard(start as f64, 48_000.0).unwrap();
+    assert_eq!(speed, 1.0);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
+    // Projected from the latest callback, the record start falls in a later round.
+    let (later, _) = st.shared.heard.heard_at(start as f64, 48_000.0).unwrap();
+    assert!(later.at > want + Duration::from_millis(100), "{later:?}");
+}
+
+/// A callback that starts where the loop wraps outputs the loop start first, so that is the
+/// sample its stamp names, not the loop end (#1737 review).
+#[test]
+fn a_callback_at_the_loop_end_stamps_the_loop_start() {
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_and_commands(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, 1_024)) }).unwrap();
+    // 256 frames a callback at 48 kHz: four play the whole loop, the fifth starts at its start.
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let (heard, _) = st.shared.heard.heard_at(128.0, 48_000.0).unwrap();
+    let want = at(4) + Duration::from_micros(6_750) + Duration::from_secs_f64(128.0 / 48_000.0);
+    assert!(heard.at.max(want).duration_since(heard.at.min(want)) < Duration::from_micros(2), "{heard:?} vs {want:?}");
+}
+
+#[test]
+fn the_output_callback_notes_when_the_play_start_and_later_samples_are_heard() {
+    use std::time::{Duration, Instant};
+    let mut st = audio_output_state(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2]);
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    let t0 = Instant::now();
+    // The fill that reads the Play starts 256 frames into its device buffer, whose first frame
+    // the stream clock says is heard at 100 s.
+    st.callback_at = Some(t0);
+    st.playback_clock = Some(100.0);
+    st.chunk_offset = 256;
+    st.fill(&mut [0.0; 512], 2);
+    let heard = |sample: f64| st.shared.heard.heard_at(sample, 48_000.0).unwrap().0;
+    let near = |got: Instant, want: Instant| got.max(want).duration_since(got.min(want)) < Duration::from_micros(2);
+    let close = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 2e-6);
+    let start = t0 + Duration::from_micros(6_750) + Duration::from_micros(5_333);
+    assert!(near(heard(0.0).at, start), "the play start is the callback plus latency plus offset");
+    assert!(close(heard(0.0).clock, 100.0 + 256.0 / 48_000.0), "and on the clock, the playback time plus offset");
+    // The next callback goes on from sample 256; any sample is projected from it.
+    let t1 = t0 + Duration::from_millis(20);
+    st.callback_at = Some(t1);
+    st.playback_clock = Some(100.02);
+    st.chunk_offset = 0;
+    st.fill(&mut [0.0; 512], 2);
+    let heard = |sample: f64| st.shared.heard.heard_at(sample, 48_000.0).unwrap().0;
+    assert!(near(heard(256.0).at, t1 + Duration::from_micros(6_750)));
+    assert!(close(heard(256.0).clock, 100.02));
+    assert!(near(heard(0.0).at, start), "the pass start stays exact");
+    assert!(close(heard(0.0).clock, 100.0 + 256.0 / 48_000.0));
+}
+
+/// The built-in Maximizer's latency at 48 kHz (1.5 ms lookahead less one sample).
+const MAXIMIZER: usize = 71;
+
+/// Put `count` Maximizers on the inserts of `track`.
+fn maximizers(s: &mut Session, track: soundcraft_model::TrackId, count: usize) {
+    for slot in s.track_mut(track).unwrap().mixer.inserts.iter_mut().take(count) {
+        *slot = Some(soundcraft_model::Insert::new("maximizer"));
+    }
+}
+
+/// Where the Maximizers of [`heard_with_inserts`] go.
+#[derive(Clone, Copy, Debug)]
+enum InsertOn {
+    /// The track that plays.
+    Playing,
+    /// Another, empty track with no output.
+    Other,
+    /// A Master fader.
+    Master,
+}
+
+/// When the play start (sample 0) is heard, with `count` Maximizers `on` a track and delay
+/// compensation `pdc`: the first fill reads the Play at `t0`, with a 6.75 ms output latency
+/// and the stream clock at 100 s; the next callbacks go on every 256 frames.
+fn heard_with_inserts(on: InsertOn, count: usize, pdc: bool) -> (std::time::Instant, latency::Moment, latency::Moment) {
+    use soundcraft_model::{ChannelFormat, Route, TrackKind};
+    use std::time::{Duration, Instant};
+    let (mut st, _tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2], |s| {
+        s.edit.delay_compensation = pdc;
+        let track = match on {
+            InsertOn::Playing => s.tracks[0].id,
+            InsertOn::Other => {
+                let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+                s.track_mut(t).unwrap().mixer.output = Route::None;
+                t
+            }
+            InsertOn::Master => s.add_track(TrackKind::Master, ChannelFormat::Stereo, None),
+        };
+        maximizers(s, track, count);
+    });
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..4 {
+        st.callback_at = Some(at(k));
+        st.playback_clock = Some(100.0 + f64::from(k) * 256.0 / 48_000.0);
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let start = st.shared.heard.heard_at(0.0, 48_000.0).unwrap().0;
+    // Projected from the latest callback, which went on from sample 768.
+    let later = st.shared.heard.heard_at(768.0, 48_000.0).unwrap().0;
+    (t0, start, later)
+}
+
+/// With delay compensation on, the main mix is delayed by the compensation (`MixEngine::latency`),
+/// so a session sample is heard that much later than the output latency alone says: on the
+/// callbacks' time and on the stream clock alike, for the pass start and for a sample projected
+/// from a later callback, wherever the latent insert is (the playing track, another track, a
+/// Master fader). Without compensation nothing moves: the playing track's or the master's inserts
+/// then delay what is heard without the mix knowing, as the device's own latency would.
+#[test]
+fn a_sample_is_heard_later_by_the_delay_compensation() {
+    use std::time::Duration;
+    let near = |got: std::time::Instant, want: std::time::Instant| got.max(want).duration_since(got.min(want)) < Duration::from_micros(2);
+    let close = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 2e-6);
+    for on in [InsertOn::Playing, InsertOn::Other, InsertOn::Master] {
+        for (count, pdc) in [(0, true), (1, true), (2, true), (2, false)] {
+            let (t0, start, later) = heard_with_inserts(on, count, pdc);
+            let compensated = if pdc { (count * MAXIMIZER) as f64 / 48_000.0 } else { 0.0 };
+            let lead = Duration::from_micros(6_750) + Duration::try_from_secs_f64(compensated).unwrap();
+            assert!(near(start.at, t0 + lead), "{on:?} {count} pdc {pdc}: play start {start:?}, want t0 + {lead:?}");
+            assert!(close(start.clock, 100.0 + compensated), "{on:?} {count} pdc {pdc}: {start:?}");
+            let third = t0 + Duration::from_micros(16_000);
+            assert!(near(later.at, third + lead), "{on:?} {count} pdc {pdc}: sample 768 {later:?}");
+            assert!(close(later.clock, 100.0 + 768.0 / 48_000.0 + compensated), "{on:?} {count} pdc {pdc}: {later:?}");
+        }
+    }
+}
+
+/// A record start latched with the compensation of its pass keeps it when an insert is added
+/// later in the pass (a take already begun is placed by what was heard when it began), while a
+/// sample projected from the latest callback takes the new compensation.
+#[test]
+fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
+    use soundcraft_model::ChannelFormat;
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+        s.edit.delay_compensation = true;
+        let t = s.tracks[0].id;
+        maximizers(s, t, 1);
+    });
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    let t0 = Instant::now();
+    let at = |k: u32| t0 + Duration::from_micros(u64::from(k) * 16_000 / 3);
+    for k in 0..5 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    // A second Maximizer goes in while the pass runs.
+    let mut s = (*st.session).clone();
+    let t = s.tracks[0].id;
+    maximizers(&mut s, t, 2);
+    st.session = Arc::new(s);
+    for k in 5..10 {
+        st.callback_at = Some(at(k));
+        st.fill(&mut [0.0; 512], 2);
+    }
+    let one = Duration::try_from_secs_f64(MAXIMIZER as f64 / 48_000.0).unwrap();
+    let (heard, _) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+    assert!(near(heard.at, t0 + Duration::from_micros(6_750) + one), "latched with one Maximizer: {heard:?}");
+    let (now, _) = st.shared.heard.heard_at(2_304.0, 48_000.0).unwrap();
+    assert!(near(now.at, at(9) + Duration::from_micros(6_750) + 2 * one), "the latest callback has two: {now:?}");
+    assert_eq!(st.shared.heard.compensation(), 2 * MAXIMIZER);
+}
+
+/// With no output latency reported (WASAPI, whose report is not taken) the record stamp still
+/// carries the main mix's delay compensation, so a take placed without the device timing is
+/// moved by it: two Maximizers on the playing track give 142 samples with compensation on and
+/// none with it off (the inserts then delay what is heard without the mix knowing).
+#[test]
+fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
+    use soundcraft_model::ChannelFormat;
+    use std::time::{Duration, Instant};
+    for (pdc, want) in [(true, 2 * MAXIMIZER), (false, 0)] {
+        let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+            s.edit.delay_compensation = pdc;
+            let t = s.tracks[0].id;
+            maximizers(s, t, 2);
+        });
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let t0 = Instant::now();
+        for k in 0..4u64 {
+            st.callback_at = Some(t0 + Duration::from_micros(k * 16_000 / 3));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        assert_eq!(st.shared.output_latency.get(), None, "no output latency reported");
+        let (_, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+        assert_eq!(latency, None, "the stamp has no output latency: the take is placed without the device timing");
+        assert_eq!(st.shared.heard.take_start_compensation(0.0, 48_000.0), want, "pdc {pdc}");
+    }
+}
+
+/// A record start stamped on a frame left over from a block rendered before an insert was added
+/// counts with that block's compensation, not with that of the block the same fill renders next.
+/// Frames are left over when the device rate differs from the session's (44.1 kHz here).
+#[test]
+fn a_record_stamp_counts_with_the_compensation_of_the_block_that_rendered_its_frame() {
+    use soundcraft_model::ChannelFormat;
+    use std::time::{Duration, Instant};
+    let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+        s.edit.delay_compensation = true;
+        let t = s.tracks[0].id;
+        maximizers(s, t, 1);
+    });
+    st.device_rate = 44_100.0;
+    st.shared.output_latency.observe(Some(Duration::from_micros(6_750)));
+    let t0 = Instant::now();
+    let mut k = 0u64;
+    let mut fill = |st: &mut AudioState| {
+        st.callback_at = Some(t0 + Duration::from_micros(k * 5_805));
+        k += 1;
+        st.fill(&mut [0.0; 512], 2);
+    };
+    // Play until a fill ends inside a block: its next frame comes from that block.
+    for _ in 0..64 {
+        fill(&mut st);
+        if st.read < st.pending_len as f64 {
+            break;
+        }
+    }
+    assert!(st.read < st.pending_len as f64, "a frame is left over");
+    // A second Maximizer goes in, and the record pass begins, before the next fill.
+    let mut s = (*st.session).clone();
+    let t = s.tracks[0].id;
+    maximizers(&mut s, t, 2);
+    st.session = Arc::new(s);
+    st.shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    fill(&mut st);
+    assert!(st.shared.heard.record_start_heard(0.0, 48_000.0).is_some(), "the record start is stamped");
+    assert_eq!(st.shared.heard.take_start_compensation(0.0, 48_000.0), MAXIMIZER, "the left-over frame's block had one Maximizer");
+    fill(&mut st);
+    assert_eq!(st.shared.heard.compensation(), 2 * MAXIMIZER, "later blocks have two");
 }
 
 #[test]
@@ -629,6 +1151,7 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::clone(&s), 48_000.0, channel().0);
@@ -663,6 +1186,7 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -953,6 +1477,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let (gtx, grx) = channel();
@@ -983,6 +1508,7 @@ fn looping_wraps() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), s, 48_000.0, channel().0);
@@ -1016,6 +1542,7 @@ fn locate_while_playing_drops_the_old_position_audio() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            heard: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1059,6 +1586,7 @@ fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            heard: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1109,6 +1637,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1148,6 +1677,7 @@ fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1176,6 +1706,7 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1213,6 +1744,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1248,6 +1780,7 @@ fn monitor_session(
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), f64::from(device_rate), channel().0);
@@ -1331,6 +1864,48 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
     }
 }
 
+/// A monitor input that piled up before the output's first callback is trimmed by that callback
+/// to one buffer (plus the frame the reader interpolates toward), also where a callback renders
+/// in two blocks (1024 frames, 512 at a time); and it stays there (#1737: an Apply while
+/// monitoring kept 8 to 28 buffers of input in line).
+#[test]
+fn the_output_trims_a_monitor_backlog_to_one_buffer() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    for n in [64usize, 256, 1024] {
+        let mut s = soundcraft_model::Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(t).unwrap().mixer.input_monitor = true;
+        s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+            heard: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let ring = record::InputRing::new(1, 48_000);
+        // What the input opened first brought in its periods (the output's buffer) before the
+        // output read.
+        for _ in 0..20_000 / n {
+            ring.push(&vec![0.25; n]);
+        }
+        ring.push(&vec![0.25; 20_000 % n]);
+        tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+        let mut out = vec![0.0f32; 2 * n];
+        for k in 0..50 {
+            // The input runs first in each device cycle.
+            ring.push(&vec![0.25; n]);
+            st.fill(&mut out, 2);
+            assert_eq!((ring.depth(), ring.target()), (n + 1, n + 1), "{n}: callback {k}");
+        }
+        assert_eq!(ring.trimmed(false), 20_000 - 1, "{n}");
+        assert!(out.iter().any(|x| x.abs() > 0.1), "{n}: the input is heard");
+    }
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
@@ -1345,6 +1920,7 @@ fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::Mi
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(s.clone()), 48_000.0, channel().0);
@@ -1376,6 +1952,7 @@ fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
@@ -1544,6 +2121,7 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx2, rx) = channel();
     drop(tx);
@@ -1708,6 +2286,7 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
+        heard: Default::default(),
     });
     let (tx, rx) = channel();
     let mut st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -2568,7 +3147,7 @@ fn a_pass_started_and_ended_by_the_commands_of_one_callback_keeps_what_was_playe
 
 #[test]
 fn the_output_latency_is_the_last_plausible_report_of_the_stream() {
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     assert_eq!(latency.get(), None, "nothing reported yet: recorded MIDI is not shifted");
     latency.observe(None);
     latency.observe(Some(std::time::Duration::from_secs(2)));
@@ -2592,18 +3171,18 @@ fn a_wasapi_output_report_is_not_taken_as_the_output_latency() {
     // cpal's WASAPI playback time is the frames written less the device position, which is
     // already the sample at the speakers, plus the stream latency again: not the time to when a
     // frame is heard, and not the same from one launch to the next.
-    let latency = OutputLatency::default();
+    let latency = latency::ReportedLatency::default();
     for report in wasapi_like_reports() {
-        latency.observe(OutputLatency::report_of(Some("WASAPI"), report));
+        latency.observe(latency::report_of(Some("WASAPI"), report));
     }
     assert_eq!(latency.get(), None, "WASAPI's report is not a measurement: shown as not reported, and MIDI is not shifted");
     // A stream whose audio system is not known is not shifted either.
-    latency.observe(OutputLatency::report_of(None, Some(std::time::Duration::from_millis(10))));
+    latency.observe(latency::report_of(None, Some(std::time::Duration::from_millis(10))));
     assert_eq!(latency.get(), None);
     // Core Audio and ASIO report the time to the speakers (the driver's own figures).
     for host in ["CoreAudio", "ASIO"] {
-        let latency = OutputLatency::default();
-        latency.observe(OutputLatency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))));
+        let latency = latency::ReportedLatency::default();
+        latency.observe(latency::report_of(Some(host), Some(std::time::Duration::from_micros(2_687))));
         assert_eq!(latency.get(), Some(std::time::Duration::from_micros(2_687)), "{host}");
     }
 }
@@ -2617,11 +3196,11 @@ fn on_wasapi_recorded_midi_stays_where_it_was_rendered() {
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
     let mut reports = wasapi_like_reports();
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()));
     st.fill(&mut out, 2);
     feed.receive(0, &[0x90, 60, 100]);
     feed.set_clock(3_000);
-    st.shared.output_latency.observe(OutputLatency::report_of(Some("WASAPI"), reports.next().flatten()));
+    st.shared.output_latency.observe(latency::report_of(Some("WASAPI"), reports.next().flatten()));
     st.fill(&mut out, 2);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
@@ -3200,4 +3779,15 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let first = pass(&mut st, 96_000).unwrap();
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
+}
+
+/// An input opened first asks for the rate the output opens at: on Core Audio with Device default
+/// chosen it opened at the device's rate, and the output opened next at the session's rate
+/// changed the device's rate under it (a reset as soon as the devices opened).
+#[test]
+fn an_input_opened_first_asks_for_the_rate_the_output_opens_at() {
+    let cfg = AudioConfig { sample_rate: None, ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[44_100]).sample_rate, Some(44_100), "Device default: the session's rate");
+    let cfg = AudioConfig { sample_rate: Some(96_000), ..AudioConfig::default() };
+    assert_eq!(super::input_first_config(&cfg, &[96_000, 44_100]).sample_rate, Some(96_000), "the chosen rate first");
 }

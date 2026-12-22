@@ -88,6 +88,9 @@ pub use services::Services;
 pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
+/// The record offset's range in session samples, either way: two seconds at 48 kHz.
+pub(crate) const RECORD_OFFSET_LIMIT: i64 = 96_000;
+
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
 static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -207,6 +210,10 @@ pub struct UiState {
     pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
+    /// Record offset in session samples (Setup › Playback Engine): added to where every audio take
+    /// is placed, for a driver whose reported latency is off. Positive places takes later.
+    /// Within ±[`RECORD_OFFSET_LIMIT`].
+    pub record_offset: i64,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -316,6 +323,7 @@ impl Default for UiState {
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
+            record_offset: 0,
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -486,6 +494,18 @@ pub(crate) struct DeferredOpen {
     generation: u64,
 }
 
+/// A punch whose transport stopped while its input still takes in what the output played up to the
+/// punch-out: the take is finished at `until` (app clock), as it would have been after waiting.
+struct TakeTail {
+    until: web_time::Instant,
+    /// The MIDI pass the stop ended, and the loop the transport was playing round.
+    midi_pass: Option<u64>,
+    play_loop: Option<Range>,
+    /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
+    /// record offset changed during the tail cannot place the take earlier than its input covers.
+    record_offset: Samples,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The Plugin Manager.s table, search and settings.
@@ -500,7 +520,9 @@ pub struct SoundApp {
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
-    /// Input capture, opened on first record.
+    /// Input capture: opened with the output where the input and output callbacks run in the
+    /// order the streams opened (ASIO, Core Audio) and both are one device, else on the next record
+    /// or input monitoring.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
@@ -509,7 +531,15 @@ pub struct SoundApp {
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
+    /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
+    pass_moved: bool,
+    /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
+    pass_ended: bool,
     recorder_failed: bool,
+    /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).
@@ -527,6 +557,8 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
+    take_tail: Option<TakeTail>,
     pub ui: UiState,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
@@ -685,6 +717,9 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
+    /// autosave also when its tail ends, and the take is placed, before the window closes.
+    take_at_quit: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).

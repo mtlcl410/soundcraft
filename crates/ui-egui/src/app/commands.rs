@@ -20,6 +20,15 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// A punch still in its tail belongs to this document: it is placed before a save, which then
+    /// holds it, and before the document is replaced (`replacing`; the control channel comes here
+    /// with no `ask_to_save`), so it is neither dropped nor put into the new one.
+    fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
+        if replacing || id.starts_with("session.save") {
+            self.settle_take_tail();
+        }
+    }
+
     fn announce_clip_mute_inversion(&mut self, result: &Value) {
         let count = result["clips"].as_u64().unwrap_or(0);
         if count == 0 {
@@ -71,6 +80,8 @@ impl SoundApp {
         if matches!(id, "edit.undo" | "edit.redo") {
             self.drag_origin = None;
         }
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        self.settle_take_tail_for(id, replacing);
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
@@ -97,7 +108,6 @@ impl SoundApp {
         if id == "view.zoom_toggle" {
             crate::edit_window::leave_room_for_gutters(&self.engine, &mut params);
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         let keep_take = replacing && self.preserve_unplaced_take()?;
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
@@ -156,7 +166,7 @@ impl SoundApp {
                 }
                 self.release_autosave_after(id, replacing, keep_take);
                 if id == "app.quit" {
-                    self.quit_requested = true;
+                    self.request_quit();
                 }
                 if id == "options.scrolling" {
                     // Re-selecting a scrolling mode resumes the playhead follow.
