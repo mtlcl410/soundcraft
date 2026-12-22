@@ -176,6 +176,12 @@ impl SoundApp {
             return;
         }
         log::info!("Record Ready off ({})", std::panic::Location::caller());
+        self.clear_record_ready_message();
+    }
+
+    /// Clear the status line if it still shows a Record Ready message (armed, or Half-Speed
+    /// refused); a later message stays.
+    fn clear_record_ready_message(&mut self) {
         if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
             self.ui.status.clear();
         }
@@ -804,9 +810,7 @@ impl SoundApp {
                 TransportRequest::ResetSession => {
                     // The new document is not armed (`replace_session` cleared Record Ready): its
                     // messages go too.
-                    if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
-                        self.ui.status.clear();
-                    }
+                    self.clear_record_ready_message();
                     // Nothing of the old document's take is placed in the new one.
                     self.take_plan = None;
                     // The take belongs to the document it was recorded in, which is gone: the
