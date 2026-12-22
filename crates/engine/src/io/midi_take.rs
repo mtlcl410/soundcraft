@@ -412,9 +412,8 @@ pub const MAX_RETRO_EVENTS: usize = 16_384;
 /// Input Quantize applies when it is on.
 ///
 /// With `add`, a second Retrospective Record of the same playback: nothing already on a track is
-/// cleared. A note goes into the clip on its track it was played in (whatever has become of the
-/// first one's clip since: trimmed, moved, cut), else into a new clip over the stretch of the
-/// range free of clips it was played in.
+/// cleared or stretched. A note goes into whatever MIDI clip on its track is where it was played,
+/// else into a new clip over the stretch of the range free of clips it was played in.
 pub fn add_retro_recording(
     e: &mut Engine,
     range: Range,
@@ -472,12 +471,16 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
         Clip(ClipId),
         Free(Samples, Samples),
     }
-    let clips: Vec<(ClipId, i64, i64, Samples, Samples)> = s
+    // The clips on the track: number, span in ticks and in samples, and whether it is a MIDI clip.
+    let clips: Vec<(ClipId, i64, i64, Samples, Samples, bool)> = s
         .track(tid)
         .map(|t| {
             t.clips()
                 .iter()
-                .map(|c| (c.id, tick(s, c.start), tick(s, c.start.saturating_add(c.length)), c.start, c.start.saturating_add(c.length)))
+                .map(|c| {
+                    let end = c.start.saturating_add(c.length);
+                    (c.id, tick(s, c.start), tick(s, end), c.start, end, matches!(c.content, ClipContent::Midi { .. }))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -497,23 +500,20 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
     }
     let home = |s: &Session, rel: i64| -> (Home, i64) {
         let abs = base.saturating_add(rel);
-        if let Some(c) =
-            clips.iter().find(|c| matches!(s.find_clip(c.0).map(|(_, x)| &x.content), Some(ClipContent::Midi { .. })) && (c.1..c.2).contains(&abs))
-        {
+        if let Some(c) = clips.iter().find(|c| c.5 && (c.1..c.2).contains(&abs)) {
             return (Home::Clip(c.0), abs.saturating_sub(c.1));
         }
         if let Some(f) = free.iter().copied().find(|(b, e)| (tick(s, *b)..tick(s, *e)).contains(&abs)) {
             return (Home::Free(f.0, f.1), abs.saturating_sub(tick(s, f.0)));
         }
-        // Nowhere free and no MIDI clip there (it cannot be on a MIDI track): the nearest MIDI clip.
-        let near = clips
-            .iter()
-            .filter(|c| matches!(s.find_clip(c.0).map(|(_, x)| &x.content), Some(ClipContent::Midi { .. })))
-            .min_by_key(|c| if abs < c.1 { c.1 - abs } else { abs.saturating_sub(c.2) });
+        // Neither (a range shorter than a tick, or a clip that is not MIDI there): the nearest MIDI
+        // clip, inside it, or the first free stretch; never a clip over the whole range.
+        let inside = |at: i64, from: i64, to: i64| at.clamp(from, to.saturating_sub(1).max(from)).saturating_sub(from);
+        let near = clips.iter().filter(|c| c.5).min_by_key(|c| if abs < c.1 { c.1 - abs } else { abs.saturating_sub(c.2) });
         match (near, free.first()) {
-            (Some(c), _) => (Home::Clip(c.0), abs.saturating_sub(c.1)),
-            (None, Some(f)) => (Home::Free(f.0, f.1), abs.saturating_sub(tick(s, f.0))),
-            (None, None) => (Home::Free(range.start, range.end), rel),
+            (Some(c), _) => (Home::Clip(c.0), inside(abs, c.1, c.2)),
+            (None, Some(f)) => (Home::Free(f.0, f.1), inside(abs, tick(s, f.0), tick(s, f.1))),
+            (None, None) => (Home::Free(range.start, range.end), rel.max(0)),
         }
     };
     // The span in ticks of a home, for a quantized note that would leave it.
