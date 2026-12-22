@@ -34,8 +34,8 @@ pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
 pub use import::{decode_into, decode_link};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
-    MAX_MIDI_TAKE_EVENTS, MidiPass, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs,
-    records_midi,
+    MAX_MIDI_TAKE_EVENTS, MAX_RETRO_EVENTS, MidiPass, MidiRecordFilter, MidiRecordInput, MidiTake, MidiTakeEvent, add_midi_recording,
+    add_midi_recording_from, add_retro_recording, midi_record_filter, midi_record_inputs, records_midi,
 };
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};

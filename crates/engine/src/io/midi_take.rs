@@ -281,6 +281,29 @@ pub struct MidiRecordInput {
     filter: [bool; 16],
 }
 
+/// The MIDI Input Filter in effect, as a capture keeps it from when it starts
+/// ([`midi_record_filter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiRecordFilter([bool; 16]);
+
+/// The MIDI Input Filter in effect now: what a capture that starts now keeps out.
+pub fn midi_record_filter(e: &Engine) -> MidiRecordFilter {
+    MidiRecordFilter(midi_filter(e.session()))
+}
+
+impl MidiRecordInput {
+    /// `track`'s MIDI input as it is now, keeping out what `filter` (kept from when the capture
+    /// started) does. `None` for a track that is not there.
+    pub fn of_track(e: &Engine, track: TrackId, filter: MidiRecordFilter) -> Option<Self> {
+        e.session().track(track).map(|t| Self { track, route: t.mixer.input.clone(), filter: filter.0 })
+    }
+
+    /// The track that takes this input.
+    pub fn track(&self) -> TrackId {
+        self.track
+    }
+}
+
 /// The MIDI inputs of the record-enabled MIDI and instrument tracks, to keep from the start of a
 /// record pass and hand to [`add_midi_recording_from`] at its end.
 ///
@@ -309,11 +332,29 @@ pub fn add_midi_recording_from(
     inputs: &[MidiRecordInput],
     same_pass: bool,
 ) -> MidiTake {
+    add_midi_take(e, range, range.end, pass, events, devices, inputs, same_pass)
+}
+
+/// [`add_midi_recording_from`], with the notes read up to `read_to` (not before the end of
+/// `range`): a key let go after the end of the clip is a note that runs past it, held as long as
+/// it was. The clips span `range`.
+#[allow(clippy::too_many_arguments)]
+fn add_midi_take(
+    e: &mut Engine,
+    range: Range,
+    read_to: Samples,
+    pass: MidiPass,
+    events: &[MidiTakeEvent],
+    devices: &[String],
+    inputs: &[MidiRecordInput],
+    same_pass: bool,
+) -> MidiTake {
     let before = e.session_arc();
     let mut out = MidiTake::default();
     if range.len() <= 0 {
         return out;
     }
+    let read = Range::new(range.start, read_to.max(range.end));
     out.gaps =
         events.iter().take(MAX_MIDI_TAKE_EVENTS).filter(|ev| ev.status == MidiTakeEvent::LOST && ev.at >= range.start && ev.at < range.end).count()
             + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS);
@@ -323,7 +364,7 @@ pub fn add_midi_recording_from(
             .iter()
             .filter_map(|t| {
                 let input = inputs.iter().find(|i| i.track == t.id)?;
-                Some((t.id, t.name.clone(), recorded_sequence(s, &input.filter, &MidiInput::of(&input.route), range, pass, events, devices)))
+                Some((t.id, t.name.clone(), recorded_sequence(s, &input.filter, &MidiInput::of(&input.route), read, pass, events, devices)))
             })
             .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
             .collect()
@@ -338,6 +379,71 @@ pub fn add_midi_recording_from(
         e.push_undo("Record", before);
     }
     out
+}
+
+/// The largest retrospective take: what Event › Retrospective Record turns into clips at once.
+pub const MAX_RETRO_EVENTS: usize = 16_384;
+
+/// Event › Retrospective Record from MIDI played outside a record pass: `events` (timeline
+/// positions in the order played, read in a line) become a clip over `range` on each track of
+/// `inputs` whose input took any of them (less what the MIDI Input Filter each carries keeps
+/// out), as a take of a pass over `range` would, in one undo step. A key let go after the end of `range` (held over the end of a loop, whose release the
+/// caller moved on by the rounds it was held over) is one note that runs past the end of the clip,
+/// as long as it was held. Only the last [`MAX_RETRO_EVENTS`] events count. A key still down at
+/// the end (let go after Stop, which is not seen) is the shortest note. The notes as played are
+/// kept for Restore Performance, and Input Quantize applies when it is on.
+pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[MidiRecordInput]) -> MidiTake {
+    let before = e.session_arc();
+    // The cap first: the releases added below must not push out what was played.
+    let mut events = events[events.len().saturating_sub(MAX_RETRO_EVENTS)..].to_vec();
+    release_keys_still_down(&mut events);
+    let read_to = events.iter().map(|x| x.at.saturating_add(1)).max().unwrap_or(range.end);
+    let take = add_midi_take(e, range, read_to, MidiPass::Linear, &events, devices, inputs, true);
+    for cid in &take.clips {
+        notes_start_in_clip(e.session_mut(), *cid);
+        crate::cmd::event_more::quantize_retro_clip(e.session_mut(), *cid);
+    }
+    if !take.clips.is_empty() {
+        e.push_undo("Retrospective Record", before);
+    }
+    take
+}
+
+/// What starts in the last samples of clip `cid`, read past its end, starts on its last tick,
+/// where it still plays.
+fn notes_start_in_clip(s: &mut Session, cid: ClipId) {
+    let sr = s.sample_rate;
+    let Some((start, end)) = s.find_clip(cid).map(|(_, c)| (c.start, c.start.saturating_add(c.length))) else { return };
+    let last = s.tempo.samples_to_ticks(end, sr).saturating_sub(s.tempo.samples_to_ticks(start, sr)).saturating_sub(1).max(0);
+    let Some(soundcraft_model::ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return };
+    sequence.notes.iter_mut().for_each(|n| n.start = n.start.min(last));
+    sequence.ctrls.iter_mut().for_each(|c| c.tick = c.tick.min(last));
+}
+
+/// A key pressed and not released later in `events` gets a release where it was pressed: the
+/// shortest note.
+fn release_keys_still_down(events: &mut Vec<MidiTakeEvent>) {
+    let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
+    let is_on = |e: &MidiTakeEvent| e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0;
+    let is_note = |e: &MidiTakeEvent| matches!(e.status & 0xF0, 0x80 | 0x90);
+    // From the end: whether a later note message of the same key follows (a release, or a
+    // press that ends this one).
+    let mut later = std::collections::HashSet::new();
+    let mut unreleased = Vec::new();
+    for (i, e) in events.iter().enumerate().rev() {
+        if !is_note(e) {
+            continue;
+        }
+        if is_on(e) && !later.contains(&key(e)) {
+            unreleased.push(i);
+        }
+        later.insert(key(e));
+    }
+    // `unreleased` runs from the end, so each insertion leaves the earlier indices in place.
+    for i in unreleased {
+        let on = events[i];
+        events.insert(i + 1, MidiTakeEvent { status: 0x80 | (on.status & 0x0F), data2: 0, ..on });
+    }
 }
 
 #[cfg(test)]
@@ -417,6 +523,42 @@ mod tests {
         add_midi_recording(&mut e, range, &events, &devices, false);
         assert!(sequence(&e, all, range).ctrls.is_empty());
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
+    }
+
+    #[test]
+    fn a_retrospective_take_is_one_undo_step_quantized_with_its_performance_kept() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let events = [ev(49_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let range = Range::new(48_000, 60_001);
+        let inputs = midi_record_inputs(&e);
+        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        assert_eq!(take.clips.len(), 1);
+        assert_eq!(sequence(&e, keys, range).notes[0].start, 0, "quantized to the beat");
+        assert_eq!(e.session().midi_originals.get(&take.clips[0].0).map(|s| s.notes[0].start), Some(40), "as played: 1000 samples late");
+        assert_eq!(e.undo_label(), Some("Retrospective Record"));
+        e.run("edit.undo").unwrap();
+        assert!(e.session().track(keys).unwrap().clips().is_empty());
+    }
+
+    #[test]
+    fn a_retrospective_take_keeps_a_note_let_go_past_the_clip_end_whole_and_the_clip_after_it() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        // A clip already after the end of the take's range: left as it is.
+        e.execute("event.retrospective_record", &json!({"track": keys.0, "notes": [{"pitch": 72, "start_ticks": 4800}]})).unwrap();
+        let range = Range::new(0, 96_000);
+        // Key 60 let go 24 000 samples after the clip end; key 62 pressed in the last sample.
+        let events = [ev(84_000, 0, 0x90, 60, 100), ev(95_999, 0, 0x90, 62, 100), ev(96_100, 0, 0x80, 62, 0), ev(120_000, 0, 0x80, 60, 0)];
+        let inputs = midi_record_inputs(&e);
+        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        assert_eq!(take.clips.len(), 1);
+        let clip = e.session().find_clip(take.clips[0]).map(|(_, c)| (c.start, c.length)).unwrap();
+        assert_eq!(clip, (0, 96_000), "the clip spans the range");
+        let notes: Vec<(u8, i64, i64)> = sequence(&e, keys, range).notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+        assert_eq!(notes, [(60, 3360, 1440), (62, 3839, 4)], "one note as long as it was held");
+        assert_eq!(e.session().track(keys).unwrap().clips().len(), 2, "the clip after the range stays");
     }
 
     #[test]

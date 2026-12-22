@@ -30,12 +30,32 @@ impl SoundApp {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
     }
 
+    /// The running playback moved to `at` (round `looped`) with Play or Locate number `play` on
+    /// the audio engine: Retrospective Record starts over there, unless a record pass runs.
+    fn begin_retro_at(&mut self, at: Samples, looped: Option<Range>, play: Option<u64>) {
+        if self.engine.transport.recording {
+            return;
+        }
+        self.begin_retro(at, looped);
+        if play.is_some() && self.midi_inputs.is_some() {
+            self.retro.filled_by_engine(play);
+        }
+    }
+
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         // Play Edit or Half-Speed Playback while recording start the pass again from elsewhere,
         // like a jump. A new record pass starts afresh (`plan_recording`).
         self.pass_moved |= self.engine.transport.recording;
         // The new pass's playback would be taken for the stopped punch's.
         self.settle_take_tail();
+        // Retrospective Record keeps the last playback only, and starts over at a Play or at a move
+        // while playing: what was played before is let go.
+        let fresh = !self.engine.transport.recording;
+        self.collect_retro();
+        if fresh {
+            self.begin_retro(from, looped.filter(|l| soundcraft_playback::loops(*l)));
+        }
+        let mut play = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -43,9 +63,13 @@ impl SoundApp {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
-            p.play(from, end, looped);
+            play = Some(p.play(from, end, looped));
         } else {
             self.sim = Some((from, end, looped));
+        }
+        // What the audio engine took in before it applied this Play is not part of it.
+        if fresh && play.is_some() && self.midi_inputs.is_some() {
+            self.retro.filled_by_engine(play);
         }
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
@@ -66,14 +90,18 @@ impl SoundApp {
             self.pass_moved |= self.engine.transport.recording;
             // As for PlayFrom: a punch in its tail is finished before the jump.
             self.settle_take_tail();
-            if let Some(p) = &self.player {
+            if self.player.is_some() {
                 // One round for both places, so the loop start keeps the destination's cue.
                 match self.play_loop.filter(|looped| looped.start != at) {
                     Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
                     None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
                 }
-                p.locate(at);
             }
+            // Retrospective Record starts over there, round the same loop: what was played
+            // before the audio engine applied the move is let go.
+            self.collect_retro();
+            let play = self.player.as_ref().map(|p| p.locate(at));
+            self.begin_retro_at(at, self.play_loop, play);
             if let Some(sim) = &mut self.sim {
                 sim.0 = at;
             }
@@ -92,9 +120,12 @@ impl SoundApp {
         }
         // Stopped before the takes are placed: a long take then plays from its file, which the
         // engine opens only once the transport no longer runs.
-        self.engine.transport.playing = false;
+        let was_playing = std::mem::replace(&mut self.engine.transport.playing, false);
         if self.engine.transport.recording {
             self.finish_recording();
+        } else if was_playing {
+            self.collect_retro();
+            self.retro.end(self.engine.transport.position);
         }
         self.sim = None;
         self.play_loop = None;
@@ -702,6 +733,8 @@ impl SoundApp {
                         Some(r) => drop(r.finish()),
                         None => self.recorder_failed = false,
                     }
+                    self.collect_retro();
+                    self.retro.clear();
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
@@ -725,10 +758,14 @@ impl SoundApp {
                         // does (`start_play`).
                         self.settle_take_tail();
                         // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
+                        self.collect_retro();
+                        let play = self.player.as_ref().map(|p| {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play(at, None, None);
-                        }
+                            p.play(at, None, None)
+                        });
+                        // Retrospective Record starts over there: what was played before the
+                        // audio engine applied the Play is let go.
+                        self.begin_retro_at(at, None, play);
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);
                         }
@@ -753,6 +790,14 @@ impl SoundApp {
                         // running, like QuickPunch. `finish_recording` places the take (once a
                         // punch's tail is in) without touching playback.
                         if self.is_playing() {
+                            // What is played from here on is kept for Retrospective Record, also
+                            // what arrives while the take is being placed: the buffer is begun
+                            // first (the audio engine keeps for it only what comes after the pass).
+                            self.collect_retro();
+                            self.begin_retro(self.engine.transport.position, self.play_loop);
+                            if self.player.is_some() && self.midi_inputs.is_some() {
+                                self.retro.filled_by_engine(None);
+                            }
                             self.finish_recording();
                         } else {
                             self.stop_play();

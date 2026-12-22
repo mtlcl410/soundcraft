@@ -102,6 +102,34 @@ so it cannot remove notes already played in this one.
 Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
 play incoming messages independently of this recording filter.
 
+## Retrospective Record
+
+What you play on a MIDI input while the transport runs without recording is kept, so a part played
+along is not lost. **Event › Retrospective Record** (Option-Shift-Z) turns it into a clip on each
+record-enabled or input-monitored MIDI or instrument track whose input took it (with none of those,
+on the first selected MIDI or instrument track). The notes go where you heard them on the timeline,
+as a record pass would have put them, and the clip spans the playback, from where it started to
+where it stopped. Round a loop, the clip is the loop, with what was played in every round; a key
+held over the loop end is one note, as long as you held it (over as many rounds as it was held),
+that runs past the end of the clip.
+
+Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
+A locate while playing (clicking the ruler, playing on from somewhere else) starts over too: what
+was played before it, and a key held across it, are dropped, and the clip starts where the playback
+landed. Nothing is kept while the transport stands still, and a key pressed while stopped and held
+over Play is dropped. A key still down at Stop gets the shortest note (a key let go after Stop is
+not seen). It holds up to 16,384 messages, dropping the oldest (Retrospective Record then says that
+some of what was played was lost, also when it makes no clip). A record pass empties it. Used while
+the transport plays, Retrospective Record makes the clip up to the playhead and starts over from
+there, so using it again adds only what was played since; used after Stop, it empties it, so a
+second one adds nothing. If the audio engine does not confirm the Stop in time, the status line
+says that the last notes played may be missing. Punching out while the transport plays on starts it
+over from there. Opening or starting another session lets it go. The MIDI Input Filter keeps out of the clip what a
+record pass started with the playback would keep out (the filter in effect when the playback began or
+last started over: a locate, a punch-out, or a Retrospective Record while playing). Input Quantize applies, on the
+session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
+Performance brings back the notes as played. One **Undo** removes the clip.
+
 ## If something is lost
 
 The path from a device to the engine has a fixed size. If a device sends more than it holds

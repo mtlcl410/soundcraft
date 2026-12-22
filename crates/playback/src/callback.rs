@@ -226,6 +226,23 @@ pub(crate) struct AudioState {
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
     heard_from: Samples,
+    /// Times the loop went round since the transport last started or moved: the rounds that came
+    /// before the one playing.
+    rounds: u32,
+    /// Where the transport last started or moved: nothing was heard before it in the first round
+    /// since.
+    started_at: Samples,
+    /// Times the loop went round since the transport last started (a Locate does not start the
+    /// count anew): the round being rendered, for the round marks of Retrospective Record.
+    laps: u32,
+    /// The round (counted like `laps`) the last event kept for Retrospective Record was heard in:
+    /// one heard in a later round goes after a mark with the number of rounds between
+    /// (`MidiFeed::retro`).
+    retro_lap: u32,
+    /// The transport stopped while playing (the audio clock then), and the mark of that Stop is
+    /// not in the retrospective queue yet: what arrives after the queue was read and was played
+    /// up to the Stop is still kept, ahead of the mark, by the next read of the queue.
+    retro_until: Option<i64>,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -308,6 +325,11 @@ impl AudioState {
             midi_stopped_loop: None,
             midi_started: false,
             heard_from: 0,
+            rounds: 0,
+            started_at: 0,
+            laps: 0,
+            retro_lap: 0,
+            retro_until: None,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -398,12 +420,22 @@ impl AudioState {
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
-                Cmd::Play { from, end, looped } => {
+                Cmd::Play { id, from, end, looped } => {
+                    // What was played before this Play is in the queue ahead of its mark, the
+                    // mark of a Stop read with it too.
+                    self.flush_retro_stop();
+                    if let Some(feed) = &self.midi {
+                        feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
+                    }
                     if rolling {
                         self.latch_record_before_jump(speed);
                     }
                     self.pos = from;
                     self.heard_from = from;
+                    self.rounds = 0;
+                    self.started_at = from;
+                    self.laps = 0;
+                    self.retro_lap = 0;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
@@ -417,6 +449,14 @@ impl AudioState {
                 }
                 Cmd::Stop => {
                     rolling = false;
+                    // Everything played up to the Stop goes in the queue ahead of its mark: what
+                    // Retrospective Record waits for. What arrived after the queue was read is
+                    // taken in by the next read, and the mark follows it.
+                    if self.playing
+                        && let Some(feed) = &self.midi
+                    {
+                        self.retro_until = Some(feed.clock());
+                    }
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -424,10 +464,23 @@ impl AudioState {
                     self.looped = None;
                     self.mix.reset();
                 }
-                Cmd::Locate(at) => {
+                Cmd::Locate { id, at } => {
                     if rolling {
                         self.latch_record_before_jump(speed);
                     }
+                    // For Retrospective Record a move starts the playback over, as a Play does:
+                    // what was played before it is in the queue ahead of its mark. Stopped, the
+                    // playback it starts is over at once.
+                    self.flush_retro_stop();
+                    if let Some(feed) = &self.midi {
+                        feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
+                        if !self.playing {
+                            feed.retro_mark(at, midi::RetroMidi::STOP);
+                        }
+                    }
+                    // No round of the loop lies between what was played before the move and
+                    // after it.
+                    self.retro_lap = self.laps;
                     self.midi_stopped = None;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
@@ -435,6 +488,8 @@ impl AudioState {
                     self.midi_reach = Samples::MIN;
                     self.pos = at;
                     self.heard_from = at;
+                    self.rounds = 0;
+                    self.started_at = at;
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
@@ -481,6 +536,17 @@ impl AudioState {
     /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
+    /// The mark of a Stop the transport came to while playing (`retro_until`), into the
+    /// retrospective queue: everything played up to it is in by now, or a Play or Locate read
+    /// after it starts what comes next.
+    fn flush_retro_stop(&mut self) {
+        if self.retro_until.take().is_some()
+            && let Some(feed) = &self.midi
+        {
+            feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+        }
+    }
+
     fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
         self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
@@ -593,6 +659,9 @@ impl AudioState {
             pos: pass.pos,
             lag,
             floor: pass.floor,
+            rounds: pass.rounds,
+            started_at: pass.started_at,
+            laps: pass.laps,
             looped: pass.looped,
             wraps: pass.wraps,
             running: pass.running,
@@ -656,6 +725,23 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
+            // Outside a pass, while the transport runs, it is kept for Retrospective Record where
+            // it was heard; so is what was played up to a Stop that came after the queue was last
+            // read (its age counted up to the Stop). Nothing is kept while the transport stands
+            // still. The rounds the loop went since the last one kept are marked ahead of it.
+            let retro_age = if pass.playing && !pass.stopped {
+                Some(take_age)
+            } else {
+                self.retro_until.filter(|until| stamp <= *until).map(|until| (until.saturating_sub(stamp).max(0) as f64 * per_us) as i64)
+            };
+            if let Some(age) = retro_age
+                && !take.within(stamp)
+            {
+                let (at, lap) = take.heard_at(age);
+                if feed.retro(at, &e, lap.saturating_sub(self.retro_lap), pass.looped.map_or(at, |l| l.end)) {
+                    self.retro_lap = self.retro_lap.max(lap);
+                }
+            }
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -737,6 +823,8 @@ impl AudioState {
             self.pos = l.start;
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
+            self.rounds = self.rounds.saturating_add(1);
+            self.laps = self.laps.saturating_add(1);
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
@@ -750,6 +838,11 @@ impl AudioState {
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = None;
+                }
+                if self.playing
+                    && let Some(feed) = &self.midi
+                {
+                    self.retro_until = Some(feed.clock());
                 }
                 self.playing = false;
                 self.end = None;
@@ -908,6 +1001,9 @@ impl AudioState {
             // A pass the transport stopped in goes on in the loop it was recording.
             looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
             floor: self.heard_from,
+            rounds: self.rounds,
+            started_at: self.started_at,
+            laps: self.laps,
             wraps: self.midi_wraps,
             reach: self.midi_reach,
             rate: self.session.sample_rate.as_f64(),
@@ -917,6 +1013,8 @@ impl AudioState {
             hook();
         }
         let _ = self.capture_midi(callback, age_speed, pass);
+        // What was played up to a Stop of the last callback is in now: its mark follows.
+        self.flush_retro_stop();
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
@@ -1089,6 +1187,12 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// Times the loop went round since the transport started or moved (`AudioState::rounds`).
+    rounds: u32,
+    /// Where the transport started or moved (`AudioState::started_at`).
+    started_at: Samples,
+    /// The round being rendered (`AudioState::laps`).
+    laps: u32,
     /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
     /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
     /// new pass read with the end starts the count anew for the next pass.
@@ -1116,6 +1220,12 @@ struct TakeWriter<'a> {
     /// The first position heard since the transport started or moved: nothing was heard before
     /// it, so an entry is never placed before it.
     floor: Samples,
+    /// Rounds of the loop that came before the one playing since the transport started or moved.
+    rounds: u32,
+    /// Where the transport started or moved.
+    started_at: Samples,
+    /// The round being rendered, counted since the transport started.
+    laps: u32,
     looped: Option<Range>,
     /// Times the loop went round, as rendered, that are not written to the take yet: since the
     /// last callback, and any the player has not heard yet.
@@ -1215,6 +1325,35 @@ impl TakeWriter<'_> {
         let at = at.max(self.reach).min(l.end.saturating_sub(1).max(l.start));
         self.reach = at;
         at
+    }
+
+    /// The timeline position the player was hearing `age` session frames ago, for an event that is
+    /// not part of a take (Retrospective Record): [`Self::at`] without its take's order, ends or
+    /// rounds owed. In a loop, a position before the loop start was heard in a round before, a
+    /// round back for each loop length it lies before the loop start, as far back as the rounds
+    /// since the transport started or moved go; in the first round, as in the first output latency
+    /// after Play or Locate, nothing was heard before where the transport started (`floor`,
+    /// `started_at`). With the round it was heard in (`laps`, less the rounds gone back).
+    fn heard_at(&self, age: i64) -> (Samples, u32) {
+        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
+        match self.looped {
+            Some(l) if self.rounds > 0 && at < l.start && self.pos >= l.start => {
+                let len = l.len().max(1);
+                let back = l.start.saturating_sub(at).saturating_add(len - 1) / len;
+                let rounds = i64::from(self.rounds);
+                // Further back than the rounds since the transport started or moved: before that,
+                // where nothing was heard of this playback.
+                let first = self.laps.saturating_sub(self.rounds);
+                if back > rounds {
+                    return (self.started_at, first);
+                }
+                let lap = self.laps.saturating_sub(u32::try_from(back).unwrap_or(u32::MAX));
+                let at = at.saturating_add(back.saturating_mul(len)).min(l.end.saturating_sub(1).max(l.start));
+                // Back in the first round: not before where the transport started.
+                if back < rounds { (at, lap) } else { (at.max(self.started_at), lap) }
+            }
+            _ => (at.max(self.floor), self.laps),
+        }
     }
 
     /// Of the rounds not in the take yet, how many lie between the heard position `at` and now.
