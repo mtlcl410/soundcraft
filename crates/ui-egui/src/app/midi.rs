@@ -378,9 +378,11 @@ impl SoundApp {
         use soundcraft_engine::io::MidiTakeEvent;
         // Transport requests made before this command (a Stop sent just before it, read in the
         // same frame) take effect first: otherwise the playback would still seem to run, and the
-        // buffer would start over for a playback that is already stopping.
+        // buffer would start over for a playback that is already stopping. They run as the frame
+        // would run them, with no script's file roots in force (a Stop may place a take, a Record
+        // may write take files).
         if !self.engine.transport_requests.is_empty() {
-            self.handle_transport(0.0);
+            soundcraft_engine::file_access::unconfined(|| self.handle_transport(0.0));
         }
         let confirmed = self.await_retro_stop();
         if self.retro.is_empty() {
