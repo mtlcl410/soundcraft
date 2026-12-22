@@ -168,10 +168,13 @@ fn recorded_sequence(s: &Session, from: &TakeSource<'_>, range: Range, pass: Mid
             round = round.saturating_add(1);
             continue;
         }
-        // Loss and wrap markers belong to the pass regardless of channel or filter.
+        // Loss and wrap markers belong to the pass regardless of channel or filter. The track's
+        // own echo is left out before and in the range alike: kept before it, an echoed press
+        // would hold a note whose echoed release is then left out.
         let channel = e.status & 0x0F;
+        let device = devices.get(usize::from(e.device)).map(String::as_str);
         if e.status != MidiTakeEvent::LOST
-            && (filter[usize::from(e.status >> 4)] || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel))
+            && (filter[usize::from(e.status >> 4)] || !input.accepts(device, channel) || (e.echo && soundcraft_mix::own_echo(own, device, channel)))
         {
             continue;
         }
@@ -198,10 +201,6 @@ fn recorded_sequence(s: &Session, from: &TakeSource<'_>, range: Range, pass: Mid
             continue;
         }
         let (d1, d2) = (e.data1 & 0x7F, e.data2 & 0x7F);
-        let device = devices.get(usize::from(e.device)).map(String::as_str);
-        if e.echo && soundcraft_mix::own_echo(own, device, channel) {
-            continue;
-        }
         let key = (e.device, channel, d1);
         // Like a note start, a controller in the last samples of the range stays where it plays.
         let ctrl = |kind, value| CtrlEvent { tick: at.min(last_start), channel, kind, value };
@@ -435,6 +434,31 @@ mod tests {
         let pitches = |t| sequence(&e, t, range).notes.iter().map(|n| (n.channel, n.pitch)).collect::<Vec<_>>();
         assert_eq!(pitches(keys), [(0, 60), (0, 67)], "its own playback is not recorded over its clips again");
         assert_eq!(pitches(copy), [(2, 64), (0, 67)], "another track records the loop back");
+    }
+
+    #[test]
+    fn an_echo_that_starts_before_the_punch_in_leaves_no_held_note_in_the_take() {
+        // "Keys" plays to SYN on channel 3 and records every device; SYN sends its notes back.
+        // An echoed Note-On before the punch-in (the pre-roll) and its Note-Off after it are both
+        // the track's own playback: the take keeps neither, so no note is held from the punch-in
+        // to the end. Another track's echo held into the range still starts there.
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:3:SYN"})).unwrap();
+        let echo = |at, status, data1, data2| MidiTakeEvent { echo: true, ..ev(at, 1, status, data1, data2) };
+        let events = [
+            echo(40_000, 0x92, 64, 90),   // its own echo, pressed in the pre-roll
+            echo(41_000, 0x90, 67, 90),   // an echo on channel 1, not its playback
+            ev(50_000, 0, 0x90, 60, 100), // played on the keyboard
+            echo(60_000, 0x82, 64, 0),    // its own echo's release, inside the range
+            ev(62_000, 0, 0x80, 60, 0),
+            echo(64_000, 0x80, 67, 0),
+        ];
+        let devices = ["KB".to_string(), "SYN".to_string()];
+        let range = Range::new(48_000, 96_000);
+        add_midi_recording(&mut e, range, &events, &devices, false);
+        let notes = sequence(&e, keys, range).notes.iter().map(|n| (n.channel, n.pitch, n.start)).collect::<Vec<_>>();
+        assert_eq!(notes, [(0, 67, 0), (0, 60, 80)], "its own echo is not recorded as a held note");
     }
 
     #[test]
