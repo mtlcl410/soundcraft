@@ -49,6 +49,8 @@ impl SoundApp {
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
+            pass_moved: false,
+            pass_ended: false,
             recorder_failed: false,
             input_problem: None,
             midi_inputs: None,
@@ -141,12 +143,14 @@ impl SoundApp {
             sim: None,
             record_hint: None,
             quit_requested: false,
+            take_at_quit: false,
             arrange_request: false,
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
             linked_echoes: LinkEchoes::default(),
+            panel_corrections: std::collections::HashSet::new(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
@@ -213,6 +217,7 @@ impl SoundApp {
         // Saved preferences are read as they are: a record offset out of range would place every
         // take that far off, and a punch would wait that long for it.
         self.ui.record_offset = self.ui.record_offset.clamp(-crate::RECORD_OFFSET_LIMIT, crate::RECORD_OFFSET_LIMIT);
+        self.follow_record_offset();
         // A saved state (a hand-edited `ui.json`) can hold more than the menu keeps: keep the newest
         // (the list is newest first) and have the host save the corrected list.
         if self.ui.recent_sessions.len() > crate::dialogs::recent::MAX_RECENT {
@@ -449,6 +454,9 @@ impl SoundApp {
             menus::menu_bar(self, ui);
         }
         // With the Mix window in its own native window, the main window keeps Edit.
+        if !self.ui.mix_separate && self.ui.window != MainWindow::Edit {
+            self.edit_layout.cancel_middle_pan();
+        }
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
@@ -538,8 +546,8 @@ impl SoundApp {
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen
-/// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
-/// line of its own. Shown again every pass it applies. Each announcement is a new node, which
+/// readers to hear (`UiState::announcement`), in either window: the Mix window's status line
+/// (`edit_window::status_line`) isn't one. Shown again every pass it applies. Each announcement is a new node, which
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.

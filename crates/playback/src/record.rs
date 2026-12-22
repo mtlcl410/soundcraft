@@ -23,12 +23,18 @@ pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
 /// `n`-th (2, 3, …) after `first`.
 #[derive(Debug, Clone, Copy)]
 pub struct TakeFiles {
+    /// Only ordinary session takes can create their destination. A missing
+    /// Media Folder may mean a drive was disconnected after arming.
+    pub create_parent: bool,
     /// The most samples (frames × channels, whole frames) a file holds; at least one frame is
     /// written to each file, whatever this says.
     pub samples: u64,
     /// The path of the take's `n`-th file (`n` = 2, 3, …) after `first`. It has to name a file
     /// that doesn't exist yet: one that does stops the take there, as any file it can't make.
     pub part: fn(&Path, usize) -> PathBuf,
+    /// The header of the file at a path, for its rate, channels and frames so far. Its length is the same
+    /// whatever the frames: it is rewritten in place as the file grows.
+    pub header: fn(&Path, u32, u16, u64) -> std::io::Result<Vec<u8>>,
 }
 
 /// Frames each block of a [`LiveTake`] sums up.
@@ -115,8 +121,9 @@ struct Shared {
     first_capture: crate::latency::InstantCell,
     /// The same on the stream clock.
     first_capture_clock: crate::latency::ClockCell,
-    /// Whether the input had reported its latency when the take's first sample was latched.
-    first_capture_timed: AtomicBool,
+    /// The input latency the take's first sample was latched with, in nanoseconds + 1; 0 when
+    /// the input had reported none (see [`Recorder::first_capture_latency`]).
+    first_capture_latency: AtomicU64,
 }
 
 impl Shared {
@@ -132,16 +139,17 @@ impl Shared {
             input_latency: Default::default(),
             first_capture: crate::latency::InstantCell::new(),
             first_capture_clock: Default::default(),
-            first_capture_timed: AtomicBool::new(false),
+            first_capture_latency: AtomicU64::new(0),
         }
     }
 
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
-    /// the input does not share the output's clock), the first time only: `timed` says whether the
-    /// input had reported its latency, which `at` is moved back by. Only the input callback latches.
-    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, timed: bool) {
+    /// the input does not share the output's clock), the first time only, with the input latency
+    /// `at` is moved back by (`None`: the input had reported none). Only the input callback latches.
+    fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, latency: Option<std::time::Duration>) {
         if self.first_capture.get().is_none() {
-            self.first_capture_timed.store(timed, Ordering::Relaxed);
+            let nanos = latency.map_or(0, |l| u64::try_from(l.as_nanos()).unwrap_or(u64::MAX - 1).saturating_add(1));
+            self.first_capture_latency.store(nanos, Ordering::Relaxed);
             if let Some(clock) = clock {
                 self.first_capture_clock.set_if_empty(clock);
             }
@@ -152,13 +160,22 @@ impl Shared {
     fn clear_first_capture(&self) {
         self.first_capture.clear();
         self.first_capture_clock.clear();
-        self.first_capture_timed.store(false, Ordering::Relaxed);
+        self.first_capture_latency.store(0, Ordering::Relaxed);
     }
 
     /// The latched first sample, when it was latched with the input latency known.
     fn first_capture(&self) -> Option<crate::latency::Moment> {
         let at = self.first_capture.get()?;
-        self.first_capture_timed.load(Ordering::Relaxed).then_some(crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+        self.first_capture_latency().map(|_| crate::latency::Moment { at, clock: self.first_capture_clock.get() })
+    }
+
+    /// The input latency the latched first sample was moved back by.
+    fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.first_capture.get()?;
+        match self.first_capture_latency.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(std::time::Duration::from_nanos(n - 1)),
+        }
     }
 
     /// Run the input callback's `work`. After a panic in it, the input is broken and does
@@ -242,7 +259,7 @@ where
                         let into = (index * chunk / frame) as f64 / rate;
                         let back = latency.unwrap_or_default().as_secs_f64();
                         if let Some(at) = crate::latency::shift(called, into - back) {
-                            sh.latch_first_capture(at, captured.map(|c| c + into), latency.is_some());
+                            sh.latch_first_capture(at, captured.map(|c| c + into), latency);
                         }
                         sh.capture(s, &mut owed);
                     } else {
@@ -370,6 +387,13 @@ impl Recorder {
     /// reported its latency (a later report does not tell when that sample was captured).
     pub fn first_capture(&self) -> Option<crate::latency::Moment> {
         self.shared.first_capture()
+    }
+
+    /// The input latency [`Recorder::first_capture`] was moved back by: what the input reported
+    /// when the take's first sample was latched, which a later report, or an input lost since,
+    /// does not change. `None` with no capture moment.
+    pub fn first_capture_latency(&self) -> Option<std::time::Duration> {
+        self.shared.first_capture_latency()
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -500,25 +524,24 @@ struct TakeWriter {
     before: u64,
     /// Frames a file holds at most.
     limit: u64,
-    /// Names the take's next file ([`TakeFiles::part`]).
-    part: fn(&Path, usize) -> PathBuf,
+    files: TakeFiles,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`, its folder made if needed; never one that's there already.
-fn create_take_file(path: &Path) -> Result<File, String> {
-    let file = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| File::create_new(path));
-    file.map_err(|e| format!("{}: {e}", path.display()))
+/// A new take file at `path`; never one that's there already. Its folder is made if missing only
+/// when the take may do so ([`TakeFiles::create_parent`]), for each of its files.
+fn create_take_file(path: &Path, files: &TakeFiles) -> Result<File, String> {
+    let made = if files.create_parent { path.parent().map_or(Ok(()), std::fs::create_dir_all) } else { Ok(()) };
+    made.and_then(|()| File::create_new(path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
-        let file = create_take_file(&path)?;
+        let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
-        let (full, part) = (Vec::new(), files.part);
-        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live };
+        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -556,8 +579,8 @@ impl TakeWriter {
             return;
         }
         let first = self.full.first().unwrap_or(&self.path);
-        let next = (self.part)(first, self.full.len() + 2);
-        match create_take_file(&next) {
+        let next = (self.files.part)(first, self.full.len() + 2);
+        match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.file = file;
                 self.full.push(std::mem::replace(&mut self.path, next));
@@ -587,7 +610,7 @@ impl TakeWriter {
     }
 
     fn write_header(&mut self) {
-        let header = match craft_audio::wav_float_header(self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
+        let header = match (self.files.header)(&self.path, self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
@@ -615,8 +638,24 @@ mod tests {
         first.with_file_name(format!("{}-{n}.wav", first.file_stem().unwrap().to_string_lossy()))
     }
 
+    fn header(_: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other)
+    }
+
     /// Files no take in these tests fills.
-    pub(super) const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part };
+    pub(super) const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn a_managed_take_cannot_recreate_a_disconnected_folder() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-missing-media-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let managed = TakeFiles { create_parent: false, ..ONE_FILE };
+        assert!(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, managed).is_err());
+        assert!(!dir.exists());
+        drop(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn a_full_ring_owes_the_lost_samples_as_silence() {
@@ -637,17 +676,36 @@ mod tests {
     fn a_first_capture_latched_without_the_input_latency_is_not_a_capture_moment() {
         let shared = Shared::new(CaptureRing::new(8));
         let t = std::time::Instant::now();
-        shared.latch_first_capture(t, Some(10.0), false);
-        shared.latch_first_capture(t + std::time::Duration::from_millis(5), Some(10.005), true);
+        let ms = std::time::Duration::from_millis;
+        shared.latch_first_capture(t, Some(10.0), None);
+        shared.latch_first_capture(t + ms(5), Some(10.005), Some(ms(6)));
         assert_eq!(shared.first_capture(), None);
+        assert_eq!(shared.first_capture_latency(), None);
         // The next take, latched with the latency known.
         shared.clear_first_capture();
-        shared.latch_first_capture(t, Some(10.0), true);
-        shared.latch_first_capture(t + std::time::Duration::from_millis(5), Some(10.005), false);
+        shared.latch_first_capture(t, Some(10.0), Some(ms(6)));
+        shared.latch_first_capture(t + ms(5), Some(10.005), None);
         let moment = shared.first_capture().unwrap();
         assert_eq!(moment.clock, Some(10.0));
         let d = moment.at.max(t) - moment.at.min(t);
         assert!(d < std::time::Duration::from_micros(1), "{d:?}");
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+    }
+
+    /// The input latency a take's first sample was latched with stays with it: an input lost
+    /// since (its report cleared) or a later report does not change what timed that sample.
+    #[test]
+    fn a_first_capture_keeps_the_input_latency_it_was_latched_with() {
+        let shared = Shared::new(CaptureRing::new(8));
+        let ms = std::time::Duration::from_millis;
+        shared.input_latency.observe(Some(ms(6)));
+        shared.latch_first_capture(std::time::Instant::now(), None, shared.input_latency.get());
+        shared.input_latency.lose();
+        assert_eq!(shared.input_latency.get(), None);
+        assert_eq!(shared.first_capture_latency(), Some(ms(6)));
+        assert!(shared.first_capture().is_some());
+        shared.clear_first_capture();
+        assert_eq!(shared.first_capture_latency(), None);
     }
 
     #[test]
@@ -806,7 +864,7 @@ mod tests {
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-parts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let files = TakeFiles { samples: 200, part };
+        let files = TakeFiles { samples: 200, ..ONE_FILE };
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
         let vox = TakeWriter::create(TrackId(2), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
         let live = Arc::clone(&gtr.live);
@@ -834,7 +892,7 @@ mod tests {
         assert_eq!(live[0], [(1.0, 382.0), (385.0, 748.0)], "the live take runs on across the files");
 
         // A take that ends just as its file fills makes no empty file after it.
-        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         bass.write(&[0.5; 300], 3);
         assert!(bass.full.is_empty() && !part(&bass.path, 2).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -846,7 +904,7 @@ mod tests {
     fn a_take_whose_next_file_cannot_be_made_stops_there() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-part-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         std::fs::write(dir.join("Vox_01-2.wav"), b"someone else's").unwrap();
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);
@@ -862,6 +920,44 @@ mod tests {
         assert_eq!(decode(&dir.join("Vox_01.wav")), [vec![0.25; 100]]);
         assert_eq!(std::fs::read(dir.join("Vox_01-2.wav")).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `n`-th file of a take, in a `parts` folder beside the first file's, so that folder can
+    /// go away while the first file stays open (which some systems don't allow for its own).
+    fn part_beside(first: &Path, n: usize) -> PathBuf {
+        let parts = first.parent().unwrap().with_file_name("parts");
+        parts.join(part(first, n).file_name().unwrap())
+    }
+
+    /// A folder that goes away between a take's files: an ordinary session take makes it again
+    /// for its next file, a Media Folder take never does and stops with the error instead.
+    #[test]
+    fn only_a_session_take_makes_its_folder_again_for_its_next_file() {
+        let root = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{}", std::process::id()));
+        for create_parent in [true, false] {
+            let _ = std::fs::remove_dir_all(&root);
+            let (first, parts) = (root.join("take").join("Vox_01.wav"), root.join("parts"));
+            std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&parts).unwrap();
+            let files = TakeFiles { create_parent, samples: 100, part: part_beside, header };
+            let mut take = TakeWriter::create(TrackId(1), vec![0], first.clone(), 48_000, files).unwrap();
+            take.write(&[0.25; 100], 1);
+            std::fs::remove_dir(&parts).unwrap();
+            take.write(&[0.5; 50], 1);
+            take.write_header();
+            let next = part_beside(&first, 2);
+            assert_eq!(decode(&first), [vec![0.25; 100]], "the full first file is kept either way");
+            if create_parent {
+                assert!(take.error.is_none(), "{:?}", take.error);
+                assert_eq!((take.full.as_slice(), &take.path), ([first.clone()].as_slice(), &next));
+                assert_eq!(decode(&next), [vec![0.5; 50]]);
+            } else {
+                assert!(take.error.as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "{:?}", take.error);
+                assert!(!parts.exists(), "a missing Media Folder is never made again");
+            }
+            drop(take);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

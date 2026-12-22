@@ -187,6 +187,12 @@ pub struct UiState {
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
+    #[serde(skip)]
+    pub focus_step_grid: bool,
+    /// The MIDI Editor was asked for while it may be a tab behind another panel: brought to the front on the next layout sync.
+    #[serde(skip)]
+    pub reveal_midi_editor: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -247,6 +253,13 @@ impl UiState {
         self.announcement.clone_from(&self.status);
         self.announcements += 1;
     }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -296,6 +309,8 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            focus_step_grid: false,
+            reveal_midi_editor: false,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
@@ -516,6 +531,11 @@ pub struct SoundApp {
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
+    /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
+    /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
+    pass_moved: bool,
+    /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
+    pass_ended: bool,
     recorder_failed: bool,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
@@ -528,9 +548,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// The MIDI input each record-enabled track had when the current pass started: the pass
-    /// records from it even if the track is switched to another device meanwhile.
-    midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// Per-track routes and the recording filter captured when this pass started.
+    midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// What was played outside record passes, for Retrospective Record (see `app::midi`).
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
@@ -538,6 +557,7 @@ pub struct SoundApp {
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
+    /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
@@ -693,6 +713,9 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
+    /// autosave also when its tail ends, and the take is placed, before the window closes.
+    take_at_quit: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
@@ -705,6 +728,8 @@ pub struct SoundApp {
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// Source controls updated by the panel since the last editor poll.
+    panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,

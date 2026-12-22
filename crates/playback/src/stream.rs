@@ -77,7 +77,7 @@ where
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            guard.output_latency.observe(super::OutputLatency::report_of(host, crate::latency::output_report(info)));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)));
             // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
             // callback is not timed, so no heard moment is stamped and takes are placed by the
             // record offset alone.

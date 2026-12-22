@@ -67,18 +67,17 @@ fn records_midi_on(t: &soundcraft_model::Track) -> bool {
     t.mixer.record_arm && !t.inactive && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
 }
 
-/// The MIDI kinds Setup › MIDI › Input Filter keeps out of recordings.
-fn midi_filtered(s: &Session, status: u8) -> bool {
-    let kind = match status & 0xF0 {
-        0x80 | 0x90 => "notes",
-        0xA0 => "poly_aftertouch",
-        0xB0 => "cc",
-        0xC0 => "program",
-        0xD0 => "mono_aftertouch",
-        0xE0 => "pitch_bend",
-        _ => return true,
-    };
-    !s.edit.flags.is_empty() && s.edit.flag(&format!("midi.filter.{kind}"))
+/// Capture the recording filter once per pass, indexed by the high nibble of a MIDI status.
+fn midi_filter(s: &Session) -> [bool; 16] {
+    std::array::from_fn(|kind| match kind {
+        0x8 | 0x9 => s.edit.flag("midi.filter.notes"),
+        0xA => s.edit.flag("midi.filter.poly_aftertouch"),
+        0xB => s.edit.flag("midi.filter.cc"),
+        0xC => s.edit.flag("midi.filter.program"),
+        0xD => s.edit.flag("midi.filter.mono_aftertouch"),
+        0xE => s.edit.flag("midi.filter.pitch_bend"),
+        _ => true,
+    })
 }
 
 /// Whether a [`MidiTakeEvent::LOST`] entry for `lost` covers `device`.
@@ -93,7 +92,15 @@ fn lost_covers(lost: u8, device: u8) -> bool {
 /// goes round ([`MidiTakeEvent::WRAP`]) is two notes: to the end of the loop, and from its start;
 /// that holds for a key still down when the pass stops too ([`MidiPass::Loop`]). In a pass that
 /// did not loop ([`MidiPass::Linear`]) nothing is read as the loop going round.
-fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: MidiPass, events: &[MidiTakeEvent], devices: &[String]) -> Sequence {
+fn recorded_sequence(
+    s: &Session,
+    filter: &[bool; 16],
+    input: &MidiInput<'_>,
+    range: Range,
+    pass: MidiPass,
+    events: &[MidiTakeEvent],
+    devices: &[String],
+) -> Sequence {
     let sr = s.sample_rate;
     let base = s.tempo.samples_to_ticks(range.start, sr);
     let tick = |at: Samples| s.tempo.samples_to_ticks(at, sr).saturating_sub(base).max(0);
@@ -153,12 +160,19 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
             round = round.saturating_add(1);
             continue;
         }
+        // Loss and wrap markers belong to the pass regardless of channel or filter.
+        let channel = e.status & 0x0F;
+        if e.status != MidiTakeEvent::LOST
+            && (filter[usize::from(e.status >> 4)] || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel))
+        {
+            continue;
+        }
         if e.at < range.start {
             // Before the range (the pre-roll, or before the punch-in): a key pressed there and
             // still down when the range starts is recorded from the start of the range, "the
             // start of the note is quantized to the punch-in point" (Reference Guide p.822).
             // An entry there that ends a note pressed in the range is a late callback, as below.
-            if round > 0 || held_into_range(s, input, devices, e, &mut down, range.start) {
+            if round > 0 || held_into_range(e, &mut down, range.start) {
                 continue;
             }
         }
@@ -175,10 +189,7 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
             }
             continue;
         }
-        let (channel, d1, d2) = (e.status & 0x0F, e.data1 & 0x7F, e.data2 & 0x7F);
-        if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
-            continue;
-        }
+        let (d1, d2) = (e.data1 & 0x7F, e.data2 & 0x7F);
         let key = (e.device, channel, d1);
         // Like a note start, a controller in the last samples of the range stays where it plays.
         let ctrl = |kind, value| CtrlEvent { tick: at.min(last_start), channel, kind, value };
@@ -225,22 +236,12 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
 /// first tick; one released before it, or whose device lost input, leaves nothing. Returns
 /// false when `e` is left to the range: a lost-input entry (for the keys pressed in the range),
 /// or an entry for a key pressed in the range, stamped early by a late audio callback.
-fn held_into_range(
-    s: &Session,
-    input: &MidiInput<'_>,
-    devices: &[String],
-    e: &MidiTakeEvent,
-    down: &mut HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>,
-    start: Samples,
-) -> bool {
+fn held_into_range(e: &MidiTakeEvent, down: &mut HashMap<(u8, u8, u8), (i64, u8, u32, Samples)>, start: Samples) -> bool {
     if e.status == MidiTakeEvent::LOST {
         down.retain(|k, open| open.3 >= start || !lost_covers(e.device, k.0));
         return false;
     }
     let channel = e.status & 0x0F;
-    if midi_filtered(s, e.status) || !input.accepts(devices.get(usize::from(e.device)).map(String::as_str), channel) {
-        return true;
-    }
     let key = (e.device, channel, e.data1 & 0x7F);
     let note = matches!(e.status & 0xF0, 0x80 | 0x90);
     if note && down.get(&key).is_some_and(|open| open.3 >= start) {
@@ -272,16 +273,52 @@ pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent]
     add_midi_recording_from(e, range, MidiPass::Linear, events, devices, &inputs, same_pass)
 }
 
+/// Input and message kinds selected for a track at the start of a MIDI record pass.
+#[derive(Clone, Debug)]
+pub struct MidiRecordInput {
+    track: TrackId,
+    route: Route,
+    filter: [bool; 16],
+}
+
+/// The MIDI Input Filter in effect, as a capture keeps it from when it starts
+/// ([`midi_record_filter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiRecordFilter([bool; 16]);
+
+/// The MIDI Input Filter in effect now: what a capture that starts now keeps out.
+pub fn midi_record_filter(e: &Engine) -> MidiRecordFilter {
+    MidiRecordFilter(midi_filter(e.session()))
+}
+
+impl MidiRecordInput {
+    /// `track`'s MIDI input as it is now, keeping out what `filter` (kept from when the capture
+    /// started) does. `None` for a track that is not there.
+    pub fn of_track(e: &Engine, track: TrackId, filter: MidiRecordFilter) -> Option<Self> {
+        e.session().track(track).map(|t| Self { track, route: t.mixer.input.clone(), filter: filter.0 })
+    }
+
+    /// The track that takes this input.
+    pub fn track(&self) -> TrackId {
+        self.track
+    }
+}
+
 /// The MIDI inputs of the record-enabled MIDI and instrument tracks, to keep from the start of a
 /// record pass and hand to [`add_midi_recording_from`] at its end.
-pub fn midi_record_inputs(e: &Engine) -> Vec<(TrackId, Route)> {
-    e.session().tracks.iter().filter(|t| records_midi_on(t)).map(|t| (t.id, t.mixer.input.clone())).collect()
+///
+/// Rust callers that stored or unpacked `(TrackId, Route)` pairs should keep the returned
+/// `Vec<MidiRecordInput>` intact and pass it by slice. The pairs alone cannot recover the filter
+/// in effect at pass start. The `setup.midi_input_filter` command still accepts `filter` and `allow`.
+pub fn midi_record_inputs(e: &Engine) -> Vec<MidiRecordInput> {
+    let filter = midi_filter(e.session());
+    e.session().tracks.iter().filter(|t| records_midi_on(t)).map(|t| MidiRecordInput { track: t.id, route: t.mixer.input.clone(), filter }).collect()
 }
 
 /// [`add_midi_recording`] for the tracks that were in record when the pass started, with the MIDI
 /// inputs they had then (`inputs`, from [`midi_record_inputs`]), and for a pass that went over
 /// `range` as `pass` says. What a pass records is settled when it starts: a track listed takes
-/// the events of that input for the whole pass, so changing its device or channel while recording
+/// the events of that input for the whole pass, so changing the filter, device or channel while recording
 /// does not throw away what it already recorded, and neither does taking it out of record. A
 /// track that is not listed gets nothing, also when it was record-enabled during the pass: it
 /// would get what was played before that, and the caller that waits for the end of the take
@@ -292,7 +329,7 @@ pub fn add_midi_recording_from(
     pass: MidiPass,
     events: &[MidiTakeEvent],
     devices: &[String],
-    inputs: &[(TrackId, Route)],
+    inputs: &[MidiRecordInput],
     same_pass: bool,
 ) -> MidiTake {
     add_midi_take(e, range, range.end, pass, events, devices, inputs, same_pass)
@@ -309,7 +346,7 @@ fn add_midi_take(
     pass: MidiPass,
     events: &[MidiTakeEvent],
     devices: &[String],
-    inputs: &[(TrackId, Route)],
+    inputs: &[MidiRecordInput],
     same_pass: bool,
 ) -> MidiTake {
     let before = e.session_arc();
@@ -326,8 +363,8 @@ fn add_midi_take(
         s.tracks
             .iter()
             .filter_map(|t| {
-                let (_, route) = inputs.iter().find(|(id, _)| *id == t.id)?;
-                Some((t.id, t.name.clone(), midi_take_sequence(s, &MidiInput::of(route), read, pass, events, devices)))
+                let input = inputs.iter().find(|i| i.track == t.id)?;
+                Some((t.id, t.name.clone(), recorded_sequence(s, &input.filter, &MidiInput::of(&input.route), read, pass, events, devices)))
             })
             .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
             .collect()
@@ -349,13 +386,13 @@ pub const MAX_RETRO_EVENTS: usize = 16_384;
 
 /// Event › Retrospective Record from MIDI played outside a record pass: `events` (timeline
 /// positions in the order played, read in a line) become a clip over `range` on each track of
-/// `inputs` whose input took any of them, as a take of a pass over `range` would, in one undo
-/// step. A key let go after the end of `range` (held over the end of a loop, whose release the
+/// `inputs` whose input took any of them (less what the MIDI Input Filter each carries keeps
+/// out), as a take of a pass over `range` would, in one undo step. A key let go after the end of `range` (held over the end of a loop, whose release the
 /// caller moved on by the rounds it was held over) is one note that runs past the end of the clip,
 /// as long as it was held. Only the last [`MAX_RETRO_EVENTS`] events count. A key still down at
 /// the end (let go after Stop, which is not seen) is the shortest note. The notes as played are
 /// kept for Restore Performance, and Input Quantize applies when it is on.
-pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[(TrackId, Route)]) -> MidiTake {
+pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[MidiRecordInput]) -> MidiTake {
     let before = e.session_arc();
     // The cap first: the releases added below must not push out what was played.
     let mut events = events[events.len().saturating_sub(MAX_RETRO_EVENTS)..].to_vec();
@@ -420,6 +457,17 @@ mod tests {
         e.execute("track.input", &json!({"tracks": [id], "input": input})).unwrap();
         e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
         TrackId(id)
+    }
+
+    fn midi_take_sequence(
+        s: &Session,
+        input: &MidiInput<'_>,
+        range: Range,
+        pass: MidiPass,
+        events: &[MidiTakeEvent],
+        devices: &[String],
+    ) -> Sequence {
+        recorded_sequence(s, &midi_filter(s), input, range, pass, events, devices)
     }
 
     fn ev(at: Samples, device: u8, status: u8, data1: u8, data2: u8) -> MidiTakeEvent {
@@ -799,6 +847,31 @@ mod tests {
         e.execute("mix.record_arm", &json!({"tracks": [t.0], "value": true})).unwrap();
         assert!(add_midi_recording_from(&mut e, range, MidiPass::Linear, &events, &[], &[], false).clips.is_empty());
         assert!(e.session().track(t).unwrap().clips().is_empty());
+    }
+
+    #[test]
+    fn a_midi_take_keeps_its_starting_filter_until_the_next_pass() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let range = Range::new(12_000, 48_000);
+        let events = [
+            ev(0, 0, 0x90, 60, 100), // held through the punch
+            ev(18_000, 0, 0x80, 60, 0),
+            ev(24_000, 0, 0x90, 62, 100),
+            ev(36_000, 0, 0x80, 62, 0),
+        ];
+        let inputs = midi_record_inputs(&e);
+        e.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": ["notes"]})).unwrap();
+        let first = add_midi_recording_from(&mut e, range, MidiPass::Linear, &events, &[], &inputs, false);
+        assert_eq!(first.clips.len(), 1);
+        assert_eq!(sequence(&e, t, range).notes.iter().map(|n| (n.pitch, n.start)).collect::<Vec<_>>(), [(60, 0), (62, 480)]);
+
+        e.run("edit.undo").unwrap();
+        assert!(e.session().edit.flag("midi.filter.notes"), "undoing Record keeps the new filter");
+        let next = midi_record_inputs(&e);
+        e.execute("setup.midi_input_filter", &json!({"allow": ["notes"]})).unwrap();
+        assert!(add_midi_recording_from(&mut e, range, MidiPass::Linear, &events, &[], &next, false).clips.is_empty());
+        assert_eq!(add_midi_recording(&mut e, range, &events, &[], false).clips.len(), 1);
     }
 
     #[test]

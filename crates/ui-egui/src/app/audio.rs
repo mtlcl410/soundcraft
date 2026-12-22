@@ -44,10 +44,9 @@ impl SoundApp {
     /// input opens on the next record or monitor. See [`Player::with_input`].
     pub fn open_audio_devices(
         session: std::sync::Arc<soundcraft_model::Session>,
-        gens: &soundcraft_playback::StateGenerations,
         audio: &soundcraft_playback::AudioConfig,
     ) -> (Player, Option<soundcraft_playback::record::Recorder>) {
-        Player::with_input(session, gens, audio)
+        Player::with_input(session, audio)
     }
 
     /// Close the open audio devices and open those of `ui.audio`, input first (see
@@ -58,7 +57,7 @@ impl SoundApp {
         self.player = None;
         self.recorder = None;
         self.recorder_failed = false;
-        let (player, input) = Self::open_audio_devices(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio);
+        let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
         let opened = input.is_some();
         self.recorder = input;
