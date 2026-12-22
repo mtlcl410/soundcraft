@@ -122,9 +122,9 @@ not seen). It holds up to 16,384 messages, dropping the oldest (Retrospective Re
 some of what was played was lost, also when it makes no clip). A record pass empties it. Used while
 the transport plays, Retrospective Record makes the clip up to the playhead and starts over from
 there, so using it again adds only what was played since (it clears nothing: each note goes into
-the clip it was played in, round a loop the one the first made, also when that clip was trimmed,
-moved or cut since, and a note played where there is no clip gets a new clip over that free
-stretch; each one is its own **Undo** step); used after Stop, it empties it, so a
+whatever MIDI clip is where it was played, round a loop usually the one the first made, also when
+that clip was trimmed or cut since, else into a new clip over that free stretch; each one is its
+own **Undo** step); used after Stop, it empties it, so a
 second one adds nothing. If the audio engine does not confirm the Stop in time, the status line
 says that the last notes played may be missing. Punching out while the transport plays on starts it
 over from there. Opening or starting another session lets it go. The MIDI Input Filter keeps out of the clip what a
