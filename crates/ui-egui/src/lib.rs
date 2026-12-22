@@ -185,6 +185,12 @@ pub struct UiState {
     pub show_metadata: bool,
     pub show_event_list: bool,
     pub show_midi_keyboard: bool,
+    /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
+    #[serde(skip)]
+    pub focus_step_grid: bool,
+    /// The MIDI Editor was asked for while it may be a tab behind another panel: brought to the front on the next layout sync.
+    #[serde(skip)]
+    pub reveal_midi_editor: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -243,6 +249,13 @@ impl UiState {
         self.announcement.clone_from(&self.status);
         self.announcements += 1;
     }
+
+    /// Puts `message` on the status line and has screen readers hear it ([`Self::announce_status`]);
+    /// the same message again is heard again.
+    pub fn say(&mut self, message: String) {
+        self.status = message;
+        self.announce_status();
+    }
 }
 
 impl Default for UiState {
@@ -292,6 +305,8 @@ impl Default for UiState {
             show_metadata: false,
             show_event_list: false,
             show_midi_keyboard: false,
+            focus_step_grid: false,
+            reveal_midi_editor: false,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
@@ -520,15 +535,16 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// The MIDI input and output each record-enabled track had when the current pass started:
-    /// the pass records from that input even if the track is switched to another device
-    /// meanwhile, and leaves out the echoes of that output.
+    /// The MIDI input and output each record-enabled track had, and the recording filter, when
+    /// the current pass started: the pass records from that input with that filter even if the
+    /// track is switched to another device meanwhile, and leaves out the echoes of that output.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
+    /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
     pub audio_health_report: Option<Result<Value, String>>,
@@ -694,6 +710,8 @@ pub struct SoundApp {
     editor_states: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
+    /// Source controls updated by the panel since the last editor poll.
+    panel_corrections: std::collections::HashSet<(TrackId, usize, String)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
