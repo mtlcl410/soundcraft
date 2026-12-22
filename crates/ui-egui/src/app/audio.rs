@@ -219,8 +219,9 @@ pub(super) fn age_meters(snap: &mut soundcraft_playback::MeterSnapshot, fresh: b
 /// Open the input into `slot` with `open`, unless it is open already or failed since the devices
 /// were last reopened (`failed`): the input just opened, `Ok(None)` when nothing was tried, or why it
 /// failed. A loss noted earlier (`lost`, kept when another session dropped that input) is over only
-/// when `back` says the input that opened is the one chosen: a missing device opens the default
-/// instead, and that must not quietly record from another input.
+/// when `back` says the input that opened is the one chosen. A missing device opens the default
+/// instead: while a loss stands, that one is closed again and not tried until the devices reopen,
+/// so nothing records or monitors from another input.
 fn open_input<'a, R>(
     slot: &'a mut Option<R>,
     failed: &mut bool,
@@ -235,6 +236,9 @@ fn open_input<'a, R>(
         Ok(r) => {
             if back(&r) {
                 *lost = None;
+            } else if lost.is_some() {
+                *failed = true;
+                return Ok(None);
             }
             Ok(Some(slot.insert(r)))
         }
@@ -397,12 +401,17 @@ mod open_input_tests {
     }
 
     /// The chosen input is still missing and the default one opened in its place: the loss stays,
-    /// so an audio pass is still refused instead of recording from another input.
+    /// so an audio pass is still refused, and the other input is not kept open (it would be heard
+    /// through input monitoring and never give way to the chosen one).
     #[test]
     fn a_default_input_opened_in_place_of_the_lost_one_keeps_the_loss() {
         let (mut slot, mut failed, mut lost) = (None::<&str>, false, Some("“Mic” is unavailable".to_string()));
+        assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || Ok("Built-in Microphone"), |r| *r == "Mic"), Ok(None));
+        assert!(lost.is_some() && slot.is_none(), "nothing records or monitors from the other input");
+        assert!(failed, "not tried again until the devices reopen");
+        // With no loss noted, a default opened in place of a missing device is used as before.
+        let (mut slot, mut failed, mut lost) = (None::<&str>, false, None);
         assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || Ok("Built-in Microphone"), |r| *r == "Mic"), Ok(Some(&"Built-in Microphone")));
-        assert!(lost.is_some());
     }
 }
 
