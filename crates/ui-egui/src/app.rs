@@ -50,6 +50,7 @@ impl SoundApp {
             punch: None,
             pass_moved: false,
             pass_ended: false,
+            play_end: None,
             recorder_failed: false,
             input_problem: None,
             midi_inputs: None,
@@ -170,6 +171,8 @@ impl SoundApp {
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
             synthetic_applied_batches: 0,
+            #[cfg(test)]
+            take_finished_at_speed: None,
         }
     }
 
