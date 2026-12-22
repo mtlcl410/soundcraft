@@ -394,7 +394,8 @@ fn quantize_opts(s: &Session) -> QuantizeOptions {
 /// past it, for a key let go after it) starts on its last tick, where it still plays; and Input
 /// Quantize, when on, quantizes the notes to the session's grid (the range starts where the
 /// playback did, which may be between grid lines). A note the grid would move out of the range
-/// stays where it was played. Returns the notes as played, for Restore Performance.
+/// stays where it was played. Returns the notes as played, for Restore Performance, in the same
+/// order as the notes left in `sequence` (neither is sorted).
 pub(crate) fn retro_sequence(s: &Session, range: Range, sequence: &mut soundcraft_midi::Sequence) -> soundcraft_midi::Sequence {
     let sr = s.sample_rate;
     let base = s.tempo.samples_to_ticks(range.start, sr);
@@ -412,7 +413,6 @@ pub(crate) fn retro_sequence(s: &Session, range: Range, sequence: &mut soundcraf
                 *n = *played;
             }
         }
-        sequence.sort();
     }
     performance
 }

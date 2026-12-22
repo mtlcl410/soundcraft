@@ -50,11 +50,9 @@ pub(crate) struct RetroBuffer {
     /// Marks of the loop going round among `events`: they are not messages, and do not count
     /// towards the cap or as lost.
     wraps: usize,
-    /// The clips Retrospective Record made from this playback before the buffer started over
-    /// ([`Self::restart`]): the next one adds to the one on its track that holds its range, and
-    /// what this buffer holds of before the restart point goes at that point.
-    made: Vec<(soundcraft_model::ClipId, Range)>,
-    /// The buffer started over after a Retrospective Record while the playback ran.
+    /// The buffer started over after a Retrospective Record while the playback ran: the next one
+    /// adds to what is on the tracks and clears nothing, and (outside a loop) what this buffer
+    /// holds of before the restart point goes at that point.
     restarted: bool,
 }
 
@@ -67,18 +65,14 @@ impl RetroBuffer {
         self.looped = looped;
     }
 
-    /// Retrospective Record made `clips` while the playback runs: the buffer starts over at the
-    /// playhead `at`, still filled by the audio engine as before, round the same loop, keeping out
-    /// what `filter` (in effect now) does. The next one adds to those clips where its range lies
-    /// within one (round a loop, the same loop).
-    fn restart(&mut self, at: Samples, filter: MidiRecordFilter, clips: &[(soundcraft_model::ClipId, Range)]) {
+    /// Retrospective Record made a clip while the playback runs: the buffer starts over at `at`,
+    /// still filled by the audio engine as before, round the same loop, keeping out what `filter`
+    /// (in effect now) does. The next one adds to what is on the tracks and clears nothing.
+    fn restart(&mut self, at: Samples, filter: MidiRecordFilter) {
         let (engine, looped) = (self.engine, self.looped);
-        let mut made = std::mem::take(&mut self.made);
-        made.extend_from_slice(clips);
         self.begin(at, looped);
         self.engine = engine;
         self.filter = Some(filter);
-        self.made = made;
         self.restarted = true;
     }
 
@@ -164,7 +158,6 @@ impl RetroBuffer {
         self.stop_seen = false;
         self.filter = None;
         self.wraps = 0;
-        self.made.clear();
         self.restarted = false;
     }
 
@@ -458,22 +451,7 @@ impl SoundApp {
             .unwrap_or_default();
         // A key pressed again while held over a loop end gets a release: past the cap, the oldest go.
         let lost = self.retro.lost.saturating_add(played.len().saturating_sub(soundcraft_engine::io::MAX_RETRO_EVENTS) as u64);
-        // The clips made earlier in this playback that are still those clips: MIDI clips with their
-        // notes as played kept (an Undo may have let a clip drawn since take the number of one).
-        // They may have been trimmed, moved or cut since.
-        let made: Vec<soundcraft_model::ClipId> = {
-            let s = self.engine.session();
-            self.retro
-                .made
-                .iter()
-                .map(|(cid, _)| *cid)
-                .filter(|cid| {
-                    s.midi_originals.contains_key(&cid.0)
-                        && s.find_clip(*cid).is_some_and(|(_, c)| matches!(c.content, soundcraft_model::ClipContent::Midi { .. }))
-                })
-                .collect()
-        };
-        let take = soundcraft_engine::io::add_retro_recording(&mut self.engine, range, &events, &devices, &inputs, &made);
+        let take = soundcraft_engine::io::add_retro_recording(&mut self.engine, range, &events, &devices, &inputs, self.retro.restarted);
         let notes = take.notes;
         if take.clips.is_empty() {
             self.ui.status = if lost > 0 {
@@ -488,16 +466,10 @@ impl SoundApp {
             match self.retro.pass {
                 Some((_, None)) if !self.retro.stop_seen => {
                     let now = soundcraft_engine::io::midi_record_filter(&self.engine);
-                    let s = self.engine.session();
-                    let made: Vec<(soundcraft_model::ClipId, Range)> = take
-                        .clips
-                        .iter()
-                        .filter_map(|cid| s.find_clip(*cid).map(|(_, c)| (*cid, Range::new(c.start, c.start.saturating_add(c.length)))))
-                        .collect();
                     // Outside a loop the next clip starts where this one ends (past the playhead
                     // when something was heard after it), so it never reaches into this one.
                     let at = if looped.is_some() { stop } else { range.end };
-                    self.retro.restart(at, now, &made);
+                    self.retro.restart(at, now);
                 }
                 _ => self.retro.clear(),
             }
