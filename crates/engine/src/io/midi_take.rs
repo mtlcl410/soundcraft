@@ -51,7 +51,8 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, one per track that received something; for [`add_retro_recording`] with
+    /// `add`, every clip that received something, new or there before (see `added`).
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
@@ -573,8 +574,8 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
         played.sort();
         match h {
             Home::Clip(cid) => {
-                added += 1;
                 let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { continue };
+                added += 1;
                 let earlier = sequence.clone();
                 sequence.notes.extend(add.notes);
                 sequence.ctrls.extend(add.ctrls);
