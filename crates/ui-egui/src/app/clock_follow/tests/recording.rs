@@ -12,6 +12,47 @@ fn stop_on_clock_loss_commits_the_audio_and_midi_take() {
     record_through_loss("stop");
 }
 
+#[test]
+fn a_position_from_a_stopped_master_does_not_end_a_local_take() {
+    let mut app = SoundApp::new(Default::default(), None, crate::Services::default());
+    let audio = armed(&mut app, "audio");
+    let (recorder, mut capture) = Recorder::simulated_input();
+    app.recorder = Some(recorder);
+    app.midi_inputs = Some(MidiInputs::with_port_names(vec![], vec!["DIN".into()]));
+    app.run("setup.midi_clock_follow", json!({"input":"DIN","enabled":true,"loss_policy":"coast"})).unwrap();
+    let feed = app.midi_inputs.as_ref().unwrap().feed().clone();
+    let src = feed.ports().assign("DIN");
+    app.service_clock_follow();
+    // The master is not running: Record is pressed here.
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.);
+    assert!(app.is_playing() && app.engine.transport.recording, "{}", app.ui.status);
+    let start = app.take_plan.as_ref().unwrap().start;
+    capture(&[0.25; 12000]);
+    app.handle_transport(0.25);
+    let before = app.position();
+    // Moving the master's position sends a Song Position Pointer (bar 5 of 4/4: 64 sixteenths).
+    feed.set_clock(300_000);
+    feed.receive(src, &[0xf2, 64, 0]);
+    app.service_clock_follow();
+    app.handle_transport(0.);
+    assert!(app.is_playing() && app.engine.transport.recording, "a position message ended the take");
+    assert_eq!(app.position(), before, "a position message moved the take");
+    capture(&[-0.5; 12000]);
+    app.handle_transport(0.25);
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.);
+    assert!(!app.is_playing() && !app.engine.transport.recording);
+    let s = app.engine.session();
+    let clips = s.track(audio).unwrap().clips();
+    assert_eq!(
+        (clips.len(), clips[0].start, clips[0].range().len()),
+        (1, start, 24_000),
+        "what was played after the position message was not recorded"
+    );
+    std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
+}
+
 fn armed(app: &mut SoundApp, kind: &str) -> TrackId {
     let id = app.run("track.new", json!({"kind":kind,"format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap();
     app.run("mix.record_arm", json!({"tracks":[id],"value":true})).unwrap();

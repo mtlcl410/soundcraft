@@ -280,6 +280,13 @@ impl SoundApp {
             self.clock_follow.grid_dirty = false;
         }
         for event in events.drain(..) {
+            // A position from a master that is not running cues the next start; while a take
+            // records here it would stop the transport and leave what is played next unrecorded.
+            // The take keeps running; the master's next Start or Continue acts as it does in a take.
+            if self.engine.transport.recording && matches!(event, Action::Locate(_)) {
+                log::info!("MIDI clock: a position message while recording is ignored; the take keeps running");
+                continue;
+            }
             self.clock_follow.pending_cue = None;
             self.clock_follow.armed_cue = None;
             self.clock_follow.waiting_start = None;
