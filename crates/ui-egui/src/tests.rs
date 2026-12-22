@@ -2305,6 +2305,88 @@ fn a_latch_locate_back_keeps_the_fader_and_send_rides_flat() {
     }
 }
 
+/// Touch or Latch on a fader or a send, grabbed and held at `held` from about 3 s: plays `frames`
+/// frames held, then locates back to 2 s right after that writing frame, so the playhead leaves
+/// where the last point went. Returns the app, the lane before the pass, its level then, where the
+/// lane started and where the playhead left.
+fn ride_then_locate(mode: &str, send: bool, frames: usize) -> (SoundApp, Option<soundcraft_model::AutomationLane>, f32, i64, i64) {
+    use soundcraft_model::AutoParam;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    let param = if send { AutoParam::SendLevel(0) } else { AutoParam::Volume };
+    let tr = app.engine.session().track(lead).unwrap();
+    let old = tr.lane(&param).cloned();
+    let level = if send { tr.mixer.sends[0].as_ref().unwrap().level_db } else { tr.mixer.volume_db };
+    app.run("mix.automation_mode", json!({"tracks": ["Lead"], "mode": mode})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    app.pointer_down = true;
+    if send {
+        app.gesture = Some(super::Gesture::SendFader { track: lead, slot: 0 });
+        app.engine.execute_merged("mix.send_level", &json!({"track": lead.0, "slot": 0, "db": -30.0}), &format!("send:{}:0", lead.0)).unwrap();
+    } else {
+        grab_fader(&mut app, lead, -30.0);
+    }
+    play_frames(&mut app, 1);
+    let started = app.engine.transport.position;
+    play_frames(&mut app, frames - 1);
+    let left = app.engine.transport.position;
+    assert_eq!(app.last_write_at, left, "the frame before the locate wrote at the playhead");
+    app.run("transport.locate", json!({"at": sec * 2})).unwrap();
+    play_frames(&mut app, 4); // still held, to 2.2 s
+    let_go(&mut app);
+    stop_pass(&mut app);
+    (app, old, level, started, left)
+}
+
+fn lead_value(app: &SoundApp, send: bool, at: i64) -> f32 {
+    use soundcraft_model::AutoParam;
+    let param = if send { AutoParam::SendLevel(0) } else { AutoParam::Volume };
+    app.engine.session().track_by_name("Lead").unwrap().lane(&param).unwrap().value_at(at, 0.0)
+}
+
+/// A locate right after a writing frame: the ride holds its value up to the sample before the
+/// playhead leaves, and the curve from before the pass comes back from there, so the last frame
+/// of the ride steps back instead of sloping. Touch and Latch, on a fader and on a send.
+#[test]
+fn a_locate_right_after_a_write_holds_the_ride_up_to_where_the_playhead_leaves() {
+    for mode in ["touch", "latch"] {
+        for send in [false, true] {
+            let what = format!("{mode} on the {}", if send { "send" } else { "fader" });
+            let (app, old, level, _, left) = ride_then_locate(mode, send, 10);
+            let frame = i64::from(app.engine.session().sample_rate.hz()) / 20;
+            for at in [left - frame, left - frame / 2, left - 1] {
+                let v = lead_value(&app, send, at);
+                assert!((v - -30.0).abs() < 1e-3, "{what}: the ride reads {v} at {at}, {} before the playhead left", left - at);
+            }
+            let back = old.as_ref().map_or(level, |l| l.value_at(left, level));
+            let v = lead_value(&app, send, left);
+            assert!((v - back).abs() < 1e-3, "{what}: where the playhead left, the old curve's {back} plays ({v})");
+        }
+    }
+}
+
+/// A locate right after the write that started a lane: the point just before it pins the old
+/// curve, so the locate leaves it alone and the lane keeps the curve it had there.
+#[test]
+fn a_locate_right_after_the_first_write_keeps_the_old_curve() {
+    for mode in ["touch", "latch"] {
+        for send in [false, true] {
+            let what = format!("{mode} on the {}", if send { "send" } else { "fader" });
+            let (app, old, level, started, left) = ride_then_locate(mode, send, 1);
+            assert_eq!(started, left, "{what}: the lane started on the frame before the locate");
+            let sec = i64::from(app.engine.session().sample_rate.hz());
+            for at in [left - sec / 2, left - sec / 20, left - 1, left] {
+                let want = old.as_ref().map_or(level, |l| l.value_at(at, level));
+                let v = lead_value(&app, send, at);
+                assert!((v - want).abs() < 1e-3, "{what}: {at} reads {v} instead of the old curve's {want}");
+            }
+        }
+    }
+}
+
 /// Play Edit while playing starts over like a locate: a Touch glide still running is cut where the
 /// playhead leaves, and a Latch lane ends there.
 #[test]

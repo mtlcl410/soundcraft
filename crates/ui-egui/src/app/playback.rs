@@ -428,6 +428,7 @@ impl SoundApp {
             self.end_round(round.end, from);
             from = i64::MIN;
         }
+        self.write_pass.begun.clear();
         let points = self.pass_points();
         self.write_pass.wrote |= !points.is_empty();
         if playing {
@@ -533,6 +534,7 @@ impl SoundApp {
                 false,
             ),
         };
+        self.write_pass.begun.push(key.clone());
         self.write_pass.writing.insert(key, lane);
         if !cut
             && at > 0
@@ -659,8 +661,9 @@ impl SoundApp {
     }
 
     /// The playhead leaves `at` while playing (a locate, Play From, or Play Edit or Half-Speed
-    /// starting over): every lane being written holds its value to `at`, and Touch and Latch lanes
-    /// step back there to the curve they had, as at a loop end; a Touch glide still running is cut
+    /// starting over): every lane being written holds its value to `at`; Touch and Latch lanes hold
+    /// it up to the sample before and step back at `at` to the curve they had, as at a loop end,
+    /// and one that only started on a write at `at` keeps that curve. A Touch glide still running is cut
     /// there. Latch lanes stay latched: one written again after landing starts afresh from the
     /// curve as it is then, this pass's ride included, so Stop or a release later steps back to
     /// that ride instead of over it, and a span the locate skipped keeps the curve it had.
@@ -675,12 +678,21 @@ impl SoundApp {
         self.cut_glides(at);
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
+        let begun = std::mem::take(&mut self.write_pass.begun);
+        let last = at.saturating_sub(1);
         for (t, param) in keys {
-            if let Some(held) = self.level_now(t, &param) {
-                self.put_point(t, &param, at.saturating_sub(1).max(from), held, from);
-            }
             if mode(self.engine.session(), t) == Some(M::Write) {
+                if let Some(held) = self.level_now(t, &param) {
+                    self.put_point(t, &param, last.max(from), held, from);
+                }
                 continue;
+            }
+            // The held value goes on the sample before the step back at `at`, erasing back to the
+            // previous write; a write at `at` itself is replaced by the step. A lane that started
+            // on that write pins what played there at `last`, which stays.
+            let started_here = from == at && begun.contains(&(t, param.clone()));
+            if let Some(held) = self.level_now(t, &param).filter(|_| !started_here) {
+                self.put_point(t, &param, last, held, if from <= last { from } else { i64::MIN });
             }
             if let Some(curve) = self.curve_before(t, &param, at) {
                 self.put_point(t, &param, at, curve, i64::MIN);

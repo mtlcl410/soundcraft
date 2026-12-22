@@ -381,6 +381,8 @@ pub(crate) struct WritePass {
     /// The pass has written a point: the pass and what is dragged during it stay one undo step
     /// until Stop, through rounds where nothing is touched.
     pub(crate) wrote: bool,
+    /// Lanes that started on the latest write: the point just before it pins what played there.
+    pub(crate) begun: Vec<(TrackId, String)>,
 }
 
 /// An in-progress mouse gesture in the Edit window.
