@@ -380,6 +380,11 @@ mod tests {
         );
     }
 
+    /// The roll fields are text fields that show the length in the main counter format.
+    fn roll_field_text(h: &Harness<'_, SoundApp>, name: &str) -> String {
+        h.get_by_role_and_label(Role::TextInput, name).value().unwrap_or_default()
+    }
+
     #[test]
     fn expanded_transport_shows_edit_length_and_preserves_rolls() {
         let mut session = Session::new("Transport readouts", SampleRate::HZ_48000);
@@ -416,8 +421,8 @@ mod tests {
         assert_readout(&h, "Start", "72000");
         assert_readout(&h, "End", "192000");
         assert_readout(&h, "Length", "120000");
-        assert_readout(&h, "Pre-roll", "0.50 s");
-        assert_readout(&h, "Post-roll", "1.50 s");
+        assert_eq!(roll_field_text(&h, "Pre-roll"), "24000");
+        assert_eq!(roll_field_text(&h, "Post-roll"), "72000");
         h.get_by_label("Pre/Post").click();
         h.run_steps(3);
         assert!(h.state().engine.session().edit.pre_post_roll);
@@ -431,8 +436,8 @@ mod tests {
         edit.main_counter = TimeFormat::BarsBeats;
         h.run_steps(3);
         assert_readout(&h, "Length", "0| 3| 000");
-        assert_readout(&h, "Pre-roll", "0.50 s");
-        assert_readout(&h, "Post-roll", "1.50 s");
+        assert_eq!(roll_field_text(&h, "Pre-roll"), "0| 1| 000");
+        assert_eq!(roll_field_text(&h, "Post-roll"), "0| 1| 480");
 
         h.state_mut().run("view.transport_expanded", json!({})).unwrap();
         h.run_steps(3);
