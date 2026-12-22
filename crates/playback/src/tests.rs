@@ -1549,6 +1549,54 @@ fn a_locate_while_playing_is_marked_like_a_play_after_what_was_played_before_it(
 }
 
 #[test]
+fn retrospective_midi_from_a_late_callback_is_not_placed_before_what_was_kept() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: None }).unwrap();
+    for _ in 0..4 {
+        st.fill(&mut out, 2);
+    }
+    feed.set_clock(100_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // Let go 5 ms later; the callback that takes it in runs 40 ms late, so its age reaches back
+    // past the press.
+    feed.set_clock(105_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    feed.set_clock(145_000);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    retro.retain(|e| e.play().is_none());
+    assert_eq!(retro.len(), 2, "{retro:?}");
+    assert!(retro[1].at >= retro[0].at, "the release is not before its press: {retro:?}");
+}
+
+#[test]
+fn a_locate_past_the_loop_end_places_what_follows_at_the_loop_start() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    for _ in 0..4 {
+        st.fill(&mut out, 2);
+    }
+    // Past the loop end: the playback goes on from the loop start. A key played 2000 frames
+    // before the callback after that is heard there, not past the loop end.
+    tx.send(Cmd::Locate { id: 2, at: 120_000 }).unwrap();
+    st.fill(&mut out, 2);
+    feed.set_clock(1_000_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    feed.set_clock(1_000_000 + 41_667);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    retro.retain(|e| e.play().is_none() && !e.is_wrap());
+    assert_eq!(retro.iter().map(|e| e.at).collect::<Vec<_>>(), [48_000], "{retro:?}");
+}
+
+#[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own
     // (256 a callback). The releases are among what is dropped.

@@ -121,7 +121,8 @@ over Play is dropped. A key still down at Stop gets the shortest note (a key let
 not seen). It holds up to 16,384 messages, dropping the oldest (Retrospective Record then says that
 some of what was played was lost, also when it makes no clip). A record pass empties it. Used while
 the transport plays, Retrospective Record makes the clip up to the playhead and starts over from
-there, so using it again adds only what was played since; used after Stop, it empties it, so a
+there, so using it again adds only what was played since (round a loop, into the clip it already
+made, whose notes stay; each one is its own **Undo** step); used after Stop, it empties it, so a
 second one adds nothing. If the audio engine does not confirm the Stop in time, the status line
 says that the last notes played may be missing. Punching out while the transport plays on starts it
 over from there. Opening or starting another session lets it go. The MIDI Input Filter keeps out of the clip what a

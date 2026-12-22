@@ -390,20 +390,20 @@ fn quantize_opts(s: &Session) -> QuantizeOptions {
     }
 }
 
-/// A clip Retrospective Record made: its notes as played are kept for Restore Performance, and
-/// Input Quantize, when on, quantizes them to the session's grid (the clip starts where the
-/// playback did, which may be between grid lines). A note the grid would move out of the clip
-/// stays where it was played. Whether it quantized.
-pub(crate) fn quantize_retro_clip(s: &mut Session, cid: ClipId) -> bool {
-    let quantized = s.edit.flag("midi.input_quantize");
-    let opts = quantize_opts(s);
+/// A take Retrospective Record makes over `range`: what starts past the end of the range (read
+/// past it, for a key let go after it) starts on its last tick, where it still plays; and Input
+/// Quantize, when on, quantizes the notes to the session's grid (the range starts where the
+/// playback did, which may be between grid lines). A note the grid would move out of the range
+/// stays where it was played. Returns the notes as played, for Restore Performance.
+pub(crate) fn retro_sequence(s: &Session, range: Range, sequence: &mut soundcraft_midi::Sequence) -> soundcraft_midi::Sequence {
     let sr = s.sample_rate;
-    let Some((start, end)) = s.find_clip(cid).map(|(_, c)| (c.start, c.start.saturating_add(c.length))) else { return false };
-    let base = s.tempo.samples_to_ticks(start, sr);
-    let last_start = s.tempo.samples_to_ticks(end, sr).saturating_sub(base).saturating_sub(1).max(0);
-    let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return false };
+    let base = s.tempo.samples_to_ticks(range.start, sr);
+    let last_start = s.tempo.samples_to_ticks(range.end, sr).saturating_sub(base).saturating_sub(1).max(0);
+    sequence.notes.iter_mut().for_each(|n| n.start = n.start.min(last_start));
+    sequence.ctrls.iter_mut().for_each(|c| c.tick = c.tick.min(last_start));
     let performance = sequence.clone();
-    if quantized {
+    if s.edit.flag("midi.input_quantize") {
+        let opts = quantize_opts(s);
         sequence.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(base));
         soundcraft_midi::ops::quantize(&mut sequence.notes, &opts);
         for (n, played) in sequence.notes.iter_mut().zip(&performance.notes) {
@@ -414,8 +414,7 @@ pub(crate) fn quantize_retro_clip(s: &mut Session, cid: ClipId) -> bool {
         }
         sequence.sort();
     }
-    s.midi_originals.insert(cid.0, performance);
-    quantized
+    performance
 }
 
 fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {
