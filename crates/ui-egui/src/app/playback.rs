@@ -1627,7 +1627,7 @@ mod tests {
 
     const OSES: [egui::os::OperatingSystem; 2] = [egui::os::OperatingSystem::Mac, egui::os::OperatingSystem::Windows];
 
-    /// Cmd+. (Ctrl+. on Windows) while recording discards the take: its audio
+    /// Cmd+. (Ctrl+. elsewhere) while recording discards the take: its audio
     /// leaves the disk, no clip reaches the playlist, and there is nothing to undo.
     #[test]
     fn cmd_period_while_recording_stops_and_discards_the_take() {
