@@ -373,7 +373,7 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
             placement_offset: 0,
             record_offset: 0,
             rate,
-            takes: vec![Take { track, path: first, channels: 1 }],
+            takes: vec![Take { track, path: first, channels: 1, input_offset: 0 }],
         },
         files,
     )

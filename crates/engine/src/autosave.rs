@@ -1103,7 +1103,7 @@ mod tests {
             placement_offset: 128,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -1147,7 +1147,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -1183,7 +1183,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            takes: vec![Take { track, path: take.clone(), channels: 1, input_offset: 0 }],
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -1228,7 +1228,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -1294,7 +1294,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -1374,7 +1374,10 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track: vox, path: vox_take.clone(), channels: 1 }, Take { track: gtr, path: gtr_take.clone(), channels: 1 }],
+            takes: vec![
+                Take { track: vox, path: vox_take.clone(), channels: 1, input_offset: 0 },
+                Take { track: gtr, path: gtr_take.clone(), channels: 1, input_offset: 0 },
+            ],
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -1434,7 +1437,7 @@ mod tests {
                 placement_offset: offset,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, input_offset: 0 }],
             };
             let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
@@ -1477,7 +1480,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, input_offset: 0 }],
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
@@ -1511,7 +1514,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            takes: vec![Take { track, path: take.clone(), channels: 1, input_offset: 0 }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -1559,7 +1562,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path: take, channels: 1 }],
+                takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -1613,7 +1616,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
-            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
+            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1, input_offset: 0 }).collect(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));

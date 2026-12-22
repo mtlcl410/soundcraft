@@ -28,6 +28,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod input_offsets;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
@@ -213,6 +214,9 @@ pub struct UiState {
     /// is placed, for a driver whose reported latency is off. Positive places takes later.
     /// Within ±[`RECORD_OFFSET_LIMIT`].
     pub record_offset: i64,
+    /// Offsets for ranges of hardware inputs (Setup › I/O), added to where a take recorded from
+    /// one of them is placed: for inputs whose delay differs from the one the driver reports.
+    pub input_offsets: Vec<input_offsets::InputOffset>,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
     /// window then always shows Edit.
     pub mix_separate: bool,
@@ -323,6 +327,7 @@ impl Default for UiState {
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             record_offset: 0,
+            input_offsets: Vec::new(),
             mix_separate: false,
             show_io_setup: false,
             show_shortcuts: false,
@@ -598,6 +603,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     /// After Stop, the plan of the takes in a Media Folder it couldn't read, for recovery to place.
     take_plan: Option<soundcraft_engine::io::Recording>,
+    /// The hardware inputs of each audio take armed for this pass, in `take_plan`'s order: the plan
+    /// follows the input offsets of these while the pass records, as it follows the record offset.
+    take_inputs: Vec<Vec<usize>>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
     pub ui: UiState,
