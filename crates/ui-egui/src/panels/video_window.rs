@@ -30,36 +30,70 @@ fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, Stri
     }
 }
 
-fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>, on: bool) {
-    let msg = if !on {
-        Some(crate::localization::text("Video Track Offline").to_string())
-    } else {
-        match pic {
-            None => None,
-            Some((_, Err(why), ..)) => Some(crate::localization::text(why).to_string()),
-            Some((k, ..)) => match (app.video.current(*k), app.video.current_error(*k)) {
-                (Some(tex), _) => {
-                    painter.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    None
-                }
-                (None, Some(e)) => Some(crate::localization::text(e).to_string()),
-                (None, None) => match app.video.info(*k) {
-                    Some(Err(e)) => Some(crate::localization::text(e).to_string()),
-                    _ => None,
-                },
-            },
-        }
-    };
-    if let Some(m) = msg {
-        let text = message_galley(painter, m, img);
-        painter.galley(img.center() - text.size() / 2.0, text, Color32::from_gray(170));
+/// What the picture area shows: the frame at the playhead, or why there is none (offline, an
+/// unsupported codec, a decode error).
+enum Surface {
+    Blank,
+    Frame(egui::TextureId),
+    Reason(String),
+}
+
+fn video_surface(app: &SoundApp, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>, on: bool) -> Surface {
+    if !on {
+        return Surface::Reason(crate::localization::text("Video Track Offline").to_string());
     }
+    match pic {
+        None => Surface::Blank,
+        Some((_, Err(why), ..)) => Surface::Reason(crate::localization::text(why).to_string()),
+        Some((k, ..)) => match (app.video.current(*k), app.video.current_error(*k)) {
+            (Some(tex), _) => Surface::Frame(tex.id()),
+            (None, Some(e)) => Surface::Reason(crate::localization::text(e).to_string()),
+            (None, None) => match app.video.info(*k) {
+                Some(Err(e)) => Surface::Reason(crate::localization::text(e).to_string()),
+                _ => Surface::Blank,
+            },
+        },
+    }
+}
+
+/// The picture fitted inside `area`, keeping its aspect, centred.
+fn fitted_picture(area: Rect, aspect: f32) -> Rect {
+    let (mut w, mut h) = (area.width(), area.width() / aspect);
+    if h > area.height() {
+        h = area.height();
+        w = h * aspect;
+    }
+    Rect::from_center_size(area.center(), vec2(w, h))
 }
 
 /// A message over the picture (offline, unsupported, an error), wrapped to the picture's width so
 /// a long reason stays readable in a small window (#1756).
 fn message_galley(painter: &egui::Painter, message: String, img: Rect) -> std::sync::Arc<egui::Galley> {
     painter.layout(message, regular(12.0), Color32::from_gray(170), (img.width() - 16.0).max(32.0))
+}
+
+/// The wrapped message over the picture, or `None` when the block would not fit inside it (a
+/// narrow picture, as a portrait movie in a short window is): the reason then gets its own row.
+fn message_over_picture(painter: &egui::Painter, message: &str, img: Rect) -> Option<std::sync::Arc<egui::Galley>> {
+    let text = message_galley(painter, message.to_owned(), img);
+    (text.size().x <= img.width() && text.size().y <= img.height()).then_some(text)
+}
+
+/// Most lines the reason's own row takes: a longer reason ends in an ellipsis, with the full
+/// text on hover and in the accessibility tree, so it can't grow the window off the screen.
+const REASON_ROW_LINES: usize = 3;
+
+/// The reason's own row, wrapped to the window and cut at [`REASON_ROW_LINES`].
+fn reason_row(why: &str, font: egui::FontId, color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(why.to_owned(), egui::TextFormat::simple(font, color));
+    job.wrap.max_rows = REASON_ROW_LINES;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
+/// Area left for the picture: the rest of the window, never smaller than a sliver.
+fn picture_area(ui: &egui::Ui) -> egui::Vec2 {
+    ui.available_rect_before_wrap().size().max(vec2(64.0, 36.0))
 }
 
 fn video(app: &mut SoundApp, ctx: &egui::Context) {
@@ -85,30 +119,57 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(480.0, 480.0 / aspect + 28.0))
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
-                let text = video_status_text(app, pic.as_ref());
-                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
-            });
-            let avail = ui.available_rect_before_wrap();
-            let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
+            let status_font = regular(10.5);
+            let status_color = Color32::from_gray(150);
+            // The status text's place is kept now and filled once the picture is laid out: it
+            // leaves out a reason that gets its own row below.
+            let status_slot = ui
+                .horizontal(|ui| {
+                    crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
+                    let height = ui.fonts_mut(|f| f.row_height(&status_font));
+                    ui.allocate_space(vec2(ui.available_width(), height)).1
+                })
+                .inner;
+            let surface = video_surface(app, pic.as_ref(), on);
+            let over_picture = match &surface {
+                Surface::Reason(why) => {
+                    message_over_picture(ui.painter(), why, fitted_picture(Rect::from_min_size(egui::Pos2::ZERO, picture_area(ui)), aspect))
+                }
+                _ => None,
+            };
+            // A reason too big for the picture is shown whole, wrapped to the window, above it.
+            // The picture then only gets smaller, so the reason wouldn't fit over it either.
+            let row_reason = match &surface {
+                Surface::Reason(why) if over_picture.is_none() => {
+                    ui.add(egui::Label::new(reason_row(why, status_font.clone(), status_color)).wrap());
+                    Some(why.as_str())
+                }
+                _ => None,
+            };
+            let (r, _) = ui.allocate_exact_size(picture_area(ui), Sense::hover());
             let painter = ui.painter_at(r);
             painter.rect_filled(r, 0.0, Color32::BLACK);
-            // Fit the picture inside the area, keeping its aspect.
-            let (mut w, mut h) = (r.width(), r.width() / aspect);
-            if h > r.height() {
-                h = r.height();
-                w = h * aspect;
+            let img = fitted_picture(r, aspect);
+            if let Surface::Frame(tex) = surface {
+                painter.image(tex, img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
-            let img = Rect::from_center_size(r.center(), vec2(w, h));
-            draw_video_surface(app, &painter, img, pic.as_ref(), on);
+            // Laid out above for this same area: no row was added when the message fits.
+            if let Some(text) = over_picture {
+                painter.galley(img.center() - text.size() / 2.0, text, Color32::from_gray(170));
+            }
             if burn {
                 let tc = s.format_position(pos, TimeFormat::Timecode);
-                let size = (h / 12.0).clamp(10.0, 36.0);
+                let size = (img.height() / 12.0).clamp(10.0, 36.0);
                 let galley = painter.layout_no_wrap(tc, mono(size), Color32::WHITE);
                 let at = pos2(img.center().x - galley.size().x / 2.0, img.max.y - galley.size().y - size * 0.6);
                 painter.rect_filled(Rect::from_min_size(at, galley.size()).expand2(vec2(6.0, 2.0)), 2.0, Color32::from_black_alpha(200));
                 painter.galley(at, galley, Color32::WHITE);
+            }
+            let status = video_status_text(app, pic.as_ref());
+            let status = if row_reason.is_some_and(|why| why == crate::localization::text(&status)) { String::new() } else { status };
+            if !status.is_empty() && status_slot.width() > 0.0 {
+                let mut slot = ui.new_child(egui::UiBuilder::new().max_rect(status_slot).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                slot.add(egui::Label::new(egui::RichText::new(status).font(status_font).color(status_color)).truncate());
             }
         });
     app.ui.video_burn_in = burn;
@@ -222,7 +283,8 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_galley, strip_position, thumb_xs};
+    use super::{fitted_picture, message_galley, message_over_picture, strip_position, thumb_xs};
+    use soundcraft_model::TrackKind;
 
     /// The unsupported-codec reason, as `craft-video` words it for HEVC, fits a narrow picture.
     #[test]
@@ -238,6 +300,91 @@ mod tests {
             assert_eq!(text.text(), message, "nothing is cut");
         });
         out.textures_delta.clear();
+    }
+
+    /// A short portrait viewport: a 9:16 movie fitted into a 200 x 40 point area is 22.5 points
+    /// wide, so the wrapped reason cannot stay inside the picture and is left for its own row.
+    #[test]
+    fn a_message_too_big_for_a_short_portrait_picture_is_not_drawn_over_it() {
+        let message = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let img = fitted_picture(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 40.0)), 9.0 / 16.0);
+        assert!(img.width() < 32.0, "narrower than the message's narrowest wrap: {:?}", img.size());
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(message_over_picture(ui.painter(), message, img).is_none(), "drawn over a {:?} picture", img.size());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The landscape case of #1756 still draws the reason over the picture, inside it.
+    #[test]
+    fn a_long_message_over_a_landscape_picture_is_drawn_inside_it() {
+        let message = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)";
+        let img = fitted_picture(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 400.0)), 16.0 / 9.0);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = message_over_picture(ui.painter(), message, img).expect("fits the picture");
+            assert!(text.size().x <= img.width() && text.size().y <= img.height());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// The accessible texts equal to `reason`, and the screen, for the whole Video window in a
+    /// 400 x 220 point screen showing a portrait movie whose file is offline for that reason.
+    fn reason_nodes_in_a_short_portrait_window(reason: &str) -> (Vec<egui::Rect>, egui::Rect) {
+        use egui_kittest::kittest::Queryable;
+        use soundcraft_model::{ChannelFormat, Clip, SourceId, VideoSource};
+        let mut engine = soundcraft_engine::Engine::default();
+        let s = engine.session_mut();
+        let t = s.add_track(TrackKind::Video, ChannelFormat::Mono, None);
+        let vid = SourceId(s.alloc());
+        s.videos.push(VideoSource {
+            id: vid,
+            name: "m.mov".into(),
+            path: "/nonexistent/m.mov".into(),
+            width: 1080,
+            height: 1920,
+            frame_rate: 24.0,
+            duration: 10.0,
+            codec: "hevc".into(),
+            offline: Some(reason.into()),
+        });
+        let c = s.new_clip_id();
+        soundcraft_engine::edit::place_clip(s, t, Clip::video(c, "m", vid, 0, 0, 480_000));
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        app.ui.show_video = true;
+        let screen = egui::vec2(400.0, 220.0);
+        let mut h = egui_kittest::Harness::builder().with_size(screen).build_ui_state(
+            |ui, app: &mut crate::SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let shown = h.get_all_by_label(reason).map(|n| n.rect()).collect();
+        (shown, egui::Rect::from_min_size(egui::Pos2::ZERO, screen))
+    }
+
+    /// A short portrait window: the reason is one accessible text, wrapped inside the screen, and
+    /// not repeated in the status row.
+    #[test]
+    fn in_a_short_portrait_window_the_reason_is_shown_whole_outside_the_picture() {
+        let (shown, screen) =
+            reason_nodes_in_a_short_portrait_window("unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)");
+        assert_eq!(shown.len(), 1, "the reason once: {shown:?}");
+        assert!(screen.contains_rect(shown[0]), "{:?} inside the screen {screen:?}", shown[0]);
+    }
+
+    /// A reason far longer than the row (a deep path, say) is cut short in the window but stays
+    /// whole for assistive technology, and doesn't grow the window off the screen.
+    #[test]
+    fn a_very_long_reason_stays_on_the_screen() {
+        let reason = format!("file not found: /{}", "very-long-folder-name/".repeat(120));
+        let (shown, screen) = reason_nodes_in_a_short_portrait_window(&reason);
+        assert_eq!(shown.len(), 1, "the reason once, whole: {shown:?}");
+        assert!(screen.contains_rect(shown[0]), "{:?} inside the screen {screen:?}", shown[0]);
     }
 
     #[test]
