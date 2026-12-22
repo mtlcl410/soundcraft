@@ -17,17 +17,18 @@ pub struct MidiOutput<'a> {
 }
 
 impl<'a> MidiOutput<'a> {
-    /// The output of `track`. Does not allocate (the MIDI output worker calls it).
+    /// The output of `track`. Does not allocate, also where a flag value cannot be read (the
+    /// audio callback and the MIDI output worker call it).
     pub fn of(edit: &'a EditState, track: TrackId) -> Option<MidiOutput<'a>> {
         Self::all(edit).find_map(|(id, out)| (id == track).then_some(out))
     }
 
-    /// Every track's output. Does not allocate.
+    /// Every track's output; a value that cannot be read is skipped. Does not allocate.
     pub fn all(edit: &'a EditState) -> impl Iterator<Item = (TrackId, MidiOutput<'a>)> + 'a {
         edit.flags.range::<str, _>((std::ops::Bound::Included(PREFIX), std::ops::Bound::Unbounded)).take_while(|f| f.starts_with(PREFIX)).filter_map(
             |f| {
                 let (id, value) = f.get(PREFIX.len()..)?.split_once('=')?;
-                Some((TrackId(id.parse().ok()?), Self::parse(value).ok()?))
+                Some((TrackId(id.parse().ok()?), Self::read(value).ok()?))
             },
         )
     }
@@ -35,17 +36,19 @@ impl<'a> MidiOutput<'a> {
     /// Reads `<channel 1-16>:<device>`, the form `track.midi_output` takes after `MIDI:`.
     /// Anything else is an error that names what is wrong.
     pub fn parse(value: &'a str) -> Result<MidiOutput<'a>, String> {
-        let (channel, device) = value.split_once(':').ok_or_else(|| format!("`{value}` is not <channel 1-16>:<device>"))?;
-        let channel = channel
-            .parse::<u8>()
-            .ok()
-            .filter(|c| (1..=16).contains(c))
-            .ok_or_else(|| format!("MIDI output channel `{channel}` is not 1-16 (an output names one channel)"))?;
+        Self::read(value).map_err(|e| e.to_string())
+    }
+
+    /// [`MidiOutput::parse`] with an error that only borrows from `value`, so reading a value,
+    /// also a malformed one from a hand-edited or older session, does not allocate.
+    pub fn read(value: &'a str) -> Result<MidiOutput<'a>, MidiOutputError<'a>> {
+        let (channel, device) = value.split_once(':').ok_or(MidiOutputError::Form(value))?;
+        let channel = channel.parse::<u8>().ok().filter(|c| (1..=16).contains(c)).ok_or(MidiOutputError::Channel(channel))?;
         // Listed port names are trimmed (`tidy_port_name`), so a name is matched without the
         // spaces around it.
         let device = device.trim();
         if device.is_empty() || device == "*" {
-            return Err(format!("MIDI output device `{device}` must name one port"));
+            return Err(MidiOutputError::Device(device));
         }
         Ok(MidiOutput { device, channel: channel - 1 })
     }
@@ -67,6 +70,28 @@ impl<'a> MidiOutput<'a> {
     /// Short text for the track's output selector.
     pub fn label(&self) -> String {
         format!("{} ch {}", self.device, self.channel + 1)
+    }
+}
+
+/// What is wrong with a MIDI output value ([`MidiOutput::read`]): the part it names is borrowed
+/// from the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiOutputError<'a> {
+    /// Not `<channel 1-16>:<device>`.
+    Form(&'a str),
+    /// The channel is not 1-16.
+    Channel(&'a str),
+    /// No device, or `*`.
+    Device(&'a str),
+}
+
+impl std::fmt::Display for MidiOutputError<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Form(value) => write!(f, "`{value}` is not <channel 1-16>:<device>"),
+            Self::Channel(channel) => write!(f, "MIDI output channel `{channel}` is not 1-16 (an output names one channel)"),
+            Self::Device(device) => write!(f, "MIDI output device `{device}` must name one port"),
+        }
     }
 }
 
@@ -148,6 +173,31 @@ mod tests {
         for bad in ["0:Pad", "17:Pad", "*:Pad", "x:Pad", "1:", "1:*", "Pad", "1: ", "1: * "] {
             assert!(MidiOutput::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The audio callback looks up a track's output every block while it plays live input, so the
+    /// lookup must not allocate, also for a value it cannot read. Its error only borrows from the
+    /// value (a `Copy` type owns no heap memory); `parse` builds the message where one is shown.
+    #[test]
+    fn reading_a_malformed_output_flag_borrows_its_error_and_the_lookup_skips_it() {
+        fn owns_nothing<T: Copy>(_: T) {}
+        let mut edit = EditState::default();
+        for (track, bad, error) in [
+            (1, "17:SYN", MidiOutputError::Channel("17")),
+            (2, "SYN", MidiOutputError::Form("SYN")),
+            (3, "1: ", MidiOutputError::Device("")),
+            (4, "2:*", MidiOutputError::Device("*")),
+        ] {
+            let read = MidiOutput::read(bad);
+            assert_eq!(read, Err(error), "{bad}");
+            owns_nothing(read);
+            assert_eq!(MidiOutput::parse(bad), Err(error.to_string()), "{bad}");
+            edit.flags.insert(format!("midi.out.{track}={bad}"));
+        }
+        edit.flags.insert("midi.out.5=3:SYN".to_owned());
+        assert_eq!((1..=4).filter_map(|t| MidiOutput::of(&edit, TrackId(t))).count(), 0);
+        assert_eq!(MidiOutput::of(&edit, TrackId(5)), Some(MidiOutput { device: "SYN", channel: 2 }));
+        assert!(MidiOutput::parse("17:SYN").unwrap_err().contains("is not 1-16"));
     }
 
     #[test]

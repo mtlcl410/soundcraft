@@ -11,5 +11,5 @@ mod midi_output;
 mod palette;
 
 pub use midi_input::MidiInput;
-pub use midi_output::{MidiOutput, same_midi_device};
+pub use midi_output::{MidiOutput, MidiOutputError, same_midi_device};
 pub use palette::{PALETTE_COLUMNS, PALETTE_LEN, PALETTE_ROWS, palette_color, palette_index_color};
