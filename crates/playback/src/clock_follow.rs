@@ -12,7 +12,10 @@ pub enum State {
 }
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Action {
+    /// A Start: back to the top, waiting for the first Clock.
     Locate(i64),
+    /// A Song Position Pointer from a master that is not running: the next Continue starts there.
+    Position(i64),
     Play {
         pulse: i64,
         at: i64,
@@ -777,7 +780,7 @@ impl Follower {
                                 self.awaiting_clock = None;
                             }
                             self.next_pulse = (i64::from(low) | i64::from(byte) << 7) * 6;
-                            self.push(Action::Locate(self.next_pulse));
+                            self.push(Action::Position(self.next_pulse));
                         }
                     }
                     _ => {}

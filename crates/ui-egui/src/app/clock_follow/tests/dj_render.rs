@@ -175,7 +175,7 @@ pub(super) fn render_dj(start_bpm: f64, ideal_us: &[i64], arrivals_us: &[i64], e
                     mix.reset();
                 }
                 Action::Play { .. } | Action::Started { .. } => running = true,
-                Action::Locate(_) => {}
+                Action::Locate(_) | Action::Position(_) => {}
             }
         }
         if snap.state != result.final_state {

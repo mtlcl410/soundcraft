@@ -34,7 +34,7 @@ impl Rig {
         let mut events = Vec::new();
         self.feed.clock_follow_status(&mut events);
         let pulse = i64::from(spp) * 6;
-        assert_eq!(events, [Action::Locate(pulse)]);
+        assert_eq!(events, [Action::Position(pulse)]);
         let origin = self.audio.session.tempo.tick_to_samples(pulse * (TICKS_PER_QUARTER / 24), self.audio.session.sample_rate);
         let revision = Arc::new(Mutex::new(true));
         let output = Arc::default();

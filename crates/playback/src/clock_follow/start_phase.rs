@@ -51,7 +51,7 @@ fn first_presented_sample(spp: u8, arrival_after_callback_us: i64) -> Result<(i6
     feed.receive(0, &[0xf2, spp, 0]);
     let mut events = Vec::new();
     feed.clock_follow_status(&mut events);
-    assert_eq!(events, [Action::Locate(pulse)]);
+    assert_eq!(events, [Action::Position(pulse)]);
     let revision = Arc::new(Mutex::new(true));
     assert!(feed.arm_clock_resume(
         0,

@@ -21,7 +21,7 @@ fn coalesced_delivery_expires_after_individually_timed_pulses_resume() {
 fn start_continue_spp_stop_and_realtime_inside_sysex() {
     let mut r = Follower::default();
     r.receive(&[0xf2, 11, 1], 0);
-    assert_eq!(r.take(), Some(Action::Locate(139 * 6)));
+    assert_eq!(r.take(), Some(Action::Position(139 * 6)));
     feed(&mut r, 0xfa, 10);
     assert_eq!(r.take(), Some(Action::Locate(0)));
     assert!(r.take().is_none());
@@ -32,7 +32,7 @@ fn start_continue_spp_stop_and_realtime_inside_sysex() {
     feed(&mut r, 0xfc, 80_000);
     assert_eq!(r.take(), Some(Action::Stop));
     r.receive(&[0xf2, 3, 0xf8, 1], 81_000);
-    assert_eq!(r.take(), Some(Action::Locate(131 * 6)));
+    assert_eq!(r.take(), Some(Action::Position(131 * 6)));
     feed(&mut r, 0xfb, 82_000);
     feed(&mut r, 0xf8, 100_000);
     assert_eq!(r.take(), Some(Action::Play { pulse: 131 * 6, at: 100_000 }));

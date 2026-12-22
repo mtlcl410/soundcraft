@@ -279,11 +279,18 @@ impl SoundApp {
             self.clock_follow.history = Default::default();
             self.clock_follow.grid_dirty = false;
         }
+        // A Stop earlier in this pass ends the take when the transport handles it; a position
+        // after it then cues the next start as it does while stopped.
+        let mut stopping = false;
         for event in events.drain(..) {
-            // A position from a master that is not running cues the next start; while a take
+            // A position from a master that is not running cues its next Continue; while a take
             // records here it would stop the transport and leave what is played next unrecorded.
-            // The take keeps running; the master's next Start or Continue acts as it does in a take.
-            if self.engine.transport.recording && matches!(event, Action::Locate(_)) {
+            // The take keeps running, and the master's next Continue still starts at that position
+            // once the take has ended. A Start still ends the take and plays from the top.
+            if let Action::Position(_) = event
+                && self.engine.transport.recording
+                && !stopping
+            {
                 log::info!("MIDI clock: a position message while recording is ignored; the take keeps running");
                 continue;
             }
@@ -291,7 +298,7 @@ impl SoundApp {
             self.clock_follow.armed_cue = None;
             self.clock_follow.waiting_start = None;
             match event {
-                Action::Locate(pulse) => {
+                Action::Locate(pulse) | Action::Position(pulse) => {
                     self.clock_follow.pending_cue = Some(pulse);
                     self.clock_follow.anchor = None;
                     self.engine
@@ -336,6 +343,7 @@ impl SoundApp {
                     self.engine.transport_requests.push(TransportRequest::PlayFromClock { origin, render_from, arrival: Some((at, offset)) });
                 }
                 Action::Stop => {
+                    stopping = true;
                     self.clock_follow.anchor = None;
                     self.engine.transport_requests.retain(|r| !matches!(r, TransportRequest::PlayFromClock { .. }));
                     self.engine.transport_requests.push(TransportRequest::Stop);

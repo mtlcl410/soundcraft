@@ -53,6 +53,54 @@ fn a_position_from_a_stopped_master_does_not_end_a_local_take() {
     std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
 }
 
+/// A local take with EXT on and the master stopped: the app, its take's track and the master's port.
+fn local_take() -> (SoundApp, TrackId, std::sync::Arc<soundcraft_playback::midi::MidiFeed>, u8, Box<dyn FnMut(&[f32])>) {
+    let mut app = SoundApp::new(Default::default(), None, crate::Services::default());
+    let audio = armed(&mut app, "audio");
+    let (recorder, capture) = Recorder::simulated_input();
+    app.recorder = Some(recorder);
+    app.midi_inputs = Some(MidiInputs::with_port_names(vec![], vec!["DIN".into()]));
+    app.run("setup.midi_clock_follow", json!({"input":"DIN","enabled":true,"loss_policy":"coast"})).unwrap();
+    let feed = app.midi_inputs.as_ref().unwrap().feed().clone();
+    let src = feed.ports().assign("DIN");
+    app.service_clock_follow();
+    app.run("transport.record", json!({})).unwrap();
+    app.handle_transport(0.);
+    assert!(app.is_playing() && app.engine.transport.recording, "{}", app.ui.status);
+    (app, audio, feed, src, Box::new(capture))
+}
+
+#[test]
+fn a_start_from_the_master_still_ends_a_local_take_and_plays_from_the_top() {
+    let (mut app, audio, feed, src, mut capture) = local_take();
+    capture(&[0.25; 12000]);
+    app.handle_transport(0.25);
+    feed.set_clock(300_000);
+    feed.receive(src, &[0xfa]);
+    app.service_clock_follow();
+    app.handle_transport(0.);
+    assert!(!app.engine.transport.recording, "a Start kept the local take recording");
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1, "the take is placed");
+    assert_eq!(app.position(), 0, "the Start goes back to the top");
+    std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
+}
+
+#[test]
+fn a_position_right_after_a_stop_moves_the_stopped_cursor() {
+    let (mut app, audio, feed, src, mut capture) = local_take();
+    capture(&[0.25; 12000]);
+    app.handle_transport(0.25);
+    // The master stops and sends its position in the same frame.
+    feed.set_clock(300_000);
+    feed.receive(src, &[0xfc, 0xf2, 64, 0]);
+    app.service_clock_follow();
+    app.handle_transport(0.);
+    assert!(!app.is_playing() && !app.engine.transport.recording);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1, "the take is placed");
+    assert_eq!(app.clock_follow.pending_cue, Some(384), "the position after the Stop was dropped");
+    std::fs::remove_dir_all(app.fallback_take_dir.as_ref().unwrap()).unwrap();
+}
+
 fn armed(app: &mut SoundApp, kind: &str) -> TrackId {
     let id = app.run("track.new", json!({"kind":kind,"format":"mono"})).unwrap()["tracks"][0].as_u64().unwrap();
     app.run("mix.record_arm", json!({"tracks":[id],"value":true})).unwrap();
