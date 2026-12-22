@@ -801,48 +801,52 @@ impl SoundApp {
         }
     }
 
+    /// The document was replaced (`TransportRequest::ResetSession`): stop the old session's
+    /// transport and clear its per-document capture, edit-gesture and meter state.
+    fn reset_session_transport(&mut self) {
+        // The new document is not armed (`replace_session` cleared Record Ready): its
+        // messages go too.
+        self.clear_record_ready_message();
+        // Nothing of the old document's take is placed in the new one.
+        self.take_plan = None;
+        // The take belongs to the document it was recorded in, which is gone: the
+        // commands that replace it finish the take first (`ask_to_save`).
+        self.take_tail = None;
+        if let Some(p) = &self.player {
+            p.stop();
+            p.set_recording(false);
+            p.set_speed(1.0);
+            p.locate(self.engine.transport.position);
+            // Another document is another programme.
+            p.reset_loudness();
+        }
+        self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
+        self.sim = None;
+        // The old capture belongs to the replaced document, never to the new one. The
+        // input stream stays open: reopened now it would open after the output and,
+        // where callbacks run in open order, monitor a device cycle late (see
+        // `open_audio_devices`).
+        match &mut self.recorder {
+            Some(r) => drop(r.finish()),
+            None => self.recorder_failed = false,
+        }
+        self.punch = None;
+        self.gesture = None;
+        self.touched.clear();
+        self.touched_sends.clear();
+        self.last_write_at = i64::MIN;
+        self.edit_layout.follow_hold = false;
+        self.meters.clear();
+        self.main_meter = MeterDisplay::default();
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
-                TransportRequest::ResetSession => {
-                    // The new document is not armed (`replace_session` cleared Record Ready): its
-                    // messages go too.
-                    self.clear_record_ready_message();
-                    // Nothing of the old document's take is placed in the new one.
-                    self.take_plan = None;
-                    // The take belongs to the document it was recorded in, which is gone: the
-                    // commands that replace it finish the take first (`ask_to_save`).
-                    self.take_tail = None;
-                    if let Some(p) = &self.player {
-                        p.stop();
-                        p.set_recording(false);
-                        p.set_speed(1.0);
-                        p.locate(self.engine.transport.position);
-                        // Another document is another programme.
-                        p.reset_loudness();
-                    }
-                    self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
-                    self.sim = None;
-                    // The old capture belongs to the replaced document, never to the new one. The
-                    // input stream stays open: reopened now it would open after the output and,
-                    // where callbacks run in open order, monitor a device cycle late (see
-                    // `open_audio_devices`).
-                    match &mut self.recorder {
-                        Some(r) => drop(r.finish()),
-                        None => self.recorder_failed = false,
-                    }
-                    self.punch = None;
-                    self.gesture = None;
-                    self.touched.clear();
-                    self.touched_sends.clear();
-                    self.last_write_at = i64::MIN;
-                    self.edit_layout.follow_hold = false;
-                    self.meters.clear();
-                    self.main_meter = MeterDisplay::default();
-                }
+                TransportRequest::ResetSession => self.reset_session_transport(),
                 TransportRequest::Play => {
                     if self.record_ready() {
                         self.start_recording(None);
@@ -2081,7 +2085,8 @@ mod tests {
     #[test]
     fn record_ready_is_refused_while_a_take_waits_to_be_placed() {
         let mut app = armed("instrument");
-        app.take_plan = Some(soundcraft_engine::io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() });
+        app.take_plan =
+            Some(soundcraft_engine::io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new(), placement_offset: 0 });
         app.run("transport.record_ready", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
         assert!(!app.record_ready() && !app.is_playing());

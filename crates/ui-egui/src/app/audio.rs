@@ -450,6 +450,8 @@ mod open_input_tests {
         assert_eq!(open_input(&mut slot, &mut failed, &mut lost, || Ok("Built-in Microphone"), |r| *r == "Mic"), Ok(Some(&"Built-in Microphone")));
     }
 }
+
+#[cfg(test)]
 mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
