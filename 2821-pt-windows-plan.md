@@ -4,8 +4,8 @@ PR #2821 (Retrospective Record), PR branch `pt8/retrospective-record` stays at *
 
 | Branch (fork mtlcl410, TEST ONLY, fast-forward pushed 2026-12-22) | Head | Host |
 |---|---|---|
-| wintest/2821-pt | d2e3993fcde91d94e155767994dd867e1d776bcd (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
-| wintest/2821-pt-with-1737 | 838321755dfd1ffadc07da81d922b46a32848978 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+| wintest/2821-pt | 5543acee6fd5357ab2463b548e2d433bed0576a2 (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
+| wintest/2821-pt-with-1737 | 07272470a211410e17822bcce8db4b2e781ae850 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
 
 This REPLACES the 12-21 version of this item (mq89 on e03a41264 / a8294e2ed): run only these heads.
 
@@ -39,7 +39,7 @@ target dir per worktree (delete it afterwards). JOBS: CARGO_BUILD_JOBS=4 for the
 builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; Model 12 48 kHz; 120 bpm.
 
 1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`
-   (Mac: 165 / 834 / 789 at d2e3993fcde91d94e155767994dd867e1d776bcd; 228 / 844 / 814 at 838321755dfd1ffadc07da81d922b46a32848978).
+   (Mac: 165 / 834 / 789 at 5543acee6fd5357ab2463b548e2d433bed0576a2; 228 / 844 / 814 at 07272470a211410e17822bcce8db4b2e781ae850).
    New tests: playback `retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds`,
    `retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds`,
    `retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark`,
@@ -79,10 +79,19 @@ builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; M
      one Undo removes only the new clip. Unlock it afterwards.
    - LOOP2 loop 1.0-3.0: C3 at 1.5, Retro at 2.2 while playing, E3 at 1.3 in the next round, Stop, Retro (x3): ONE clip
      48000+96000 holding C3 and E3; one Undo leaves C3 only.
+   - BURST (new, from the c2821pt round): Stop and Retrospective Record sent back to back (pipelined in one write if the
+     script can), then Retrospective Record again: ONE clip from play start to Stop, the second one recorded 0. Variant: a
+     controller sent just before the pipelined Stop: it is in that one clip; no extra clip after it.
+   Every case: start each rep on a NEW playlist (or an emptied track) so nothing from an earlier rep is left (a second
+   Retrospective Record adds into whatever MIDI clip is under its notes, so a leftover clip takes notes and looks like a
+   duplicate), and dump every clip of the track after each rep (start, length, every note start/pitch/length, controller
+   count). Controllers: `session.inspect` gives note counts only; save (`session.save`) and read the session file:
+   tracks[].playlists[active_playlist].clips[].content.Midi.sequence.ctrls (ticks relative to the clip start, 25 samples a
+   tick at 120 bpm / 48 kHz).
 4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
    per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
 
-Mac Core Audio results at 10a593155 (full set) and d2e3993fcde91d94e155767994dd867e1d776bcd (subset PT2 / FLT / LOOP2 / F2 at 49dfb0341, F2 / F2L at d2e3993fc, all PASS, xruns 0) (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
+Mac Core Audio results at 10a593155 (full set) and 5543acee6fd5357ab2463b548e2d433bed0576a2 (subset PT2 / FLT / LOOP2 / F2 at 49dfb0341, F2 / F2L at d2e3993fc, all PASS, xruns 0) (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
 PT2 / PT2b / PT2c clip from the locate target with E3 only; PT3 two clips (C3 | E3), third recorded 0; PT5 clip from 144000;
 ADV1 one C3 of 62275 (1.295 s); ADV2-ADV5 as expected; RR8 10/10 confirmed; FLT (1,0) x2 and (1,1) x2; LOOP2 one clip with
 C3 and E3, one Undo leaves C3.
