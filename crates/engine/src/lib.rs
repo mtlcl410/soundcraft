@@ -107,13 +107,29 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Move the transport here (a ruler click, `transport.locate`). During the
+    /// count-off of a record pass it cancels the pass (nothing is recorded) and the transport
+    /// plays on from here at once, out of record.
     Locate(Samples),
-    /// Return to Zero: locate to sample 0 like `Locate(0)`. Unlike an ordinary locate, a host whose
+    /// Rewind or Fast Forward: a step of the transport to here. During the count-off of a record
+    /// pass it cancels the pass and the transport stops here; otherwise it is a locate.
+    Step(Samples),
+    /// Return to Zero: as [`TransportRequest::Step`] to the session start. A host whose
     /// transport is stopped once it reaches this request also brings the timeline start into view.
     ReturnToZero,
+    /// Go to End: as [`TransportRequest::Step`] to the end of the session's content.
+    GoToEnd(Samples),
+    /// A move of the edit selection (a memory location recall, Next/Previous Marker, Tab): during
+    /// the count-off of a record pass the transport is left alone and the pass goes on from its
+    /// start; otherwise it is a locate.
+    Cue(Samples),
     PlaySelection,
     Pause,
     HalfSpeed,
+    /// The Record button: from stop, arm the transport (Record Ready) or disarm it again; while
+    /// the transport runs, the same as [`TransportRequest::Record`]. `Record` itself records now:
+    /// from stop it starts the pass at once (F12, Cmd+Space), while playing it punches in.
+    RecordReady,
     Scrub(Samples),
     AllNotesOff,
 }
@@ -123,6 +139,14 @@ pub enum TransportRequest {
 pub struct TransportStatus {
     pub playing: bool,
     pub recording: bool,
+    /// Record Ready: Record was pressed with the transport stopped, and Play starts the pass. Only
+    /// while stopped; the host clears it when a pass or playback starts.
+    pub record_ready: bool,
+    /// Count Off: the transport has been started and clicks the count-off bars before it rolls
+    /// from `position`. `playing` is already true meanwhile.
+    pub counting_off: bool,
+    /// Session frames of the count-off still to go (0 when none runs).
+    pub countoff_left: Samples,
     pub position: Samples,
 }
 
@@ -304,6 +328,9 @@ pub struct Engine {
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
+    /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
+    /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -389,13 +416,15 @@ impl Default for Engine {
     }
 }
 
-/// View settings a new session starts with on top of the session format's defaults: Clip Gain
-/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
-/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
-/// here, never ones opened.
+/// View settings and options a new session starts with on top of the session format's defaults:
+/// Clip Gain Info is on, so every audio clip shows its clip gain fader from the start, and the
+/// count-off is only for record passes, so Play starts at once. A saved session keeps the flags it
+/// was saved with (except Monitor Input on Record-Enabled Tracks, which starts off on open: see
+/// `open_with_armed_input_monitoring_off`), so this is only for sessions made here, never ones
+/// opened: one saved without the count-off flag counts off Play too, as it did.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
+    s.edit.set_flag("click.countoff_only_record", true);
 }
 
 impl Engine {
@@ -442,6 +471,7 @@ impl Engine {
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
+            file_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -587,6 +617,9 @@ impl Engine {
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
         open_with_armed_input_monitoring_off(&mut s);
+        if self.transport.record_ready {
+            log::info!("Record Ready off (the session was replaced)");
+        }
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_step_revision = None;
         self.transport_requests.clear();
@@ -599,6 +632,7 @@ impl Engine {
         self.merge_start = None;
         self.last_selection = None;
         self.zoom_fit = ZoomFit::default();
+        self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();

@@ -139,7 +139,13 @@ impl SoundApp {
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
             framework_host: crate::framework::host(),
             sim: None,
+            sim_countoff: 0,
+            countoff_run: None,
             record_hint: None,
+            record_ready_lost: None,
+            countoff_lost: None,
+            lost_output: None,
+            lost_input: None,
             quit_requested: false,
             take_at_quit: false,
             arrange_request: false,
@@ -544,8 +550,8 @@ impl SoundApp {
 }
 
 /// The status line's message as a polite live region while it is one a feature asked screen
-/// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
-/// line of its own. Shown again every pass it applies. Each announcement is a new node, which
+/// readers to hear (`UiState::announcement`), in either window: the Mix window's status line
+/// (`edit_window::status_line`) isn't one. Shown again every pass it applies. Each announcement is a new node, which
 /// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
 /// its own window, only one window publishes it, the Mix window while it has focus and the main
 /// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
