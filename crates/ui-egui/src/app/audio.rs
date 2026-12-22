@@ -35,7 +35,7 @@ impl SoundApp {
 
     /// Open the audio devices of `audio` for `session`. Where the audio system calls a device's
     /// callbacks in the order its streams opened (ASIO, Core Audio) and the input is the output's
-    /// device, the input opens first, as Pro Tools' Playback Engine opens both: the output callback
+    /// device, the input opens first, and the device opens both ways at launch: the output callback
     /// then mixes the input of the same device cycle, and input monitoring adds no device buffer of
     /// its own. Elsewhere, on two devices, or without an input, the player opens alone and the
     /// input opens on the next record or monitor. See [`Player::with_input`].
