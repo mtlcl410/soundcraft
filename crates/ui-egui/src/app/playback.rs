@@ -611,6 +611,11 @@ impl SoundApp {
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
+                    // The new document is not armed (`replace_session` cleared Record Ready): its
+                    // messages go too.
+                    if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
+                        self.ui.status.clear();
+                    }
                     if let Some(p) = &self.player {
                         p.stop();
                         p.set_recording(false);
@@ -1304,5 +1309,25 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.record_ready() && !app.is_playing());
         assert!(app.ui.status.contains("still waiting to be placed"), "{}", app.ui.status);
+    }
+
+    /// Opening or starting another session while armed: Record Ready ends with the old document,
+    /// and its message on the status line goes too.
+    #[test]
+    fn a_new_session_clears_the_record_ready_message() {
+        for half_speed in [false, true] {
+            let mut app = armed("instrument");
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            if half_speed {
+                let _ = app.run("transport.half_speed", json!({}));
+                app.handle_transport(1.0 / 60.0);
+            }
+            assert!(app.record_ready() && !app.ui.status.is_empty());
+            app.run("session.new", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.record_ready());
+            assert!(app.ui.status.is_empty(), "half speed {half_speed}: {:?}", app.ui.status);
+        }
     }
 }
