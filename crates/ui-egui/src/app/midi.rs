@@ -458,15 +458,19 @@ impl SoundApp {
             .unwrap_or_default();
         // A key pressed again while held over a loop end gets a release: past the cap, the oldest go.
         let lost = self.retro.lost.saturating_add(played.len().saturating_sub(soundcraft_engine::io::MAX_RETRO_EVENTS) as u64);
-        // The clips made earlier in this playback, as long as they are still where they were made
-        // (an Undo may have let another clip take the number of one).
+        // The clips made earlier in this playback that are still those clips: MIDI clips with their
+        // notes as played kept (an Undo may have let a clip drawn since take the number of one).
+        // They may have been trimmed, moved or cut since.
         let made: Vec<soundcraft_model::ClipId> = {
             let s = self.engine.session();
             self.retro
                 .made
                 .iter()
-                .filter(|(cid, r)| s.find_clip(*cid).is_some_and(|(_, c)| c.start == r.start && c.length == r.len()))
                 .map(|(cid, _)| *cid)
+                .filter(|cid| {
+                    s.midi_originals.contains_key(&cid.0)
+                        && s.find_clip(*cid).is_some_and(|(_, c)| matches!(c.content, soundcraft_model::ClipContent::Midi { .. }))
+                })
                 .collect()
         };
         let take = soundcraft_engine::io::add_retro_recording(&mut self.engine, range, &events, &devices, &inputs, &made);
