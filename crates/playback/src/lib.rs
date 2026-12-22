@@ -22,8 +22,6 @@
 //! through handles taken from each instance before it leaves ([`Player::open_editor`]).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-/// Whether playback goes round `range` as a loop: a range of 64 frames or less is too short,
-/// and is played once.
 /// Play and Locate commands sent so far, by every player: the number of the next one. Counted
 /// for the whole program, so that a player opened in place of another (a new audio device) goes
 /// on from the old one's numbers, and a mark Retrospective Record waits for is never one that an
@@ -35,6 +33,8 @@ fn next_play_number() -> u64 {
     PLAYS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
+/// Whether playback goes round `range` as a loop: a range of 64 frames or less is too short,
+/// and is played once.
 pub fn loops(range: Range) -> bool {
     range.len() > 64
 }

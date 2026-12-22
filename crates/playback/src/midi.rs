@@ -644,6 +644,12 @@ impl MidiFeed {
         }
     }
 
+    /// Audio thread: input was dropped while the transport ran outside a record pass: what
+    /// Retrospective Record keeps is incomplete (counted with the events that did not fit).
+    pub(crate) fn retro_lost_input(&self) {
+        self.retro_lost.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// UI thread: move what was played outside record passes since the last call to the end of
     /// `out`, oldest first, with the marks among it ([`RetroMidi`]); and how many events did not
     /// fit the queue meanwhile.

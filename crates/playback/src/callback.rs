@@ -249,6 +249,13 @@ pub(crate) struct AudioState {
     /// not in the retrospective queue yet: what arrives after the queue was read and was played
     /// up to the Stop is still kept, ahead of the mark, by the next read of the queue.
     retro_until: Option<i64>,
+    /// The loop the transport was playing round when it stopped with `retro_until` set: what is
+    /// kept up to that Stop is placed round it.
+    retro_until_loop: Option<Range>,
+    /// A Play or Locate was applied by the commands of this callback: the second read of the MIDI
+    /// queue after them (for a pass they ended) keeps nothing for Retrospective Record, whose
+    /// state already belongs to the new place.
+    retro_moved: bool,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -338,6 +345,8 @@ impl AudioState {
             retro_reach: Samples::MIN,
             moved_past_loop: false,
             retro_until: None,
+            retro_until_loop: None,
+            retro_moved: false,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -432,6 +441,7 @@ impl AudioState {
                     // What was played before this Play is in the queue ahead of its mark, the
                     // mark of a Stop read with it too.
                     self.flush_retro_stop();
+                    self.retro_moved = true;
                     if let Some(feed) = &self.midi {
                         feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
                     }
@@ -466,6 +476,7 @@ impl AudioState {
                         && let Some(feed) = &self.midi
                     {
                         self.retro_until = Some(feed.clock());
+                        self.retro_until_loop = self.looped;
                     }
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
@@ -482,6 +493,7 @@ impl AudioState {
                     // what was played before it is in the queue ahead of its mark. Stopped, the
                     // playback it starts is over at once.
                     self.flush_retro_stop();
+                    self.retro_moved = true;
                     if let Some(feed) = &self.midi {
                         feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
                         if !self.playing {
@@ -553,6 +565,10 @@ impl AudioState {
     /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
     /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
     /// `rate` is the session's sample rate the frames are counted at.
+    fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+    }
+
     /// The mark of a Stop the transport came to while playing (`retro_until`), into the
     /// retrospective queue: everything played up to it is in by now, or a Play or Locate read
     /// after it starts what comes next.
@@ -562,10 +578,6 @@ impl AudioState {
         {
             feed.retro_mark(self.pos, midi::RetroMidi::STOP);
         }
-    }
-
-    fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
-        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
     }
 
     /// Session frames to a device frame at the transport speed `speed`.
@@ -665,6 +677,10 @@ impl AudioState {
         self.midi_delay = callback;
         // The rounds owed are the pass's (`Pass::wraps`): what is left owed is counted anew.
         self.midi_wraps = 0;
+        // Input lost while Retrospective Record keeps what is played: what it keeps is incomplete.
+        if input_lost != 0 && pass.retro && pass.playing && !pass.stopped && !pass.record {
+            feed.retro_lost_input();
+        }
         if input_lost != 0 {
             // What is already waiting from those ports came before the loss.
             self.midi_pending.retain(|(_, e)| input_lost & midi_port_bit(e.port) == 0);
@@ -694,6 +710,10 @@ impl AudioState {
             let age = frames(stamp);
             let take_age = take_frames(stamp);
             if e.status == midi::RecordedMidi::LOST {
+                // What Retrospective Record keeps lost input here too: it says so.
+                if pass.retro && pass.playing && !pass.stopped && !take.within(stamp) {
+                    feed.retro_lost_input();
+                }
                 // The queue dropped events of this port here. What it sent before is above and
                 // may lack its releases: it is not played, and the engine lets go of the port's
                 // notes at its next block. What follows was sent after the loss and plays.
@@ -751,7 +771,7 @@ impl AudioState {
             } else {
                 self.retro_until.filter(|until| stamp <= *until).map(|until| (until.saturating_sub(stamp).max(0) as f64 * per_us) as i64)
             };
-            if let Some(age) = retro_age
+            if let Some(age) = retro_age.filter(|_| pass.retro)
                 && !take.within(stamp)
             {
                 let (mut at, mut lap) = take.heard_at(age);
@@ -868,6 +888,7 @@ impl AudioState {
                     && let Some(feed) = &self.midi
                 {
                     self.retro_until = Some(feed.clock());
+                    self.retro_until_loop = self.looped;
                 }
                 self.playing = false;
                 self.end = None;
@@ -1024,8 +1045,15 @@ impl AudioState {
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
             // A pass the transport stopped in goes on in the loop it was recording.
-            looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
+            looped: if self.midi_stopped.is_some() {
+                self.midi_stopped_loop
+            } else if self.retro_until.is_some() && !self.playing {
+                self.retro_until_loop
+            } else {
+                self.looped
+            },
             floor: self.heard_from,
+            retro: true,
             rounds: self.rounds,
             started_at: self.started_at,
             laps: self.laps,
@@ -1045,6 +1073,7 @@ impl AudioState {
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
+        self.retro_moved = false;
         self.drain(speed);
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
@@ -1061,7 +1090,7 @@ impl AudioState {
             // The rounds it still owes are those the first read of the queue left owed: a Play
             // or a new pass read with the end forgets them for what comes next, not for this, and
             // so for how far the take reached.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
+            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, retro: !self.retro_moved, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
                 feed.capture_done(ended, heard);
@@ -1212,6 +1241,9 @@ struct Pass {
     /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
     /// pass is where the next pass starts, not this one.
     floor: Samples,
+    /// What this read of the MIDI queue takes in outside a pass is kept for Retrospective Record:
+    /// not in the second read after commands that moved the transport (`AudioState::retro_moved`).
+    retro: bool,
     /// Times the loop went round since the transport started or moved (`AudioState::rounds`).
     rounds: u32,
     /// Where the transport started or moved (`AudioState::started_at`).

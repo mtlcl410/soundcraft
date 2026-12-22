@@ -2174,6 +2174,54 @@ fn a_locate_past_the_loop_end_places_what_follows_at_the_loop_start() {
 }
 
 #[test]
+fn retrospective_midi_played_up_to_a_stop_after_a_wrap_is_placed_round_the_loop() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: Some(Range::new(48_000, 96_000)) }).unwrap();
+    // 47 callbacks of 1024: the loop went round about 128 frames ago.
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    // Played about 2000 frames ago (the end of the round before), taken in after the queue was
+    // read and before the Stop.
+    let (f, tx2) = (Arc::clone(&feed), tx.clone());
+    let done = Arc::new(AtomicBool::new(false));
+    let d = Arc::clone(&done);
+    st.before_commands = Some(Box::new(move || {
+        if !d.swap(true, Ordering::Relaxed) {
+            f.set_clock(10_000_000);
+            f.receive(0, &[0x90, 60, 100]);
+            f.set_clock(10_000_000 + 41_667);
+            let _ = tx2.send(Cmd::Stop);
+        }
+    }));
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let notes: Vec<i64> = retro.iter().filter(|e| e.status == 0x90).map(|e| e.at).collect();
+    assert_eq!(notes.len(), 1, "{retro:?}");
+    assert!(notes[0] > 90_000, "at the end of the round before, not the loop start: {retro:?}");
+}
+
+#[test]
+fn input_lost_while_retrospective_record_keeps_it_is_told() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 48_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // More than the device queue holds before the callback reads it: some are dropped.
+    for i in 0..(midi::INCOMING + 10) {
+        feed.receive(0, &[0xB0, 1, (i % 128) as u8]);
+    }
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    assert!(feed.take_retro(&mut retro) > 0, "the loss is counted");
+}
+
+#[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own
     // (256 a callback). The releases are among what is dropped.
