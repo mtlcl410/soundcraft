@@ -473,11 +473,15 @@ impl SoundApp {
                 }
                 _ => self.retro.clear(),
             }
-            self.ui.status = if lost > 0 {
-                crate::localized_format!("Retrospective Record: {n} clip(s); some of what was played was lost", n = take.clips.len())
-            } else {
-                crate::localized_format!("Retrospective Record: {n} clip(s)", n = take.clips.len())
-            };
+            let new = take.clips.len().saturating_sub(take.added);
+            let mut status = crate::localized_format!("Retrospective Record: {n} clip(s)", n = new);
+            if take.added > 0 {
+                status = format!("{status}; {}", crate::localized_format!("added notes to {n} clip(s)", n = take.added));
+            }
+            if lost > 0 {
+                status = format!("{status}; {}", crate::localization::text("some of what was played was lost"));
+            }
+            self.ui.status = status;
         }
         self.tell_unconfirmed_stop(confirmed);
         Ok(

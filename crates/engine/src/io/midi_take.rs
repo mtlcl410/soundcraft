@@ -58,6 +58,9 @@ pub struct MidiTake {
     pub gaps: usize,
     /// The notes the take added ([`add_retro_recording`]; zero for a record pass).
     pub notes: usize,
+    /// Of `clips`, how many are clips that were there before and had notes added to them
+    /// ([`add_retro_recording`] with `add`); the others are new.
+    pub added: usize,
 }
 
 /// Whether a record pass would record MIDI: a record-enabled MIDI or instrument track exists.
@@ -412,8 +415,10 @@ pub const MAX_RETRO_EVENTS: usize = 16_384;
 /// Input Quantize applies when it is on.
 ///
 /// With `add`, a second Retrospective Record of the same playback: nothing already on a track is
-/// cleared or stretched. A note goes into whatever MIDI clip on its track is where it was played,
-/// else into a new clip over the stretch of the range free of clips it was played in.
+/// cleared or stretched. A note goes into whatever MIDI clip on its track is where it was played
+/// (not a time- or edit-locked one, which is left as it is), else into a new clip over the stretch
+/// of the range free of such clips it was played in, laid over a locked clip there as a take
+/// recorded over it is.
 pub fn add_retro_recording(
     e: &mut Engine,
     range: Range,
@@ -438,7 +443,9 @@ pub fn add_retro_recording(
         let mut performance = crate::cmd::event_more::retro_sequence(s, range, &mut seq);
         out.notes += seq.notes.len();
         if add {
-            for cid in add_to_track(s, tid, &name, range, seq, performance) {
+            let (clips, added) = add_to_track(s, tid, &name, range, seq, performance);
+            out.added += added;
+            for cid in clips {
                 if !out.clips.contains(&cid) {
                     out.clips.push(cid);
                 }
@@ -460,8 +467,10 @@ pub fn add_retro_recording(
 
 /// [`add_retro_recording`] with `add` for track `tid`: `seq` and `performance` (ticks from
 /// `range.start`, their notes in the same order) go into the clips they were played in, or new
-/// clips over the free stretches of `range` they were played in. The clips they went into.
-fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Sequence, performance: Sequence) -> Vec<ClipId> {
+/// clips over the free stretches of `range` they were played in (a locked clip is left as it is
+/// and counts as free: a new clip goes over it, as a take recorded over it does). The clips they
+/// went into, and how many of them were there before.
+fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Sequence, performance: Sequence) -> (Vec<ClipId>, usize) {
     let sr = s.sample_rate;
     let tick = |s: &Session, at: Samples| s.tempo.samples_to_ticks(at, sr);
     let base = tick(s, range.start);
@@ -471,12 +480,15 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
         Clip(ClipId),
         Free(Samples, Samples),
     }
-    // The clips on the track: number, span in ticks and in samples, and whether it is a MIDI clip.
+    // The clips on the track a note may go into: number, span in ticks and in samples, and
+    // whether it is a MIDI clip. A time- or edit-locked clip is left as it is, as by a take
+    // recorded over it: what was played there goes into a clip of its own laid over it.
     let clips: Vec<(ClipId, i64, i64, Samples, Samples, bool)> = s
         .track(tid)
         .map(|t| {
             t.clips()
                 .iter()
+                .filter(|c| !crate::edit::locked(c))
                 .map(|c| {
                     let end = c.start.saturating_add(c.length);
                     (c.id, tick(s, c.start), tick(s, end), c.start, end, matches!(c.content, ClipContent::Midi { .. }))
@@ -555,11 +567,13 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
         });
     }
     let mut out = Vec::new();
+    let mut added = 0;
     for (h, mut add, mut played) in adds {
         add.sort();
         played.sort();
         match h {
             Home::Clip(cid) => {
+                added += 1;
                 let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { continue };
                 let earlier = sequence.clone();
                 sequence.notes.extend(add.notes);
@@ -579,7 +593,7 @@ fn add_to_track(s: &mut Session, tid: TrackId, name: &str, range: Range, seq: Se
             }
         }
     }
-    out
+    (out, added)
 }
 
 /// A key pressed and not released later in `events` gets a release where it was pressed: the
@@ -774,6 +788,38 @@ mod tests {
                 _ => true,
             }
         })
+    }
+
+    #[test]
+    fn a_second_retrospective_take_leaves_a_locked_clip_as_it_is() {
+        for time_lock in [false, true] {
+            let mut e = Engine::default();
+            let keys = armed(&mut e, "Keys", "none");
+            let inputs = midi_record_inputs(&e);
+            let loop_range = Range::new(0, 96_000);
+            let first = [ev(12_000, 0, 0x90, 60, 100), ev(18_000, 0, 0x80, 60, 0)];
+            let a = add_retro_recording(&mut e, loop_range, &first, &["Keys".to_string()], &inputs, false).clips[0];
+            {
+                let c = e.session_mut().find_clip_mut(a).unwrap();
+                if time_lock {
+                    c.time_locked = true;
+                } else {
+                    c.edit_locked = true;
+                }
+            }
+            let before = e.session().find_clip(a).map(|(_, c)| c.clone()).unwrap();
+            let originals = e.session().midi_originals.get(&a.0).cloned();
+            let second = [ev(36_000, 0, 0x90, 64, 100), ev(42_000, 0, 0x80, 64, 0)];
+            let take = add_retro_recording(&mut e, loop_range, &second, &["Keys".to_string()], &inputs, true);
+            let after = e.session().find_clip(a).map(|(_, c)| c.clone()).unwrap();
+            assert_eq!(after, before, "the locked clip is not changed (time lock {time_lock})");
+            assert_eq!(e.session().midi_originals.get(&a.0).cloned(), originals);
+            // As a take recorded over a locked clip: a clip of its own over it, the locked clip kept whole.
+            assert_eq!(take.clips.len(), 1);
+            assert_ne!(take.clips[0], a);
+            assert_eq!(take.added, 0);
+            assert!(clip_notes(&e, keys).iter().any(|(_, n)| n.contains(&(64, 1440))), "the note is kept: {:?}", clip_notes(&e, keys));
+        }
     }
 
     #[test]
