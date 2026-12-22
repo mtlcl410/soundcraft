@@ -22,6 +22,11 @@ const RESTARTED: &str = "Restarted during the count-off: nothing was recorded.";
 /// The status line in Record Ready.
 const RECORD_READY: &str = "Record Ready: press Play or Space to record. Record again or Stop cancels.";
 
+/// The status line when Half-Speed is refused in Record Ready, as the command's error shows it.
+fn half_speed_refused() -> String {
+    crate::localization::error_text(&soundcraft_engine::EngineError::Unsupported(soundcraft_engine::HALF_SPEED_RECORD_REFUSED.into()).to_string())
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -162,7 +167,7 @@ impl SoundApp {
     }
 
     /// Leave Record Ready without recording: nothing is recorded and no undo step is made. Its
-    /// status line message goes with it; a later message stays. The log names the caller, so an
+    /// status line messages (armed, half speed refused) go with it; a later message stays. The log names the caller, so an
     /// unexpected end can be traced.
     #[track_caller]
     pub(crate) fn leave_record_ready(&mut self) {
@@ -170,7 +175,13 @@ impl SoundApp {
             return;
         }
         log::info!("Record Ready off ({})", std::panic::Location::caller());
-        if self.ui.status == crate::localization::text(RECORD_READY) {
+        self.clear_record_ready_message();
+    }
+
+    /// Clear the status line if it still shows a Record Ready message (armed, or Half-Speed
+    /// refused); a later message stays.
+    fn clear_record_ready_message(&mut self) {
+        if self.ui.status == crate::localization::text(RECORD_READY) || self.ui.status == half_speed_refused() {
             self.ui.status.clear();
         }
     }
@@ -843,6 +854,9 @@ impl SoundApp {
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
+                    // The new document is not armed (`replace_session` cleared Record Ready): its
+                    // messages go too.
+                    self.clear_record_ready_message();
                     if let Some(p) = &self.player {
                         p.stop();
                         p.set_recording(false);
@@ -914,6 +928,8 @@ impl SoundApp {
                         self.locate(at);
                     }
                 }
+                // In Record Ready, Play Edit starts the pass as Play does.
+                TransportRequest::PlaySelection if self.record_ready() => self.start_recording(None),
                 TransportRequest::PlaySelection => {
                     self.cancel_counted_pass(RESTARTED);
                     // A range plays once and stops at its end; an insertion point plays on from
@@ -922,6 +938,10 @@ impl SoundApp {
                     let end = (!sel.is_empty()).then_some(sel.end);
                     self.start_play(sel.start, end, None);
                 }
+                // A pass cannot record at half speed: Record Ready stays for Play, and says so (as
+                // `transport.half_speed` does once Record Ready is on; this is a request queued
+                // in the same batch before it was).
+                TransportRequest::HalfSpeed if self.record_ready() => self.ui.status = half_speed_refused(),
                 TransportRequest::HalfSpeed => {
                     // During the count-off of a record pass it is a Stop: the pass goes and
                     // nothing plays.
@@ -1993,5 +2013,48 @@ mod tests {
         app.handle_transport(5.0);
         let at = app.engine.transport.position;
         assert!((480_000..482_000).contains(&at), "rolls from there: {at}");
+    }
+
+    /// Record Ready and Half-Speed queued in one batch (the command could not refuse it yet):
+    /// Half-Speed is still refused, Record Ready stays and nothing plays.
+    #[test]
+    fn half_speed_queued_with_record_ready_in_one_batch_is_refused() {
+        let mut app = armed("instrument");
+        app.engine.transport_requests.extend([TransportRequest::RecordReady, TransportRequest::HalfSpeed]);
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.record_ready() && !app.is_playing() && !app.engine.transport.recording);
+        assert_eq!(app.ui.status, half_speed_refused());
+    }
+
+    /// A take still waiting to be placed refuses Record Ready as it refuses the pass: the Record
+    /// button does not arm for a pass that cannot start, and says why.
+    #[test]
+    fn record_ready_is_refused_while_a_take_waits_to_be_placed() {
+        let mut app = armed("instrument");
+        app.take_plan = Some(soundcraft_engine::io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: Vec::new() });
+        app.run("transport.record_ready", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready() && !app.is_playing());
+        assert!(app.ui.status.contains("still waiting to be placed"), "{}", app.ui.status);
+    }
+
+    /// Opening or starting another session while armed: Record Ready ends with the old document,
+    /// and its message on the status line goes too.
+    #[test]
+    fn a_new_session_clears_the_record_ready_message() {
+        for half_speed in [false, true] {
+            let mut app = armed("instrument");
+            app.run("transport.record_ready", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            if half_speed {
+                let _ = app.run("transport.half_speed", json!({}));
+                app.handle_transport(1.0 / 60.0);
+            }
+            assert!(app.record_ready() && !app.ui.status.is_empty());
+            app.run("session.new", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert!(!app.record_ready());
+            assert!(app.ui.status.is_empty(), "half speed {half_speed}: {:?}", app.ui.status);
+        }
     }
 }
