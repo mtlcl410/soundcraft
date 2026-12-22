@@ -24,6 +24,17 @@
 
 /// Whether playback goes round `range` as a loop: a range of 64 frames or less is too short,
 /// and is played once.
+/// Play and Locate commands sent so far, by every player: the number of the next one. Counted
+/// for the whole program, so that a player opened in place of another (a new audio device) goes
+/// on from the old one's numbers, and a mark Retrospective Record waits for is never one that an
+/// earlier player already used.
+static PLAYS: AtomicU64 = AtomicU64::new(0);
+
+/// The number of a new Play or Locate ([`Player::play`], [`Player::locate`]).
+fn next_play_number() -> u64 {
+    PLAYS.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
 pub fn loops(range: Range) -> bool {
     range.len() > 64
 }
@@ -196,9 +207,6 @@ pub struct Player {
     #[cfg(not(target_arch = "wasm32"))]
     watch: Mutex<Option<(u64, std::time::Instant)>>,
     tx: Sender<Cmd>,
-    /// Play and Locate commands sent so far: the number of the last one ([`Player::play`],
-    /// [`Player::locate`]).
-    plays: AtomicU64,
     side: Mutex<Side>,
     #[cfg(not(target_arch = "wasm32"))]
     _stream: Option<cpal::Stream>,
@@ -410,7 +418,6 @@ impl Player {
                             #[cfg(not(target_arch = "wasm32"))]
                             watch: Mutex::new(None),
                             tx,
-                            plays: AtomicU64::new(0),
                             side: new_side(grx),
                             _stream: Some(stream),
                             device_name: name,
@@ -493,7 +500,6 @@ impl Player {
             fault,
             watch: Mutex::new(None),
             tx,
-            plays: AtomicU64::new(0),
             side,
             _stream: None,
             device_name: "No audio device (silent)".into(),
@@ -520,7 +526,6 @@ impl Player {
             shared,
             fault: Arc::default(),
             tx,
-            plays: AtomicU64::new(0),
             side,
             _stream: None,
             device_name: "No audio device".into(),
@@ -661,7 +666,7 @@ impl Player {
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) -> u64 {
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
-        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let id = next_play_number();
         let _ = self.tx.send(Cmd::Play { id, from, end, looped });
         id
     }
@@ -710,7 +715,7 @@ impl Player {
     /// before it in the queue for Retrospective Record ([`midi::RetroMidi::PLAY`]).
     pub fn locate(&self, at: Samples) -> u64 {
         self.shared.position.store(at, Ordering::Relaxed);
-        let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let id = next_play_number();
         let _ = self.tx.send(Cmd::Locate { id, at });
         id
     }

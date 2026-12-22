@@ -2,7 +2,7 @@
 
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-use soundcraft_model::{ClipId, MidiInput, Route};
+use soundcraft_model::{ClipContent, ClipId, MidiInput, Route};
 use std::collections::HashMap;
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
@@ -56,6 +56,8 @@ pub struct MidiTake {
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
     pub gaps: usize,
+    /// The notes the take added ([`add_retro_recording`]; zero for a record pass).
+    pub notes: usize,
 }
 
 /// Whether a record pass would record MIDI: a record-enabled MIDI or instrument track exists.
@@ -335,6 +337,34 @@ pub fn add_midi_recording_from(
     add_midi_take(e, range, range.end, pass, events, devices, inputs, same_pass)
 }
 
+/// What each track of `inputs` took of `events` over `range` (read up to `read_to`, see
+/// [`add_midi_take`]), for the tracks that took anything, and the places input was dropped.
+#[allow(clippy::type_complexity)]
+fn take_sequences(
+    s: &Session,
+    range: Range,
+    read_to: Samples,
+    pass: MidiPass,
+    events: &[MidiTakeEvent],
+    devices: &[String],
+    inputs: &[MidiRecordInput],
+) -> (usize, Vec<(TrackId, String, Sequence)>) {
+    let read = Range::new(range.start, read_to.max(range.end));
+    let gaps =
+        events.iter().take(MAX_MIDI_TAKE_EVENTS).filter(|ev| ev.status == MidiTakeEvent::LOST && ev.at >= range.start && ev.at < range.end).count()
+            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS);
+    let takes = s
+        .tracks
+        .iter()
+        .filter_map(|t| {
+            let input = inputs.iter().find(|i| i.track == t.id)?;
+            Some((t.id, t.name.clone(), recorded_sequence(s, &input.filter, &MidiInput::of(&input.route), read, pass, events, devices)))
+        })
+        .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
+        .collect();
+    (gaps, takes)
+}
+
 /// [`add_midi_recording_from`], with the notes read up to `read_to` (not before the end of
 /// `range`): a key let go after the end of the clip is a note that runs past it, held as long as
 /// it was. The clips span `range`.
@@ -354,21 +384,8 @@ fn add_midi_take(
     if range.len() <= 0 {
         return out;
     }
-    let read = Range::new(range.start, read_to.max(range.end));
-    out.gaps =
-        events.iter().take(MAX_MIDI_TAKE_EVENTS).filter(|ev| ev.status == MidiTakeEvent::LOST && ev.at >= range.start && ev.at < range.end).count()
-            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS);
-    let takes: Vec<(TrackId, String, Sequence)> = {
-        let s = e.session();
-        s.tracks
-            .iter()
-            .filter_map(|t| {
-                let input = inputs.iter().find(|i| i.track == t.id)?;
-                Some((t.id, t.name.clone(), recorded_sequence(s, &input.filter, &MidiInput::of(&input.route), read, pass, events, devices)))
-            })
-            .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
-            .collect()
-    };
+    let (gaps, takes) = take_sequences(e.session(), range, read_to, pass, events, devices, inputs);
+    out.gaps = gaps;
     for (tid, name, seq) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
@@ -392,32 +409,75 @@ pub const MAX_RETRO_EVENTS: usize = 16_384;
 /// as long as it was held. Only the last [`MAX_RETRO_EVENTS`] events count. A key still down at
 /// the end (let go after Stop, which is not seen) is the shortest note. The notes as played are
 /// kept for Restore Performance, and Input Quantize applies when it is on.
-pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[MidiRecordInput]) -> MidiTake {
+pub fn add_retro_recording(
+    e: &mut Engine,
+    range: Range,
+    events: &[MidiTakeEvent],
+    devices: &[String],
+    inputs: &[MidiRecordInput],
+    made: &[ClipId],
+) -> MidiTake {
     let before = e.session_arc();
+    let mut out = MidiTake::default();
+    if range.len() <= 0 {
+        return out;
+    }
     // The cap first: the releases added below must not push out what was played.
     let mut events = events[events.len().saturating_sub(MAX_RETRO_EVENTS)..].to_vec();
     release_keys_still_down(&mut events);
     let read_to = events.iter().map(|x| x.at.saturating_add(1)).max().unwrap_or(range.end);
-    let take = add_midi_take(e, range, read_to, MidiPass::Linear, &events, devices, inputs, true);
-    for cid in &take.clips {
-        notes_start_in_clip(e.session_mut(), *cid);
-        crate::cmd::event_more::quantize_retro_clip(e.session_mut(), *cid);
+    let (gaps, takes) = take_sequences(e.session(), range, read_to, MidiPass::Linear, &events, devices, inputs);
+    out.gaps = gaps;
+    for (tid, name, mut seq) in takes {
+        let s = e.session_mut();
+        let performance = crate::cmd::event_more::retro_sequence(s, range, &mut seq);
+        out.notes += seq.notes.len();
+        // Into a clip an earlier Retrospective Record of this playback made that holds the range.
+        let into = made.iter().copied().find(|cid| {
+            s.find_clip(*cid).is_some_and(|(t, c)| {
+                t == tid && c.start <= range.start && c.start.saturating_add(c.length) >= range.end && matches!(c.content, ClipContent::Midi { .. })
+            })
+        });
+        match into {
+            Some(cid) => {
+                merge_into_clip(s, cid, range.start, seq, performance);
+                out.clips.push(cid);
+            }
+            None => {
+                let cid = s.new_clip_id();
+                crate::edit::place_clip(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
+                s.midi_originals.insert(cid.0, performance);
+                out.clips.push(cid);
+            }
+        }
     }
-    if !take.clips.is_empty() {
+    if !out.clips.is_empty() {
         e.push_undo("Retrospective Record", before);
     }
-    take
+    out
 }
 
-/// What starts in the last samples of clip `cid`, read past its end, starts on its last tick,
-/// where it still plays.
-fn notes_start_in_clip(s: &mut Session, cid: ClipId) {
+/// Add `seq` (ticks from `at`), and its notes as played (`performance`), to MIDI clip `cid`,
+/// which starts at or before `at`: what the clip holds stays.
+fn merge_into_clip(s: &mut Session, cid: ClipId, at: Samples, seq: Sequence, performance: Sequence) {
     let sr = s.sample_rate;
-    let Some((start, end)) = s.find_clip(cid).map(|(_, c)| (c.start, c.start.saturating_add(c.length))) else { return };
-    let last = s.tempo.samples_to_ticks(end, sr).saturating_sub(s.tempo.samples_to_ticks(start, sr)).saturating_sub(1).max(0);
-    let Some(soundcraft_model::ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return };
-    sequence.notes.iter_mut().for_each(|n| n.start = n.start.min(last));
-    sequence.ctrls.iter_mut().for_each(|c| c.tick = c.tick.min(last));
+    let Some(start) = s.find_clip(cid).map(|(_, c)| c.start) else { return };
+    let shift = s.tempo.samples_to_ticks(at, sr).saturating_sub(s.tempo.samples_to_ticks(start, sr)).max(0);
+    let moved = |mut q: Sequence| {
+        q.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(shift));
+        q.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_add(shift));
+        q
+    };
+    let (seq, performance) = (moved(seq), moved(performance));
+    let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return };
+    let earlier = sequence.clone();
+    sequence.notes.extend(seq.notes);
+    sequence.ctrls.extend(seq.ctrls);
+    sequence.sort();
+    let original = s.midi_originals.entry(cid.0).or_insert(earlier);
+    original.notes.extend(performance.notes);
+    original.ctrls.extend(performance.ctrls);
+    original.sort();
 }
 
 /// A key pressed and not released later in `events` gets a release where it was pressed: the
@@ -533,7 +593,7 @@ mod tests {
         let events = [ev(49_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
         let range = Range::new(48_000, 60_001);
         let inputs = midi_record_inputs(&e);
-        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs, &[]);
         assert_eq!(take.clips.len(), 1);
         assert_eq!(sequence(&e, keys, range).notes[0].start, 0, "quantized to the beat");
         assert_eq!(e.session().midi_originals.get(&take.clips[0].0).map(|s| s.notes[0].start), Some(40), "as played: 1000 samples late");
@@ -552,7 +612,7 @@ mod tests {
         // Key 60 let go 24 000 samples after the clip end; key 62 pressed in the last sample.
         let events = [ev(84_000, 0, 0x90, 60, 100), ev(95_999, 0, 0x90, 62, 100), ev(96_100, 0, 0x80, 62, 0), ev(120_000, 0, 0x80, 60, 0)];
         let inputs = midi_record_inputs(&e);
-        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs, &[]);
         assert_eq!(take.clips.len(), 1);
         let clip = e.session().find_clip(take.clips[0]).map(|(_, c)| (c.start, c.length)).unwrap();
         assert_eq!(clip, (0, 96_000), "the clip spans the range");

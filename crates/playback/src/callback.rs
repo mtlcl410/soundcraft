@@ -239,6 +239,12 @@ pub(crate) struct AudioState {
     /// one heard in a later round goes after a mark with the number of rounds between
     /// (`MidiFeed::retro`).
     retro_lap: u32,
+    /// Where the last event kept for Retrospective Record was heard, in round `retro_lap`: one
+    /// that a late callback would place before it goes there instead, as a take keeps its order.
+    retro_reach: Samples,
+    /// A Locate moved the transport past the end of the loop it plays: the render's next jump to
+    /// the loop start is that move, not a round of the loop.
+    moved_past_loop: bool,
     /// The transport stopped while playing (the audio clock then), and the mark of that Stop is
     /// not in the retrospective queue yet: what arrives after the queue was read and was played
     /// up to the Stop is still kept, ahead of the mark, by the next read of the queue.
@@ -329,6 +335,8 @@ impl AudioState {
             started_at: 0,
             laps: 0,
             retro_lap: 0,
+            retro_reach: Samples::MIN,
+            moved_past_loop: false,
             retro_until: None,
             #[cfg(test)]
             before_commands: None,
@@ -436,6 +444,8 @@ impl AudioState {
                     self.started_at = from;
                     self.laps = 0;
                     self.retro_lap = 0;
+                    self.retro_reach = Samples::MIN;
+                    self.moved_past_loop = false;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
@@ -481,6 +491,7 @@ impl AudioState {
                     // No round of the loop lies between what was played before the move and
                     // after it.
                     self.retro_lap = self.laps;
+                    self.retro_reach = Samples::MIN;
                     self.midi_stopped = None;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
@@ -489,7 +500,13 @@ impl AudioState {
                     self.pos = at;
                     self.heard_from = at;
                     self.rounds = 0;
-                    self.started_at = at;
+                    // Past the loop end the playback goes on from the loop start: that is the
+                    // first place heard.
+                    self.moved_past_loop = self.looped.is_some_and(|l| at >= l.end);
+                    self.started_at = match self.looped {
+                        Some(l) if self.moved_past_loop => l.start,
+                        _ => at,
+                    };
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
@@ -737,9 +754,14 @@ impl AudioState {
             if let Some(age) = retro_age
                 && !take.within(stamp)
             {
-                let (at, lap) = take.heard_at(age);
+                let (mut at, mut lap) = take.heard_at(age);
+                // Not before the last one kept: a callback that ran late reaches back too far.
+                if lap < self.retro_lap || (lap == self.retro_lap && at < self.retro_reach) {
+                    (at, lap) = (self.retro_reach, self.retro_lap);
+                }
                 if feed.retro(at, &e, lap.saturating_sub(self.retro_lap), pass.looped.map_or(at, |l| l.end)) {
-                    self.retro_lap = self.retro_lap.max(lap);
+                    self.retro_lap = lap;
+                    self.retro_reach = at;
                 }
             }
             // From before its port's loss: its release may be among what was lost.
@@ -823,8 +845,11 @@ impl AudioState {
             self.pos = l.start;
             // From the next round on, the loop start is the first position heard.
             self.heard_from = l.start;
-            self.rounds = self.rounds.saturating_add(1);
-            self.laps = self.laps.saturating_add(1);
+            // A Locate past the loop end lands here at once: no round was played.
+            if !std::mem::take(&mut self.moved_past_loop) {
+                self.rounds = self.rounds.saturating_add(1);
+                self.laps = self.laps.saturating_add(1);
+            }
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
