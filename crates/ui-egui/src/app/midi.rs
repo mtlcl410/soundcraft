@@ -473,15 +473,14 @@ impl SoundApp {
                 }
                 _ => self.retro.clear(),
             }
-            let new = take.clips.len().saturating_sub(take.added);
-            let mut status = crate::localized_format!("Retrospective Record: {n} clip(s)", n = new);
-            if take.added > 0 {
-                status = format!("{status}; {}", crate::localized_format!("added notes to {n} clip(s)", n = take.added));
-            }
-            if lost > 0 {
-                status = format!("{status}; {}", crate::localization::text("some of what was played was lost"));
-            }
-            self.ui.status = status;
+            // New clips, and clips that were there and got what was played added to them.
+            let (new, added) = (take.clips.len().saturating_sub(take.added), take.added);
+            let status = match (new, added) {
+                (n, 0) => crate::localized_format!("Retrospective Record: {n} clip(s)", n = n),
+                (0, m) => crate::localized_format!("Retrospective Record: added to {m} clip(s)", m = m),
+                (n, m) => crate::localized_format!("Retrospective Record: {n} new clip(s), added to {m} clip(s)", n = n, m = m),
+            };
+            self.ui.status = if lost > 0 { format!("{status}. {}", crate::localization::text("Some of what was played was lost.")) } else { status };
         }
         self.tell_unconfirmed_stop(confirmed);
         Ok(
@@ -1168,6 +1167,7 @@ mod tests {
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["recorded"], 1, "only the notes it added");
             assert_eq!(clips(&app, keys), [(0, 96_000, vec![(960, 240), (1440, 240)])], "the first one's notes are kept");
+            assert_eq!(app.ui.status, "Retrospective Record: added to 1 clip(s)");
             app.run("edit.undo", json!({})).unwrap();
             assert_eq!(clips(&app, keys), [(0, 96_000, vec![(960, 240)])], "undo takes back only the second");
         }
