@@ -432,16 +432,26 @@ pub fn add_retro_recording(
         let s = e.session_mut();
         let performance = crate::cmd::event_more::retro_sequence(s, range, &mut seq);
         out.notes += seq.notes.len();
-        // Into a clip an earlier Retrospective Record of this playback made that holds the range.
-        let into = made.iter().copied().find(|cid| {
-            s.find_clip(*cid).is_some_and(|(t, c)| {
-                t == tid && c.start <= range.start && c.start.saturating_add(c.length) >= range.end && matches!(c.content, ClipContent::Midi { .. })
+        // Clips an earlier Retrospective Record of this playback made on this track that reach into
+        // the range (possibly trimmed, moved or cut in pieces since): the notes go into them, and
+        // nothing of them is cleared.
+        let targets: Vec<ClipId> = made
+            .iter()
+            .copied()
+            .filter(|cid| {
+                s.find_clip(*cid).is_some_and(|(t, c)| {
+                    t == tid && c.start < range.end && c.start.saturating_add(c.length) > range.start && matches!(c.content, ClipContent::Midi { .. })
+                })
             })
-        });
-        match into {
-            Some(cid) => {
-                merge_into_clip(s, cid, range.start, seq, performance);
-                out.clips.push(cid);
+            .collect();
+        let overlap = |s: &Session, cid: &ClipId| {
+            s.find_clip(*cid).map_or(0, |(_, c)| c.start.saturating_add(c.length).min(range.end).saturating_sub(c.start.max(range.start)))
+        };
+        match targets.iter().copied().max_by_key(|cid| overlap(s, cid)) {
+            Some(primary) => {
+                cover_range(s, tid, primary, range);
+                add_to_clips(s, &targets, primary, range.start, seq, performance);
+                out.clips.push(primary);
             }
             None => {
                 let cid = s.new_clip_id();
@@ -457,27 +467,91 @@ pub fn add_retro_recording(
     out
 }
 
-/// Add `seq` (ticks from `at`), and its notes as played (`performance`), to MIDI clip `cid`,
-/// which starts at or before `at`: what the clip holds stays.
-fn merge_into_clip(s: &mut Session, cid: ClipId, at: Samples, seq: Sequence, performance: Sequence) {
+/// Stretch MIDI clip `cid` on track `tid` to cover `range`, as far as the clips next to it on
+/// the track leave room: its notes stay where they are on the timeline.
+fn cover_range(s: &mut Session, tid: TrackId, cid: ClipId, range: Range) {
     let sr = s.sample_rate;
-    let Some(start) = s.find_clip(cid).map(|(_, c)| c.start) else { return };
-    let shift = s.tempo.samples_to_ticks(at, sr).saturating_sub(s.tempo.samples_to_ticks(start, sr)).max(0);
-    let moved = |mut q: Sequence| {
+    let Some((start, end)) = s.find_clip(cid).map(|(_, c)| (c.start, c.start.saturating_add(c.length))) else { return };
+    let others: Vec<(Samples, Samples)> = s
+        .track(tid)
+        .map(|t| t.clips().iter().filter(|c| c.id != cid).map(|c| (c.start, c.start.saturating_add(c.length))).collect())
+        .unwrap_or_default();
+    let left = others.iter().filter(|(_, e)| *e <= start).map(|(_, e)| *e).max().unwrap_or(Samples::MIN);
+    let right = others.iter().filter(|(b, _)| *b >= end).map(|(b, _)| *b).min().unwrap_or(Samples::MAX);
+    let new_start = range.start.min(start).max(left);
+    let new_end = range.end.max(end).min(right);
+    let shift = s.tempo.samples_to_ticks(start, sr).saturating_sub(s.tempo.samples_to_ticks(new_start, sr)).max(0);
+    let moved = |q: &mut Sequence| {
         q.notes.iter_mut().for_each(|n| n.start = n.start.saturating_add(shift));
         q.ctrls.iter_mut().for_each(|c| c.tick = c.tick.saturating_add(shift));
-        q
     };
-    let (seq, performance) = (moved(seq), moved(performance));
-    let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return };
-    let earlier = sequence.clone();
-    sequence.notes.extend(seq.notes);
-    sequence.ctrls.extend(seq.ctrls);
-    sequence.sort();
-    let original = s.midi_originals.entry(cid.0).or_insert(earlier);
-    original.notes.extend(performance.notes);
-    original.ctrls.extend(performance.ctrls);
-    original.sort();
+    if let Some(o) = s.midi_originals.get_mut(&cid.0) {
+        moved(o);
+    }
+    let Some(c) = s.find_clip_mut(cid) else { return };
+    if let ClipContent::Midi { sequence } = &mut c.content {
+        moved(sequence);
+    }
+    c.start = new_start;
+    c.length = new_end.saturating_sub(new_start).max(1);
+}
+
+/// Add `seq` (ticks from `at`), and its notes as played (`performance`), to the MIDI clips
+/// `targets`: each note and controller to the one it starts in, else to `primary`. What the clips
+/// hold stays.
+fn add_to_clips(s: &mut Session, targets: &[ClipId], primary: ClipId, at: Samples, seq: Sequence, performance: Sequence) {
+    let sr = s.sample_rate;
+    let base = s.tempo.samples_to_ticks(at, sr);
+    // Each target's span in ticks.
+    let spans: Vec<(ClipId, i64, i64)> = targets
+        .iter()
+        .filter_map(|cid| {
+            s.find_clip(*cid)
+                .map(|(_, c)| (*cid, s.tempo.samples_to_ticks(c.start, sr), s.tempo.samples_to_ticks(c.start.saturating_add(c.length), sr)))
+        })
+        .collect();
+    let home = |tick: i64| -> (ClipId, i64) {
+        let abs = base.saturating_add(tick);
+        let (cid, from, _) = spans
+            .iter()
+            .copied()
+            .find(|(_, b, e)| (*b..*e).contains(&abs))
+            .or_else(|| spans.iter().copied().find(|(c, _, _)| *c == primary))
+            .unwrap_or((primary, base, base));
+        (cid, abs.saturating_sub(from))
+    };
+    let mut adds: HashMap<ClipId, (Sequence, Sequence)> = HashMap::new();
+    for mut n in seq.notes {
+        let (cid, t) = home(n.start);
+        n.start = t;
+        adds.entry(cid).or_default().0.notes.push(n);
+    }
+    for mut c in seq.ctrls {
+        let (cid, t) = home(c.tick);
+        c.tick = t;
+        adds.entry(cid).or_default().0.ctrls.push(c);
+    }
+    for mut n in performance.notes {
+        let (cid, t) = home(n.start);
+        n.start = t;
+        adds.entry(cid).or_default().1.notes.push(n);
+    }
+    for mut c in performance.ctrls {
+        let (cid, t) = home(c.tick);
+        c.tick = t;
+        adds.entry(cid).or_default().1.ctrls.push(c);
+    }
+    for (cid, (add, played)) in adds {
+        let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { continue };
+        let earlier = sequence.clone();
+        sequence.notes.extend(add.notes);
+        sequence.ctrls.extend(add.ctrls);
+        sequence.sort();
+        let original = s.midi_originals.entry(cid.0).or_insert(earlier);
+        original.notes.extend(played.notes);
+        original.ctrls.extend(played.ctrls);
+        original.sort();
+    }
 }
 
 /// A key pressed and not released later in `events` gets a release where it was pressed: the
@@ -600,6 +674,59 @@ mod tests {
         assert_eq!(e.undo_label(), Some("Retrospective Record"));
         e.run("edit.undo").unwrap();
         assert!(e.session().track(keys).unwrap().clips().is_empty());
+    }
+
+    /// The notes (pitch, absolute tick) of every clip on `t`, with each clip's (start, length).
+    fn clip_notes(e: &Engine, t: TrackId) -> Vec<((Samples, Samples), Vec<(u8, i64)>)> {
+        let s = e.session();
+        s.track(t)
+            .unwrap()
+            .clips()
+            .iter()
+            .map(|c| {
+                let base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+                let ClipContent::Midi { sequence } = &c.content else { return ((c.start, c.length), vec![]) };
+                ((c.start, c.length), sequence.notes.iter().map(|n| (n.pitch, base + n.start)).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_retrospective_take_adds_to_the_first_clip_after_it_was_trimmed_and_extends_it() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let inputs = midi_record_inputs(&e);
+        let loop_range = Range::new(0, 96_000);
+        let first = [ev(12_000, 0, 0x90, 60, 100), ev(18_000, 0, 0x80, 60, 0)];
+        let take = add_retro_recording(&mut e, loop_range, &first, &["Keys".to_string()], &inputs, &[]);
+        let a = take.clips[0];
+        // Its end trimmed back to 48 000 between the two.
+        e.session_mut().find_clip_mut(a).unwrap().length = 48_000;
+        let second = [ev(72_000, 0, 0x90, 64, 100), ev(78_000, 0, 0x80, 64, 0)];
+        let take = add_retro_recording(&mut e, loop_range, &second, &["Keys".to_string()], &inputs, &[a]);
+        assert_eq!(take.clips, [a]);
+        assert_eq!(clip_notes(&e, keys), [((0, 96_000), vec![(60, 480), (64, 2880)])], "the first clip's note stays; it covers the range again");
+        e.run("edit.undo").unwrap();
+        assert_eq!(clip_notes(&e, keys), [((0, 48_000), vec![(60, 480)])]);
+    }
+
+    #[test]
+    fn a_second_retrospective_take_never_clears_the_pieces_of_the_first_clip() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let inputs = midi_record_inputs(&e);
+        let loop_range = Range::new(0, 96_000);
+        let first = [ev(12_000, 0, 0x90, 60, 100), ev(18_000, 0, 0x80, 60, 0), ev(60_000, 0, 0x90, 62, 100), ev(66_000, 0, 0x80, 62, 0)];
+        let a = add_retro_recording(&mut e, loop_range, &first, &["Keys".to_string()], &inputs, &[]).clips[0];
+        // Separated at 48 000 into two clips, the second with a new number.
+        e.execute("edit.separate", &json!({"tracks": [keys.0], "at": 48_000})).unwrap();
+        assert_eq!(e.session().track(keys).unwrap().clips().len(), 2);
+        let second = [ev(24_000, 0, 0x90, 64, 100), ev(30_000, 0, 0x80, 64, 0), ev(84_000, 0, 0x90, 65, 100), ev(90_000, 0, 0x80, 65, 0)];
+        add_retro_recording(&mut e, loop_range, &second, &["Keys".to_string()], &inputs, &[a]);
+        let all: Vec<(u8, i64)> = clip_notes(&e, keys).into_iter().flat_map(|(_, n)| n).collect();
+        for (pitch, tick) in [(60, 480), (62, 2400), (64, 960), (65, 3360)] {
+            assert!(all.contains(&(pitch, tick)), "{pitch} at {tick} is kept: {all:?}");
+        }
     }
 
     #[test]
