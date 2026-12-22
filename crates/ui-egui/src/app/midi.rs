@@ -376,6 +376,12 @@ impl SoundApp {
 
     fn retro_record(&mut self, p: &serde_json::Value) -> Result<serde_json::Value, String> {
         use soundcraft_engine::io::MidiTakeEvent;
+        // Transport requests made before this command (a Stop sent just before it, read in the
+        // same frame) take effect first: otherwise the playback would still seem to run, and the
+        // buffer would start over for a playback that is already stopping.
+        if !self.engine.transport_requests.is_empty() {
+            self.handle_transport(0.0);
+        }
         let confirmed = self.await_retro_stop();
         if self.retro.is_empty() {
             let message = "Retrospective Record: nothing was played on a MIDI input during the last playback".to_string();
@@ -1204,6 +1210,26 @@ mod tests {
             let got = clips(&app, keys);
             assert_eq!(got[0], (0, 74_001, vec![(960, 2000)]), "the first clip is whole: {got:?}");
             assert_eq!(got[1].0, 74_001);
+        }
+
+        #[test]
+        fn a_stop_sent_just_before_a_retrospective_record_takes_effect_first() {
+            let (mut app, keys, _) = app();
+            app.retro.begin(0, None);
+            app.engine.transport.playing = true;
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(30_000, 0x80, 60, 0)]);
+            app.engine.transport.position = 72_000;
+            // A script sends Stop and Retrospective Record back to back: both are read before the
+            // UI applies the Stop.
+            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Stop);
+            app.run("event.retrospective_record", json!({})).unwrap();
+            assert!(!app.is_playing(), "the Stop was applied first");
+            assert_eq!(clips(&app, keys), [(0, 72_000, vec![(960, 240)])]);
+            // Something that comes in after (a controller sent at Stop, say) is not a new playback.
+            app.retro.keep(&[ev(72_500, 0xB0, 64, 0)]);
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 0, "{r}");
+            assert_eq!(clips(&app, keys).len(), 1);
         }
 
         #[test]
