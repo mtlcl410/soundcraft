@@ -71,6 +71,25 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
 }
 
+/// A looked-up device's identity as the audio system keeps it, which unlike its name no other
+/// device shares.
+pub(crate) trait Identified {
+    fn uid(&self) -> Option<String>;
+}
+
+impl Identified for cpal::Device {
+    fn uid(&self) -> Option<String> {
+        self.id().ok().map(|id| id.id().to_owned())
+    }
+}
+
+/// What tells whether an output and an input are one device (see [`opens_first`]): the identity
+/// the audio system keeps for it (the device UID on Core Audio, the driver on ASIO), not the
+/// name, which two devices can share.
+pub(crate) fn identity<D: Identified>(d: &D) -> Option<String> {
+    d.uid()
+}
+
 /// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
 /// read. Only formats the playback path can convert are considered.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
@@ -149,15 +168,19 @@ pub(crate) fn supported_format_config(
 }
 
 /// Whether the input opens before the output under audio system `host`, with `names` reading the
-/// output and input device names: where the audio system calls a device's input and output
-/// callbacks one after the other in each device cycle, in the order the streams opened (ASIO,
-/// Core Audio), and the input and output are that one device. The output callback then mixes the
-/// input of the same cycle. WASAPI and the others run the two on their own threads, and two
-/// devices run on their own clocks: the order gains nothing there, and the input waits for the
-/// first record or monitor instead (an input opened at launch lights the microphone indicator).
+/// output and input device identities (see [`identity`]): where the audio system calls a device's
+/// input and output callbacks one after the other in each device cycle, in the order the streams
+/// opened (ASIO, Core Audio), and the input and output are that one device. The output callback
+/// then mixes the input of the same cycle. WASAPI and the others run the two on their own threads,
+/// and two devices run on their own clocks: the order gains nothing there, and the input waits for
+/// the first record or monitor instead (an input opened at launch lights the microphone
+/// indicator). Two devices can share a name: a Bluetooth headset on macOS lists its microphone and
+/// its speakers as two Core Audio devices of one name, and opening the microphone switches the
+/// headset to its call mode, which lowers the playback quality too. Their identities differ, so
+/// the microphone waits like any other second device.
 ///
-/// Reading the names lists the host's devices, on the UI thread at every open and reopen, so the
-/// audio system is checked first and `names` is called only on ASIO and Core Audio.
+/// Reading the identities lists the host's devices, on the UI thread at every open and reopen, so
+/// the audio system is checked first and `names` is called only on ASIO and Core Audio.
 fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
     in_open_order(host) && {
         let (output, input) = names();
@@ -166,7 +189,7 @@ fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<Strin
 }
 
 /// Open the input and the output under audio system `host`, the input first where
-/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` names one,
+/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` identifies one,
 /// and `open_output` gets the output device when it was found here, else `None` and looks it up
 /// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
 ///
@@ -383,6 +406,33 @@ mod tests {
             let names = || (output.map(str::to_owned), input.map(str::to_owned));
             assert_eq!(opens_first(host, names), first, "{host}: {output:?} / {input:?}");
         }
+    }
+
+    #[test]
+    fn a_headset_listed_as_two_devices_of_one_name_does_not_open_its_input_first() {
+        // A Bluetooth headset on macOS lists its microphone and its speakers as two Core Audio
+        // devices that share one name. Opening the microphone switches the headset to its call
+        // mode, which also lowers the playback quality, so it must wait for a record or monitor.
+        struct Device {
+            name: &'static str,
+            uid: &'static str,
+        }
+        impl Identified for Device {
+            fn uid(&self) -> Option<String> {
+                Some(self.uid.to_owned())
+            }
+        }
+        let headset =
+            |output: bool| Some(Device { name: "Headset", uid: if output { "00-11-22-33-44-55:output" } else { "00-11-22-33-44-55:input" } });
+        let (output, input) =
+            open_in_order("CoreAudio", headset, identity, |_| false, |d: &Device| Some(d.uid), |d: Option<&Device>| d.map(|d| d.uid));
+        assert_eq!(input, None, "the headset's microphone opened at launch");
+        assert_eq!(output, None, "two devices: the output looks itself up, as on any second device");
+        assert_eq!(headset(true).map(|d| d.name), headset(false).map(|d| d.name), "the two share a name");
+        // One interface, one device: its input still opens first.
+        let interface = |_output: bool| Some(Device { name: "Fireface UFX (23693403)", uid: "AppleUSBAudioEngine:RME:Fireface UFX:23693403" });
+        let (_, input) = open_in_order("CoreAudio", interface, identity, |_| false, |d: &Device| Some(d.uid), |_| ());
+        assert!(input.is_some(), "one device's input no longer opens first");
     }
 
     #[test]

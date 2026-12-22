@@ -264,7 +264,7 @@ impl Player {
             record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
         };
         let (player, input) =
-            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+            devices::open_in_order(host.id().name(), find, devices::identity, set_rate, open_input, |d| Player::with_device(session, cfg, d));
         let input = input.filter(|_| {
             let kept = input_survives_output_open(host.id().name(), player.output_retried);
             if !kept {
