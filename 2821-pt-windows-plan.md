@@ -4,8 +4,8 @@ PR #2821 (Retrospective Record), PR branch `pt8/retrospective-record` stays at *
 
 | Branch (fork mtlcl410, TEST ONLY, fast-forward pushed 2026-12-22) | Head | Host |
 |---|---|---|
-| wintest/2821-pt | 49dfb0341faf61f06a15d195a97f2cbc9a45910c (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
-| wintest/2821-pt-with-1737 | a7b813d6c306c1b19d47e2d4656a4aaa09962057 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
+| wintest/2821-pt | d2e3993fcde91d94e155767994dd867e1d776bcd (e03a41264 + merge of main 1965d66d4 with the MIDI Input Filter wired in + the adversarial-review fixes) | WASAPI |
+| wintest/2821-pt-with-1737 | 838321755dfd1ffadc07da81d922b46a32848978 (fast-forward of a8294e2ed; tree = C0 head wintest/c0-1736-1737-main 55dde7292 (#1736 + #1737 + main) merged with wintest/2821-pt) | ASIO4ALL (per-exe host profile, Model 12, check 25 PASS first) |
 
 This REPLACES the 12-21 version of this item (mq89 on e03a41264 / a8294e2ed): run only these heads.
 
@@ -39,7 +39,7 @@ target dir per worktree (delete it afterwards). JOBS: CARGO_BUILD_JOBS=4 for the
 builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; Model 12 48 kHz; 120 bpm.
 
 1. `cargo build --release -p soundcraft`; `cargo test -p soundcraft-playback -p soundcraft-engine -p soundcraft-ui-egui --lib`
-   (Mac: 165 / 833 / 789 at 49dfb0341faf61f06a15d195a97f2cbc9a45910c; 228 / 843 / 814 at a7b813d6c306c1b19d47e2d4656a4aaa09962057).
+   (Mac: 165 / 834 / 789 at d2e3993fcde91d94e155767994dd867e1d776bcd; 228 / 844 / 814 at 838321755dfd1ffadc07da81d922b46a32848978).
    New tests: playback `retrospective_midi_held_over_many_rounds_gets_one_mark_with_the_number_of_rounds`,
    `retrospective_midi_heard_before_the_play_stays_at_the_play_start_after_many_short_rounds`,
    `retrospective_midi_that_arrives_after_the_queue_was_read_and_before_the_stop_comes_ahead_of_its_mark`,
@@ -74,12 +74,15 @@ builds at once. Setup as HANDSON-PLAN §15: `keys` instrument on `SYN`, armed; M
    - F2 loop 1.0-3.0: C3 at 1.3, D3 at 2.5, Retro at 2.8 while playing, `edit.separate {tracks: [keys], at: 96000}`, E3 at
      1.6 in the next round, Stop, Retro (x3): two pieces, 48000+48000 with C3 and E3, 96000+48000 with D3; nothing cleared;
      one Undo removes only E3.
+   - F2L as F2, but instead of the cut, `clip.edit_lock {clips: [<first clip id>], value: true}` (x3): the locked clip keeps
+     C3 and D3 only, unchanged and still locked; E3 goes into a new clip laid over it; status "Retrospective Record: 1 clip(s)";
+     one Undo removes only the new clip. Unlock it afterwards.
    - LOOP2 loop 1.0-3.0: C3 at 1.5, Retro at 2.2 while playing, E3 at 1.3 in the next round, Stop, Retro (x3): ONE clip
      48000+96000 holding C3 and E3; one Undo leaves C3 only.
 4. Record xruns and late callbacks for every run. Results to `issues/retrospective-record/2821-pt-results.md`, with a
    per-host table: case, runs, pass count, note starts/lengths in samples, xruns.
 
-Mac Core Audio results at 10a593155 (full set) and 49dfb0341faf61f06a15d195a97f2cbc9a45910c (subset PT2 / FLT / LOOP2 / F2, all PASS, xruns 0) (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
+Mac Core Audio results at 10a593155 (full set) and d2e3993fcde91d94e155767994dd867e1d776bcd (subset PT2 / FLT / LOOP2 / F2 at 49dfb0341, F2 / F2L at d2e3993fc, all PASS, xruns 0) (all PASS, xruns 0): PT1 one C3 of 19450 (1 wrap, 0.402 s) / 67350-67400 (2 wraps);
 PT2 / PT2b / PT2c clip from the locate target with E3 only; PT3 two clips (C3 | E3), third recorded 0; PT5 clip from 144000;
 ADV1 one C3 of 62275 (1.295 s); ADV2-ADV5 as expected; RR8 10/10 confirmed; FLT (1,0) x2 and (1,1) x2; LOOP2 one clip with
 C3 and E3, one Undo leaves C3.
