@@ -598,3 +598,36 @@ fn moving_to_the_next_track_carries_the_curve_the_clip_hears() {
     assert!(same(&heard(&e, t, &around), &rest), "the curve around the old place changed");
     assert_flat(&e, t, CLIP, edges, "the old place");
 }
+
+#[test]
+fn quantize_to_grid_of_an_overlapping_pair_with_the_later_clip_selected_first_keeps_each_curve() {
+    // A over [48.5k, 120.5k) and B over [98.9k, 146.9k), each off the grid, with B selected first.
+    // B snaps to 96k and covers A's end, so A keeps only [48.5k, 96k) and then snaps to 48k. A
+    // carries only the part of its curve it still has, and B hears its own from its first sample.
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start, length) in [(ids[0], 48_500, 72_000), (ids[1], 98_900, 48_000)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = length;
+    }
+    let offsets = |len: i64| (0..len).step_by(1_500).chain([len - 1]).collect::<Vec<i64>>();
+    let a_heard: Vec<(i64, f32)> = offsets(96_000 - 48_500).into_iter().map(|o| (o, value(&e, t, 48_500 + o))).collect();
+    let b_heard: Vec<(i64, f32)> = offsets(48_000).into_iter().map(|o| (o, value(&e, t, 98_900 + o))).collect();
+    let outside = [(47_999, value(&e, t, 47_999)), (146_900, value(&e, t, 146_900)), (180_000, value(&e, t, 180_000))];
+    let before = points(&e, t);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[1].0, ids[0].0]}));
+    let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+    let places: Vec<(i64, i64)> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| (c.1.start, c.1.end())).unwrap_or((-1, -1))).collect();
+    assert_eq!(places, [(48_000, 95_500), (96_000, 144_000)], "both clips snap onto the grid: {all:?}");
+    for (o, h) in &b_heard {
+        assert!(close(value(&e, t, 96_000 + o), *h), "B hears {} at offset {o}, it heard {h}", value(&e, t, 96_000 + o));
+    }
+    for (o, h) in &a_heard {
+        assert!(close(value(&e, t, 48_000 + o), *h), "A hears {} at offset {o}, it heard {h}", value(&e, t, 48_000 + o));
+    }
+    for (p, v) in outside {
+        assert!(close(value(&e, t, p), v), "the curve at {p} changed from {v} to {}", value(&e, t, p));
+    }
+    run(&mut e, "edit.undo", json!({}));
+    assert_eq!(points(&e, t), before, "one undo puts the curve back");
+}
