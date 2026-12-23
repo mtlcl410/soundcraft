@@ -2595,7 +2595,7 @@ mod tests {
             part: soundcraft_engine::io::take_part,
             header: soundcraft_engine::io::take_header,
         };
-        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        assert!(matches!(recorder.arm(vec![(track, vec![0], path.clone())], files, &|| 48_000), Ok(soundcraft_playback::record::Armed::At(_))));
         app.recorder = Some(recorder);
         app.ui.record_offset = record_offset;
         app.record_start = 48_000;
