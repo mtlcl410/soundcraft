@@ -668,7 +668,7 @@ impl SoundApp {
 
 /// What the status line says about the takes a record pass held because they would change an
 /// edit-locked clip, and where they are.
-fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
+pub(super) fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
     let tracks: std::collections::BTreeSet<_> = locked.held.iter().map(|h| h.track).collect();
     let mut text = crate::localized_format!("{} take(s) not placed: they would change an edit-locked clip", tracks.len());
     text += crate::localization::text(" (they stay in the Clip List)");

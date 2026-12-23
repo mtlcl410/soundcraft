@@ -223,6 +223,11 @@ impl SoundApp {
                     let elsewhere = crate::localization::text("Its session file may have changed since, so save this recovery as a new session.");
                     status = format!("{status} {elsewhere}");
                 }
+                // A take recorded over an edit-locked clip is held: say so and ask, as at the end
+                // of a pass, before the next pass lets go of it.
+                if self.dialogs.open_place_takes(&self.engine) {
+                    status = format!("{status} {}.", super::playback::held_takes_status(&self.engine.locked_takes));
+                }
                 self.ui.status = status;
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),

@@ -401,9 +401,15 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     *e.session_mut() = s;
     e.path = origin;
     if let Some((plan, takes, placed)) = unfinished {
+        // A take that would change an edit-locked clip is held, whatever this engine's last pass
+        // chose: nobody chose for this take, so the lock is not cut, and the caller asks whether
+        // to place it ([`Engine::locked_takes`]).
+        let over = std::mem::replace(&mut e.over_edit_locked, crate::io::OverEditLocked::Keep);
+        let unread = crate::io::place_recording_reporting(e, &plan, takes, &placed).1;
+        e.over_edit_locked = over;
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
-        for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed).1 {
+        for unread in unread {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
             }
@@ -1100,6 +1106,50 @@ mod tests {
         recover(&mut again, &leftovers(&root)[0]).unwrap();
         assert_eq!((clips(&again), again.session().sources.len()), (vec![(48_000, 480)], 1), "placed once");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take recorded over an edit-locked clip before a crash is held on recovery, whatever the
+    /// recovering engine's last pass chose: nobody chose to cut the lock for that take, so the
+    /// locked clip stays whole and the take is held to be placed (or not) by the user.
+    #[test]
+    fn a_recovered_take_over_an_edit_locked_clip_is_held_whatever_the_last_pass_chose() {
+        use crate::io::{OverEditLocked, Take};
+        let dir = folder("autosave-take-locked");
+        let root = dir.join("Autosave");
+        let mut e = Engine::default();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let audio = root.join(sanitize_name(&e.session().name)).join("Audio Files");
+        std::fs::create_dir_all(&audio).unwrap();
+        let wav = |name: &str, frames: usize| {
+            let path = audio.join(name);
+            std::fs::write(&path, [craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap(), 0.25_f32.to_le_bytes().repeat(frames)].concat())
+                .unwrap();
+            path
+        };
+        crate::io::add_recording(&mut e, 0, vec![(track, wav("Vox_01.wav", 96_000))], None);
+        let clip = e.session().track(track).unwrap().clips()[0].id.0;
+        e.execute("clip.edit_lock", &json!({"clips": [clip]})).unwrap();
+        let plan = Recording {
+            start: 48_000,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track, path: wav("Vox_02.wav", 24_000), channels: 1 }],
+        };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let left = leftovers(&root);
+        let mut r = Engine { over_edit_locked: OverEditLocked::Place, ..Engine::default() };
+        recover(&mut r, &left[0]).unwrap();
+        let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        let held = r.locked_takes.held.len();
+        let over = r.over_edit_locked;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips, [(0, 96_000)], "the edit-locked clip stays whole");
+        assert_eq!(held, 1, "the take is held");
+        assert_eq!(over, OverEditLocked::Place, "the engine's own choice is left as it was");
     }
 
     /// A take that went on in more files before the crash is placed whole: the full files as they

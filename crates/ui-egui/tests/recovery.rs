@@ -180,3 +180,50 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_recovered_take_held_over_an_edit_locked_clip_is_mentioned() {
+    use soundcraft_engine::{autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-locked-take");
+    let root = dir.join("Autosave");
+    let mut e = soundcraft_engine::Engine::default();
+    let new = e.execute("track.new", &json!({"name": "Vocal", "format": "mono"})).unwrap();
+    let track = soundcraft_model::TrackId(new["tracks"][0].as_u64().unwrap());
+    let folder = root.join(&e.session().name).join("Audio Files");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wav = |name: &str, frames: usize| {
+        let path = folder.join(name);
+        let header = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        std::fs::write(&path, [header, 0.25_f32.to_le_bytes().repeat(frames)].concat()).unwrap();
+        path
+    };
+    io::add_recording(&mut e, 0, vec![(track, wav("Vocal_01.wav", 96_000))], None);
+    let clip = e.session().track(track).unwrap().clips()[0].id.0;
+    e.execute("clip.edit_lock", &json!({"clips": [clip]})).unwrap();
+    // The app dies while a take is recorded over the locked clip.
+    let takes = vec![io::Take { track, path: wav("Vocal_02.wav", 24_000), channels: 1 }];
+    let w = Autosaver::new(root.clone());
+    w.write(e.session_arc(), None, Some(io::Recording { start: 48_000, pass: None, punch: None, rate: 48_000, takes }));
+    drop(w);
+    let mut next = launch(&root);
+    let left = next.leftovers[0].clone();
+    next.recover(&left);
+    let clips: Vec<_> = next.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+    let status = next.ui.status.clone();
+    let asked = next.dialogs.open.is_some();
+    let held = next.engine.locked_takes.held.len();
+    let place_takes = matches!(next.dialogs.open, Some(soundcraft_ui_egui::dialogs::Dialog::PlaceTakes { .. }));
+    drop(next);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        clips.contains(&(48_000, 24_000)) || asked || status.contains("not placed"),
+        "the take is not on the timeline ({clips:?}), no question is open, and the status says: {status}"
+    );
+    // Held, not placed by cutting the lock: the locked clip is whole, the take waits for the
+    // Place Held Takes question, and the status says so.
+    assert_eq!(clips, [(0, 96_000)], "the edit-locked clip stays whole");
+    assert_eq!(held, 1, "the take is held");
+    assert!(place_takes, "the Place Held Takes question is open");
+    assert!(status.contains("not placed"), "the status says the take is held: {status}");
+}
