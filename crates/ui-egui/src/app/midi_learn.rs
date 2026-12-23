@@ -1017,4 +1017,33 @@ mod tests {
         let steps = app.engine.undo_history().len() - before;
         assert!((1..=2).contains(&steps), "{steps} undo steps");
     }
+
+    #[test]
+    fn midi_learn_knob_and_overlapping_parameter_drag_preserve_undo() {
+        let (mut app, feed, id, port) = controller();
+        for slot in [0, 1] {
+            app.run("mix.insert", json!({"track":id,"slot":slot,"plugin":"gain"})).unwrap();
+        }
+        let target = json!({"track":id,"parameter":{"plugin":{"slot":0,"plugin":"gain","id":"gain"}}});
+        app.run("midi.learn.bind", json!({"target":target,"source":{"device":"Keys","channel":1,"cc":75}})).unwrap();
+        let before = app.engine.undo_history().len();
+        let ctx = egui::Context::default();
+        for v in 10..30u8 {
+            feed.receive(port, &[0xb0, 75, v]);
+            app.advance_test_clock(std::time::Duration::from_millis(16));
+            app.pointer_down = true;
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+            app.pointer_down = true;
+            // What the plug-in window's slider sends while it is dragged (panels/plugins.rs).
+            app.engine
+                .execute_merged(
+                    "mix.insert_param",
+                    &json!({"track": id.0, "slot": 1, "param": "gain", "value": -f32::from(v) / 10.0}),
+                    &format!("param:{}:1:gain", id.0),
+                )
+                .unwrap();
+        }
+        let steps = app.engine.undo_history().len() - before;
+        assert!((1..=2).contains(&steps), "{steps} undo steps");
+    }
 }
