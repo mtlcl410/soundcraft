@@ -355,6 +355,25 @@ impl Recorder {
     }
 }
 
+impl Recorder {
+    /// An input whose device went away, for tests of what the app does then. Opens nothing.
+    #[doc(hidden)]
+    pub fn gone_for_test() -> Recorder {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64)));
+        shared.fault.store(GONE, Ordering::Relaxed);
+        Recorder {
+            shared,
+            monitor: InputRing::new(1, 48_000),
+            _stream: None,
+            device_name: "Interface".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
+    }
+}
+
 impl Drop for Recorder {
     fn drop(&mut self) {
         self.finish();

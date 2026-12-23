@@ -30,6 +30,8 @@ impl SoundApp {
         // The input reopens on the next record or monitor with the new choice.
         self.recorder = None;
         self.recorder_failed = false;
+        // The problem was acted on: MIDI news may replace what was said about it.
+        self.device_problem = None;
         let player = reopen(&mut self.player, &self.ui.audio, || {
             soundcraft_playback::Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });
@@ -81,13 +83,24 @@ impl SoundApp {
         if recording || playing {
             self.stop_play();
         }
-        self.ui.status = if recording {
+        self.say_device_problem(if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
-        };
+        });
+    }
+
+    /// Put an audio device problem on the status line and remember it (see `device_problem`).
+    fn say_device_problem(&mut self, said: String) {
+        self.ui.status = said.clone();
+        self.device_problem = Some(said);
+    }
+
+    /// Whether the status line still shows what was said about an audio device problem.
+    pub(super) fn shows_device_problem(&self) -> bool {
+        self.device_problem.as_deref() == Some(self.ui.status.as_str())
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -114,11 +127,11 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.ui.status = if recording {
+        self.say_device_problem(if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
-        };
+        });
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -132,6 +145,7 @@ impl SoundApp {
         }
         self.recorder = None;
         self.recorder_failed = false;
+        self.device_problem = None;
         let player = reopen(&mut self.player, &self.ui.audio, || {
             Player::with_generations(self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio)
         });

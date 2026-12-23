@@ -158,6 +158,42 @@ fn the_status_line_says_when_a_device_goes_away_and_when_it_is_back() {
     assert!(!back.contains("disconnected"), "the message about the loss is replaced: {back:?}");
 }
 
+/// An audio interface with MIDI ports is unplugged: the audio side says so and that Reconnect is
+/// needed, and the MIDI side sees its port go up to 2 s later, and come back once it is plugged in
+/// again. What the audio side said stays on the status line; the log has the MIDI news.
+#[test]
+fn an_unplugged_interface_leaves_what_the_audio_side_says() {
+    let mut h = harness(&[]);
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+    h.run_steps(2);
+    let audio = h.state().ui.status.clone();
+    assert!(audio.contains("“Interface” is unavailable") && audio.contains("Reconnect"), "{audio:?}");
+    let rescan = |h: &mut Harness<'_, SoundApp>, list: &[&str]| {
+        let m = h.state_mut().midi_inputs.as_mut().unwrap();
+        m.set_port_names(names(list));
+        m.rescan();
+        h.run_steps(2);
+        h.state().ui.status.clone()
+    };
+    assert_eq!(rescan(&mut h, &["Drum Pad"]), audio, "the MIDI port went away with the interface");
+    assert_eq!(rescan(&mut h, &["Keys", "Drum Pad"]), audio, "the MIDI port is back, the audio still waits for Reconnect");
+}
+
+/// Once something else is on the status line, MIDI news replaces it again.
+#[test]
+fn midi_news_shows_again_once_the_audio_problem_is_no_longer_on_the_status_line() {
+    let mut h = harness(&[]);
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+    h.run_steps(2);
+    h.state_mut().ui.status = "Saved".into();
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_port_names(names(&["Drum Pad"]));
+    m.rescan();
+    h.run_steps(2);
+    let gone = h.state().ui.status.clone();
+    assert!(gone.contains("“Keys”") && gone.contains("disconnected"), "{gone:?}");
+}
+
 #[test]
 fn the_monitor_shows_what_arrives_from_a_device() {
     let mut h = harness(&[]);
