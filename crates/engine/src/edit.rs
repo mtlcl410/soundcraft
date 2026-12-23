@@ -481,7 +481,9 @@ fn take_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples
 
 /// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
 /// goes with them and replaces what the destination had there, except under a locked clip: that clip
-/// stays, so its automation does too, on the track it leaves as well as the one it lands on.
+/// stays, so its automation does too, on the track it leaves as well as the one it lands on. Outside
+/// Shuffle that is [`move_clips`]' rule: only lanes with points on the track a clip leaves carry a
+/// curve, so a destination lane the source has no points on keeps its own curve under the clip.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> usize {
     // Outside Shuffle `move_clips` carries the curves itself, and has to read them before they change.
     if follows_moves(s) {
