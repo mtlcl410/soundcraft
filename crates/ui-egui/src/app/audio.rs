@@ -975,8 +975,12 @@ impl SoundApp {
                 self.recorder.as_ref().is_some_and(|r| self.signal.heard.as_ref().is_some_and(|h| h.system == system && h.device == r.device_name));
             let record = away.stopped.as_ref().is_some_and(|s| s.record);
             // A reopen for a Record press needs no signal (the source may be digital silence),
-            // unless the interface behind the device is known to be away.
-            let expected = absent.is_some() || (heard_before && !record);
+            // unless the interface behind the device is known to be away. An input heard before
+            // must deliver a signal again only on ASIO, whose driver stays listed and runs without
+            // its interface; on Core Audio and WASAPI a device that is away is not listed, so one
+            // listed again and calling back is back, even with its microphone muted.
+            let asio = system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"));
+            let expected = absent.is_some() || (heard_before && !record && asio);
             let verdict = match reopened(elapsed, runs, starting, input, expected) {
                 // The interface known to be behind it is away, and no input opened to show
                 // otherwise: its output calling back is the driver alone (ASIO4ALL runs without
@@ -4118,6 +4122,26 @@ mod device_return_tests {
         app.advance_test_clock(super::RECOVERED_NOTICE_TIME);
         app.retire_recovered_notice();
         assert_eq!(app.ui.status, "", "the device is back: nothing to say any more");
+    }
+
+    /// Core Audio, a USB headset unplugged and plugged back in with its microphone muted: it is
+    /// listed again and its output runs, so it is back, although the input is exact zeros.
+    #[test]
+    fn a_headset_back_with_its_microphone_muted_is_the_device_back() {
+        let mut app = asio4all();
+        app.ui.audio.system = Some("CoreAudio".into());
+        let mic = soundcraft_playback::record::Recorder::detached(M12, 1_000, 12);
+        feed(&mic, true, 5);
+        app.recorder = Some(mic);
+        app.watch_signal();
+        app.output_trouble(super::OutputTrouble::Gone, M12.into(), 1_000);
+        assert!(app.awaiting.is_some(), "waited for");
+        // Listed again and reopened: the output calls back, the muted microphone gives zeros.
+        reopen_as_asio4all(&mut app, 15);
+        feed(app.recorder.as_ref().unwrap(), false, 11);
+        look_running(&mut app, std::time::Duration::from_millis(1_200));
+        assert!(app.awaiting.is_none(), "still waited for: {}", app.ui.status);
+        assert!(app.player.as_ref().is_some_and(|p| !p.silent), "its output stays open");
     }
 
     /// An input that never delivered a signal tells nothing: the output's callbacks decide. When
