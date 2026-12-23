@@ -281,6 +281,15 @@ impl SoundApp {
     /// input callback it waits for has ended, and start the pass from where the playhead stands
     /// then. Called every frame.
     fn poll_arming(&mut self) {
+        if self.record_arming.is_none() {
+            return;
+        }
+        // Playback ran to its end before the input was armed for a punch on the fly: that ends
+        // the pass waiting for it, as a Stop would. Started now it would end at once, empty.
+        if self.engine.transport.playing && self.player.as_ref().is_some_and(|p| !p.is_playing()) {
+            self.cancel_arming();
+            return;
+        }
         let Some(takes) = self.record_arming.take() else { return };
         let still = self.position();
         let player = self.player.as_ref();
@@ -2896,7 +2905,10 @@ mod tests {
             app.engine.transport_requests.push(TransportRequest::Record);
             app.handle_transport(0.0);
             assert!(app.engine.transport.recording, "{from} -> {to}: recording: {}", app.ui.status);
-            assert_eq!(app.record_start, to, "{from} -> {to}: the punch-in is the Locate");
+            // The punch-in is the Locate, or a little after it when the audio engine took the
+            // Locate and rendered on before the pass began: never where it played before.
+            let now = app.player.as_ref().unwrap().position();
+            assert!((to..=now).contains(&app.record_start), "{from} -> {to}: the punch-in is the Locate: {} (now {now})", app.record_start);
             wait_for(&mut app, "the Locate", &|a| a.player.as_ref().is_some_and(|p| p.position() > to + 4_800));
             let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
             feed.receive(0, &[0x90, 60, 100]);

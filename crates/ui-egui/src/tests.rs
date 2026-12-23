@@ -3134,6 +3134,26 @@ fn stop_record_or_a_new_document_give_up_a_pass_waiting_to_be_armed_before_it_is
     }
 }
 
+/// Playback runs to its end while a punch on the fly waits for its input to be armed: the pass
+/// is given up, as by a Stop, before the frame retries the arming. Started then, the read-back
+/// of the end would finish it at once, empty.
+#[test]
+fn playback_that_ran_to_its_end_gives_up_a_punch_waiting_to_be_armed() {
+    let engine = soundcraft_engine::demo::demo_engine();
+    let player = soundcraft_playback::Player::new(engine.session_arc());
+    let mut app = SoundApp::new(engine, Some(player), Services::default());
+    // The transport shows playing; the player is not (it ran to its end).
+    app.engine.transport.playing = true;
+    app.record_arming = Some(Vec::new());
+    app.ui.status.clear();
+    app.handle_transport(0.25);
+    assert!(app.record_arming.is_none());
+    assert!(!app.engine.transport.recording);
+    assert!(!app.ui.status.starts_with("Cannot record"), "the waiting pass was retried first: {}", app.ui.status);
+    assert!(app.take_plan.is_none());
+    assert!(!app.engine.transport.playing, "playback ended");
+}
+
 /// The demo instrument already holds cutoff, so the editor value is stored with the state as one
 /// undo step. The blob itself is not journaled, and nothing earlier is replaced.
 fn held_param_history(history: &[String]) -> Vec<String> {
