@@ -76,6 +76,9 @@ focused key; each key is named after its note (middle C, note 60, is C3). Withou
 `"velocity"` 1 to 127) and `{"note": 60, "on": false}` its note off. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
 `soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
 takes what it plays even when no device is connected.
+While the transport is stopped, a click (or Space or Enter) also step-enters the note into the
+selected MIDI clip at the insertion point and moves on by an eighth note; during playback or a
+record pass a key only plays.
 Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
 stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
 

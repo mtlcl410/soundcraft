@@ -316,6 +316,18 @@ fn keyboard_key_rect(r: egui::Rect, note: u8) -> egui::Rect {
     }
 }
 
+/// Whether the transport plays once the requests already waiting for the host have run (a Record
+/// starts a pass), as `midi.fret_write` checks before it moves the transport.
+fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
+    use soundcraft_engine::TransportRequest as R;
+    e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::HalfSpeed | R::Record => true,
+        R::Stop | R::Pause | R::ResetSession => false,
+        R::TogglePlay => !playing,
+        _ => playing,
+    })
+}
+
 /// The key of the MIDI Keyboard window under `pos`, drawn in `r`: a black key where one is (they
 /// sit over the white keys), else the white key.
 fn keyboard_key_at(r: egui::Rect, pos: egui::Pos2) -> Option<u8> {
@@ -504,9 +516,12 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.painter().rect_stroke(keyboard_key_rect(r, p).shrink(1.0), 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
             }
         }
-        // Step input: add the note at the insertion point (relative to the clip) and advance. Not
-        // during a record pass: that records what is played, and must not jump to the next step.
+        // Step input: add the note at the insertion point (relative to the clip) and advance. Only
+        // while stopped: during playback or a record pass a key only plays along, and must neither
+        // edit the clip nor move the running playhead to the next step. A Play or Record a shortcut
+        // asked for earlier in this pass counts, as the host runs it before the step's Locate.
         if !app.engine.transport.recording
+            && !plays_after_queue(&app.engine)
             && let Some(p) = activated
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
@@ -521,7 +536,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "Click and hold keys to play the record-enabled or monitored instruments; outside a record pass, a click also step-enters the note into the selected MIDI clip at the insertion point.",
+                "Click and hold keys to play the record-enabled or monitored instruments; while stopped, a click also step-enters the note into the selected MIDI clip at the insertion point.",
             ))
             .small(),
         );
@@ -1427,5 +1442,27 @@ mod latency_tests {
         assert_eq!(latency_text(None, true, None), "output not reported · input not reported");
         assert_eq!(latency_text(Some((321, 6.6875)), true, Some((302, 6.2917))), "output 6.7 ms (321 samples) · input 6.3 ms (302 samples)");
         assert_eq!(latency_text(Some((321, 6.6875)), false, None), "output 6.7 ms (321 samples) · input not open");
+    }
+}
+
+#[cfg(test)]
+mod step_entry_tests {
+    use super::plays_after_queue;
+    use soundcraft_engine::{Engine, TransportRequest as R};
+
+    /// The MIDI Keyboard window step-enters only while stopped, counting a Play or Record that a
+    /// shortcut asked for earlier in the same pass: the host runs it before the step's Locate.
+    #[test]
+    fn a_play_or_record_waiting_in_this_pass_counts_as_playing() {
+        let mut e = Engine::default();
+        assert!(!plays_after_queue(&e), "stopped, nothing waiting");
+        for r in [R::Play, R::PlayFrom(480_000), R::PlaySelection, R::HalfSpeed, R::Record, R::TogglePlay] {
+            e.transport_requests = vec![r.clone()];
+            assert!(plays_after_queue(&e), "{r:?} waiting");
+        }
+        e.transport_requests = vec![R::Play, R::Stop];
+        assert!(!plays_after_queue(&e), "Play then Stop ends stopped");
+        e.transport_requests = vec![R::Locate(0)];
+        assert!(!plays_after_queue(&e), "a Locate alone does not play");
     }
 }

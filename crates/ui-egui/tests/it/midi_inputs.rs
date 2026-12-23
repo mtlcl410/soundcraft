@@ -471,6 +471,34 @@ fn a_key_click_during_a_record_pass_does_not_step_enter() {
     h.run_steps(3);
 }
 
+/// Playing along with the session: a key click during playback only plays. It does not step-enter
+/// the note into the selected clip, nor move the running playhead.
+#[test]
+fn a_key_click_during_playback_does_not_step_enter() {
+    let (mut h, synth, _) = recording_harness();
+    let clip = h.state_mut().run("midi.new_clip", serde_json::json!({"track": synth, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    h.state_mut().run("edit.select", serde_json::json!({"clips": [clip]})).unwrap();
+    arm(&mut h, synth, true);
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
+    h.state_mut().run("transport.play", serde_json::json!({"from": 480_000})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing && !h.state().engine.transport.recording);
+    assert!(h.state().engine.transport.position >= 480_000, "playing from 10 s");
+    let at = keyboard_c2(&h);
+    h.event(Event::PointerMoved(at));
+    h.event(pointer(at, true));
+    h.run_steps(2);
+    h.event(pointer(at, false));
+    h.run_steps(2);
+    let (count, _) = h.state().midi_inputs.as_ref().unwrap().feed().activity();
+    assert!(count >= 2, "the click played");
+    let position = h.state().engine.transport.position;
+    assert!(position >= 480_000, "the click moved the running playhead to {position}");
+    let notes = h.state_mut().run("midi.notes", serde_json::json!({"clip": clip})).unwrap();
+    assert_eq!(notes["notes"].as_array().map_or(0, Vec::len), 0, "no step-entered note: {notes}");
+}
+
 /// A device whose port is called exactly "MIDI Keyboard" is a source of its own, apart from the
 /// MIDI Keyboard window: what the window plays comes from another port, a track that listens to
 /// the device does not hear the window, and the device's events do not count as the window's.
@@ -648,7 +676,7 @@ fn each_key_is_a_node_that_plays_from_the_keyboard() {
     assert!(!h.state().engine.transport.playing);
 }
 
-/// Outside a record pass, Enter on a focused key, or a screen reader's click on a key,
+/// While stopped, Enter on a focused key, or a screen reader's click on a key,
 /// step-enters its note into the selected clip and plays it, as a mouse click does. A screen
 /// reader can focus any key, not only the one Tab stops at.
 #[test]

@@ -37,7 +37,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | MIDI Thru, input filter | ✅ | 🟡 record-enabled and input-monitored MIDI/instrument tracks play the keyboard through their instrument (notes, the sustain pedal, controllers, pitch bend, aftertouch and program changes); the input filter keeps the filtered kinds out of recordings. No thru to external gear |
 | MIDI Beat Clock out, MTC generate/chase | ✅ | ❌ |
 | MIDI learn / controller mapping | ✅ (via surfaces and plug-in maps) | ❌ |
-| Virtual MIDI keyboard | ✅ (MIDI Keyboard window) | 🟡 clicked keys play record-enabled and monitored instruments through the live MIDI path and are recorded in a MIDI pass, also with no MIDI device; outside a record pass a click step-enters the note into the selected MIDI clip. Clicks play at a fixed velocity (100); no computer-keyboard keys, octave or velocity keys; no thru to external MIDI outputs |
+| Virtual MIDI keyboard | ✅ (MIDI Keyboard window) | 🟡 clicked keys play record-enabled and monitored instruments through the live MIDI path and are recorded in a MIDI pass, also with no MIDI device; while stopped a click step-enters the note into the selected MIDI clip. Clicks play at a fixed velocity (100); no computer-keyboard keys, octave or velocity keys; no thru to external MIDI outputs |
 
 ## Control surfaces
 
