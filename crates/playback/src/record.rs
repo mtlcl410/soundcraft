@@ -139,7 +139,7 @@ impl Shared {
     /// Latch the take's first sample, captured `at` and at `clock` on the stream clock (`None` where
     /// the input does not share the output's clock), the first time only: `timed` says whether the
     /// input had reported its latency, which `at` is moved back by. Only the input callback latches.
-    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
+    #[cfg(any(test, not(target_os = "freebsd")))]
     fn latch_first_capture(&self, at: std::time::Instant, clock: Option<f64>, timed: bool) {
         if self.first_capture.get().is_none() {
             self.first_capture_timed.store(timed, Ordering::Relaxed);
@@ -187,6 +187,9 @@ pub struct Recorder {
     pub monitor: Arc<InputRing>,
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// The identity the audio system keeps for the device (see `devices::identity`), when it
+    /// reports one: what tells whether the system's default input is still this device.
+    device_id: Option<String>,
     pub sample_rate: u32,
     pub channels: usize,
     /// The take writer, and what each track's take holds so far.
@@ -339,6 +342,7 @@ impl Recorder {
             None => input_device(audio)?,
         };
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
+        let device_id = crate::devices::identity(&device);
         let cfg = input_config(&device, audio)?;
         let format = cfg.sample_format();
         let mut config = cfg.config();
@@ -364,7 +368,17 @@ impl Recorder {
         };
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
-        Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
+        Ok(Recorder {
+            monitor,
+            shared,
+            _stream: Some(stream),
+            device_name: name,
+            device_id,
+            sample_rate: config.sample_rate,
+            channels,
+            writer: None,
+            seen,
+        })
     }
 
     #[cfg(target_os = "freebsd")]
@@ -445,6 +459,31 @@ impl Recorder {
         (frames as u64).saturating_mul(1000) / u64::from(self.sample_rate.max(1))
     }
 
+    /// Whether the system's default input is now another device than this input, which opened as
+    /// the default (`audio` chooses no input). An input stream stays on the device it opened on;
+    /// one opened with the output at launch would otherwise record from a microphone the user has
+    /// since replaced in the system settings. Asked on Core Audio only, the one audio system here
+    /// that opens the input at launch and has a system default input that can change (ASIO has
+    /// none, and cpal's ASIO host lists no other driver while one is loaded). `false` when either
+    /// identity is unknown: the open input then stays.
+    pub fn default_input_moved(&self, audio: &crate::AudioConfig) -> bool {
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            use cpal::traits::HostTrait;
+            let host = crate::devices::host(audio);
+            if audio.input.is_some() || host.id().name() != "CoreAudio" {
+                return false;
+            }
+            let now = host.default_input_device().as_ref().and_then(crate::devices::identity);
+            crate::devices::moved(self.device_id.as_deref(), now.as_deref())
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let _ = audio;
+            false
+        }
+    }
+
     pub fn finish(&mut self) -> Takes {
         self.shared.armed.store(false, Ordering::Release);
         let (takes, problem) = self.writer.take().and_then(|(w, _)| w.join().ok()).unwrap_or_default();
@@ -452,6 +491,27 @@ impl Recorder {
         let slow =
             (lost > 0).then(|| format!("{} ms of input lost: the disk was too slow", lost.saturating_mul(1000) / self.sample_rate.max(1) as usize));
         (takes, problem.or(slow))
+    }
+}
+
+impl Recorder {
+    /// An input whose device went away, for tests of what the app does then. Opens nothing.
+    #[doc(hidden)]
+    pub fn gone_for_test() -> Recorder {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64)));
+        shared.fault.store(GONE, Ordering::Relaxed);
+        Recorder {
+            shared,
+            monitor: InputRing::new(1, 48_000),
+            #[cfg(not(target_os = "freebsd"))]
+            _stream: None,
+            device_name: "Interface".into(),
+            device_id: None,
+            sample_rate: 48_000,
+            channels: 1,
+            writer: None,
+            seen: (0, Instant::now()),
+        }
     }
 }
 
@@ -721,6 +781,7 @@ mod tests {
             monitor: InputRing::new(1, 48_000),
             _stream: None,
             device_name: "Mic In".into(),
+            device_id: None,
             sample_rate: 48_000,
             channels: 1,
             writer: None,

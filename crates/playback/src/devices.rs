@@ -71,6 +71,31 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
 }
 
+/// A looked-up device's identity as the audio system keeps it (see [`identity`]).
+pub(crate) trait Identified {
+    fn uid(&self) -> Option<String>;
+}
+
+impl Identified for cpal::Device {
+    fn uid(&self) -> Option<String> {
+        self.id().ok().map(|id| id.id().to_owned())
+    }
+}
+
+/// What tells whether an output and an input are one device (see [`opens_first`]): the identity
+/// the audio system keeps for it (the device UID on Core Audio, the driver on ASIO), not the
+/// name, which two devices can share.
+pub(crate) fn identity<D: Identified>(d: &D) -> Option<String> {
+    d.uid()
+}
+
+/// Whether a device opened as the default (identity `open`) is no longer the default (`now`), by
+/// [`identity`]. Unknown on either side is not a move.
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) fn moved(open: Option<&str>, now: Option<&str>) -> bool {
+    open.zip(now).is_some_and(|(open, now)| open != now)
+}
+
 /// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
 /// read. Only formats the playback path can convert are considered.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
@@ -148,25 +173,29 @@ pub(crate) fn supported_format_config(
     best.and_then(|(_, c)| c.try_with_sample_rate(sample_rate))
 }
 
-/// Whether the input opens before the output under audio system `host`, with `names` reading the
-/// output and input device names: where the audio system calls a device's input and output
-/// callbacks one after the other in each device cycle, in the order the streams opened (ASIO,
-/// Core Audio), and the input and output are that one device. The output callback then mixes the
-/// input of the same cycle. WASAPI and the others run the two on their own threads, and two
-/// devices run on their own clocks: the order gains nothing there, and the input waits for the
-/// first record or monitor instead (an input opened at launch lights the microphone indicator).
+/// Whether the input opens before the output under audio system `host`, with `ids` reading the
+/// output and input device identities (see [`identity`]): where the audio system calls a device's
+/// input and output callbacks one after the other in each device cycle, in the order the streams
+/// opened (ASIO, Core Audio), and the input and output are that one device. The output callback
+/// then mixes the input of the same cycle. WASAPI and the others run the two on their own threads,
+/// and two devices run on their own clocks: the order gains nothing there, and the input waits for
+/// the first record or monitor instead (an input opened at launch lights the microphone
+/// indicator). Two devices can share a name: a Bluetooth headset on macOS lists its microphone and
+/// its speakers as two Core Audio devices of one name, and opening the microphone switches the
+/// headset to its call mode, which lowers the playback quality too. Their identities differ, so
+/// the microphone waits like any other second device.
 ///
-/// Reading the names lists the host's devices, on the UI thread at every open and reopen, so the
-/// audio system is checked first and `names` is called only on ASIO and Core Audio.
-fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
+/// Reading the identities lists the host's devices, on the UI thread at every open and reopen, so
+/// the audio system is checked first and `ids` is called only on ASIO and Core Audio.
+fn opens_first(host: &str, ids: impl FnOnce() -> (Option<String>, Option<String>)) -> bool {
     in_open_order(host) && {
-        let (output, input) = names();
+        let (output, input) = ids();
         output.is_some() && output == input
     }
 }
 
 /// Open the input and the output under audio system `host`, the input first where
-/// [`opens_first`] holds. `find` looks up the output (`true`) or input device, `name` names one,
+/// [`opens_first`] holds, comparing the two by [`identity`]. `find` looks up the output (`true`) or input device,
 /// and `open_output` gets the output device when it was found here, else `None` and looks it up
 /// itself, as it always did on WASAPI and the others (nothing is looked up here for them).
 ///
@@ -185,10 +214,9 @@ fn opens_first(host: &str, names: impl FnOnce() -> (Option<String>, Option<Strin
 /// and the default devices come from that list. An output looked up after the input opened could
 /// be missing, and the player then fell back to the silent clock. A stream opened on a device
 /// found earlier loads its driver by name, which gives the driver already loaded.
-pub(crate) fn open_in_order<D, I, O>(
+pub(crate) fn open_in_order<D: Identified, I, O>(
     host: &str,
     find: impl Fn(bool) -> Option<D>,
-    name: impl Fn(&D) -> Option<String>,
     set_rate: impl FnOnce(&D) -> bool,
     open_input: impl FnOnce(&D) -> Option<I>,
     open_output: impl FnOnce(Option<&D>) -> O,
@@ -196,9 +224,9 @@ pub(crate) fn open_in_order<D, I, O>(
     let mut found = None;
     let first = opens_first(host, || {
         let (output, input) = (find(true), find(false));
-        let names = (output.as_ref().and_then(&name), input.as_ref().and_then(&name));
+        let ids = (output.as_ref().and_then(identity), input.as_ref().and_then(identity));
         found = output.zip(input);
-        names
+        ids
     });
     let mut found = found.filter(|_| first).map(|(output, input)| (output, Some(input)));
     if let Some((output, _)) = &found
@@ -207,7 +235,7 @@ pub(crate) fn open_in_order<D, I, O>(
         // Listed again, the two must still be the one device: an input that is another device
         // now (the chosen one went away meanwhile and the lookup fell back) is not opened first.
         let (output, input) = (find(true), find(false));
-        let same = output.as_ref().and_then(&name).is_some_and(|o| input.as_ref().and_then(&name).is_some_and(|i| i == o));
+        let same = output.as_ref().and_then(identity).is_some_and(|o| input.as_ref().and_then(identity).is_some_and(|i| i == o));
         found = output.map(|output| (output, input.filter(|_| same)));
     }
     let (output, input) = found.map_or((None, None), |(output, input)| (Some(output), input));
@@ -317,6 +345,22 @@ pub(crate) fn buffer_size(want: Option<u32>, supported: &cpal::SupportedBufferSi
 mod tests {
     use super::*;
 
+    impl Identified for &str {
+        fn uid(&self) -> Option<String> {
+            Some((*self).to_owned())
+        }
+    }
+
+    /// The default input moved only when both identities are known and differ.
+    #[cfg(not(target_os = "freebsd"))]
+    #[test]
+    fn the_default_input_moved_only_to_another_known_device() {
+        assert!(moved(Some("BuiltInMicrophoneDevice"), Some("RMEUSBDevice-200-23693403")));
+        assert!(!moved(Some("RMEUSBDevice-200-23693403"), Some("RMEUSBDevice-200-23693403")), "still the default");
+        assert!(!moved(None, Some("BuiltInMicrophoneDevice")), "the open input's identity is unknown");
+        assert!(!moved(Some("BuiltInMicrophoneDevice"), None), "no default input now: the open one stays");
+    }
+
     /// A buffer the driver does not take is said, not silently replaced (#1757).
     #[test]
     fn a_buffer_the_device_did_not_take_gets_a_note() {
@@ -386,6 +430,32 @@ mod tests {
     }
 
     #[test]
+    fn a_headset_listed_as_two_devices_of_one_name_does_not_open_its_input_first() {
+        // A Bluetooth headset on macOS lists its microphone and its speakers as two Core Audio
+        // devices that share one name. Opening the microphone switches the headset to its call
+        // mode, which also lowers the playback quality, so it must wait for a record or monitor.
+        struct Device {
+            name: &'static str,
+            uid: &'static str,
+        }
+        impl Identified for Device {
+            fn uid(&self) -> Option<String> {
+                Some(self.uid.to_owned())
+            }
+        }
+        let headset =
+            |output: bool| Some(Device { name: "Headset", uid: if output { "00-11-22-33-44-55:output" } else { "00-11-22-33-44-55:input" } });
+        let (output, input) = open_in_order("CoreAudio", headset, |_| false, |d: &Device| Some(d.uid), |d: Option<&Device>| d.map(|d| d.uid));
+        assert_eq!(input, None, "the headset's microphone opened at launch");
+        assert_eq!(output, None, "two devices: the output looks itself up, as on any second device");
+        assert_eq!(headset(true).map(|d| d.name), headset(false).map(|d| d.name), "the two share a name");
+        // One interface, one device: its input still opens first.
+        let interface = |_output: bool| Some(Device { name: "Fireface UFX (23693403)", uid: "AppleUSBAudioEngine:RME:Fireface UFX:23693403" });
+        let (_, input) = open_in_order("CoreAudio", interface, |_| false, |d: &Device| Some(d.uid), |_| ());
+        assert!(input.is_some(), "one device's input no longer opens first");
+    }
+
+    #[test]
     fn the_devices_are_not_listed_where_the_order_does_not_apply() {
         // Naming the devices lists them (on the UI thread, at every open). Where callbacks do not
         // run in open order the answer is false whatever the devices are, so they are not listed.
@@ -418,13 +488,12 @@ mod tests {
             found_while_held.set(found_while_held.get() || held.get());
             (!held.get()).then_some("ASIO4ALL v2")
         };
-        let name = |d: &&str| Some((*d).to_owned());
         let open_input = |d: &&'static str| {
             held.set(true);
             Some(*d)
         };
         let open_output = |d: Option<&&'static str>| d.copied();
-        let (output, input) = open_in_order("ASIO", find, name, |_| false, open_input, open_output);
+        let (output, input) = open_in_order("ASIO", find, |_| false, open_input, open_output);
         assert_eq!(input, Some("ASIO4ALL v2"), "the input opens first on the output's device");
         assert_eq!(output, input, "the output opens on the same device, not the default or none");
         assert!(!found_while_held.get(), "no device was looked up while the input held the driver");
@@ -447,6 +516,12 @@ mod tests {
         ins: u16,
         outs: u16,
         buffer: u32,
+    }
+
+    impl Identified for Listed {
+        fn uid(&self) -> Option<String> {
+            Some("ASIO Fireface USB".to_owned())
+        }
     }
 
     impl RateBoundDriver {
@@ -484,7 +559,6 @@ mod tests {
     /// `record::pick_input_config` does), the output for stereo.
     fn open_at(driver: &RateBoundDriver, rate: u32, set_rate: bool) -> (Result<(u16, u32), String>, Option<(u16, u32)>) {
         let find = |_output: bool| Some(driver.list());
-        let name = |_: &Listed| Some("ASIO Fireface USB".to_owned());
         let settle = |d: &Listed| {
             let differs = set_rate && d.rate != rate;
             if differs {
@@ -494,7 +568,7 @@ mod tests {
         };
         let open_input = |d: &Listed| driver.open(d, rate, d.ins, true).ok();
         let open_output = |d: Option<&Listed>| driver.open(d.expect("found before the input opened"), rate, 2, false);
-        open_in_order("ASIO", find, name, settle, open_input, open_output)
+        open_in_order("ASIO", find, settle, open_input, open_output)
     }
 
     /// Measured on Windows 11 (RME native ASIO): Apply at 96 kHz from 48 kHz opened the input
@@ -528,17 +602,15 @@ mod tests {
             finds.set(finds.get() + 1);
             Some(driver.list())
         };
-        let name = |_: &Listed| Some("ASIO Fireface USB".to_owned());
-        let (_, input) = open_in_order("ASIO", find, name, |d: &Listed| d.rate != 96_000, |d: &Listed| Some(d.ins), |_| ());
+        let (_, input) = open_in_order("ASIO", find, |d: &Listed| d.rate != 96_000, |d: &Listed| Some(d.ins), |_| ());
         assert_eq!((input, finds.get()), (Some(22), 2), "output and input, once each");
-        let (_, input) = open_in_order("ASIO", find, name, |_: &Listed| true, |d: &Listed| Some(d.ins), |_| ());
+        let (_, input) = open_in_order("ASIO", find, |_: &Listed| true, |d: &Listed| Some(d.ins), |_| ());
         assert_eq!((input, finds.get()), (Some(22), 6), "listed again after the rate was set");
         // Where the order does not apply, the rate is not set here (the output sets it as before).
         let set = std::cell::Cell::new(false);
         let _ = open_in_order(
             "WASAPI",
             find,
-            name,
             |_: &Listed| {
                 set.set(true);
                 true
@@ -559,12 +631,10 @@ mod tests {
             finds.set(finds.get() + 1);
             Some(if output || finds.get() <= 2 { "ASIO Fireface USB" } else { "ASIO4ALL v2" })
         };
-        let name = |d: &&str| Some((*d).to_owned());
-        let (output, input) = open_in_order("ASIO", find, name, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
+        let (output, input) = open_in_order("ASIO", find, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
         assert_eq!((output, input), (Some("ASIO Fireface USB"), None));
         // Still one device: both open, the input first.
-        let (output, input) =
-            open_in_order("ASIO", |_| Some("ASIO Fireface USB"), name, |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
+        let (output, input) = open_in_order("ASIO", |_| Some("ASIO Fireface USB"), |_| true, |d: &&str| Some(*d), |d: Option<&&str>| d.copied());
         assert_eq!((output, input), (Some("ASIO Fireface USB"), Some("ASIO Fireface USB")));
     }
 

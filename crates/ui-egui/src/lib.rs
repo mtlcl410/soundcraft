@@ -497,6 +497,11 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
+    /// The input opened with the output (at launch, Apply or Reconnect) and the system default
+    /// input has not been checked against it since: with no input chosen, the first record or
+    /// monitor reopens the input when the default is another device now (see
+    /// `SoundApp::recheck_default_input`).
+    default_input_unchecked: bool,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
     input_problem: Option<String>,

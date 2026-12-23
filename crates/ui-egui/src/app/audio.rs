@@ -44,7 +44,7 @@ impl SoundApp {
 
     /// Open the audio devices of `audio` for `session`. Where the audio system calls a device's
     /// callbacks in the order its streams opened (ASIO, Core Audio) and the input is the output's
-    /// device, the input opens first, as Pro Tools' Playback Engine opens both: the output callback
+    /// device, the input opens first, and the device opens both ways at launch: the output callback
     /// then mixes the input of the same device cycle, and input monitoring adds no device buffer of
     /// its own. Elsewhere, on two devices, or without an input, the player opens alone and the
     /// input opens on the next record or monitor. See [`Player::with_input`].
@@ -67,6 +67,7 @@ impl SoundApp {
         self.attach_midi(&player);
         let opened = input.is_some();
         self.recorder = input;
+        self.default_input_unchecked = opened;
         self.player = Some(player);
         if opened {
             self.input_back();
@@ -85,11 +86,28 @@ impl SoundApp {
 
     /// Adopt an input opened with the output at startup (see [`Self::open_audio_devices`]).
     pub fn set_audio_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
+        self.default_input_unchecked = input.is_some();
         self.recorder = input;
+    }
+
+    /// The first time the input opened with the output is wanted (a record or monitor), with no
+    /// input chosen: when the system default input is another device now (the user picked another
+    /// microphone in the system settings since the launch), close it, so that [`Self::ensure_input`]
+    /// opens the default as it is now. An input opened by a record or monitor is the default of
+    /// that moment and is not checked again, as before this input opened at launch.
+    fn recheck_default_input(&mut self) {
+        if !std::mem::take(&mut self.default_input_unchecked) || self.engine.transport.recording || self.take_tail.is_some() {
+            return;
+        }
+        if let Some(r) = self.recorder.as_ref().filter(|r| r.default_input_moved(&self.ui.audio)) {
+            log::info!("the system default input is no longer “{}”; opening the default input now", r.device_name);
+            self.recorder = None;
+        }
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
+        self.recheck_default_input();
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
@@ -156,6 +174,16 @@ impl SoundApp {
             }
             return;
         };
+        // An input nobody uses (opened with the output at launch, nothing armed or monitored, no
+        // take finishing its tail) that goes away is closed without a word: nothing was lost, and
+        // the next record or monitor opens an input again, as when none opened at launch. Apply at
+        // another rate, another app changing the device's rate, or an unplug can end it so.
+        if matches!(trouble, Trouble::Device(_)) && !recording && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+            log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
+            self.recorder = None;
+            self.default_input_unchecked = false;
+            return;
+        }
         if recording {
             self.stop_play();
         }
@@ -355,6 +383,47 @@ mod audio_input_tests {
         app.ui.status = "Saved".into();
         app.input_back();
         assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
+
+    /// The input opened with the output at launch goes away (Apply at another rate, another app
+    /// changing the rate, an unplug) while no track is armed or monitored: nobody used it, so the
+    /// next record or monitor opens an input again instead of being refused until Reconnect.
+    #[test]
+    fn an_idle_input_that_goes_away_opens_again_on_the_next_record() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.watch_input();
+        assert!(app.recorder.is_none(), "the lost input is closed");
+        assert!(!app.recorder_failed, "nobody used it: the next arm has to open an input");
+        assert_eq!(app.ui.status, "", "nothing to act on: the next record opens an input");
+    }
+
+    /// The input opened with the output is checked against the system default input once, at
+    /// the first record or monitor; one whose device identity is unknown stays open.
+    #[test]
+    fn the_input_opened_at_launch_is_checked_against_the_default_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        assert!(app.default_input_unchecked, "opened with the output");
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked at the first record or monitor");
+        assert!(app.recorder.is_some(), "an input of unknown identity is not taken for another device");
+        app.set_audio_input(None);
+        assert!(!app.default_input_unchecked, "nothing opened with the output");
+    }
+
+    /// An armed track did use the input: losing it is said, and waits for Reconnect, as before.
+    #[test]
+    fn a_used_input_that_goes_away_still_asks_for_reconnect() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "an armed track's input waits for Reconnect");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
     }
 
     #[test]

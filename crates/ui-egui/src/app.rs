@@ -48,6 +48,7 @@ impl SoundApp {
             record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
+            default_input_unchecked: false,
             input_problem: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
@@ -304,7 +305,7 @@ impl SoundApp {
         self.write_automation();
         self.autosave();
         self.service_midi(self.uptime);
-        if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
+        if audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
         }
         // Autosave and the macOS menu bar only run on frames, and plugin editors are native windows egui never hears from.
