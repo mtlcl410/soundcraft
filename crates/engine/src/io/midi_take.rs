@@ -109,10 +109,13 @@ fn midi_take_sequence(s: &Session, input: &MidiInput<'_>, range: Range, pass: Mi
 struct RoundTake {
     /// In ticks from the start of the range.
     seq: Sequence,
-    /// Whether the track received new material in this round: a note played or a controller
-    /// moved. The part of a key held over from the round before, a lone release or dropped
-    /// input are not new material (a Loop Record take is made only for a round that received new
-    /// MIDI).
+    /// Whether the track received new material in this round: a key pressed. The part of a key
+    /// held over from the round before, a lone release, controllers alone (a pedal let go just
+    /// after the loop point, a wheel or bend going back to rest) and dropped input are not new
+    /// material: a Loop Record take is made only for a round that received new MIDI, and with
+    /// MIDI Merge off only such a round replaces the one before it. In a pass with no key pressed
+    /// at all, a round with controllers is new material. A pass that stopped before the loop
+    /// went round is one round, written whatever it holds.
     fresh: bool,
 }
 
@@ -262,7 +265,6 @@ fn midi_take_rounds(
         if let Some(c) = moved {
             let i = slot(&mut takes, round);
             takes[i].seq.ctrls.push(c);
-            takes[i].fresh = true;
         }
     }
     // Still down when the pass stopped. A loop pass stops somewhere inside the loop: the keys end
@@ -280,6 +282,13 @@ fn midi_take_rounds(
     }
     // The round the pass stopped in is there even when nothing was played in it.
     slot(&mut takes, round);
+    // A pass in which no key was pressed at all (a controller overdub over the loop) still
+    // records: then a round with controllers counts as new material.
+    if !takes.iter().any(|t| t.fresh) {
+        for t in &mut takes {
+            t.fresh = !t.seq.ctrls.is_empty();
+        }
+    }
     for t in &mut takes {
         t.seq.sort();
     }
@@ -1095,7 +1104,8 @@ mod tests {
             ev(Q, 0, 0x90, 64, 100), // round 3: another note
             ev(2 * Q, 0, 0x80, 64, 0),
             WRAP,
-            ev(Q / 2, 0, 0xB0, 1, 90), // round 4, stopped half way: a controller only
+            ev(Q / 2, 0, 0xB0, 1, 90), // round 4, stopped half way: a controller and a key held to the stop
+            ev(Q, 0, 0x90, 65, 100),
         ];
         let pass = MidiPass::Loop { stopped: Some(2 * Q), marked: true };
         let before = e.undo_label().map(str::to_string);
@@ -1113,7 +1123,7 @@ mod tests {
             let notes: Vec<Vec<u8>> = takes.iter().map(|c| midi_of(c).notes.iter().map(|n| n.pitch).collect()).collect();
             // Round 1 holds its note and the part of the key held to the loop end; the part held
             // into round 2 made no take of its own.
-            assert_eq!(notes, [vec![60, 67], vec![64], vec![]]);
+            assert_eq!(notes, [vec![60, 67], vec![64], vec![65]]);
             assert_eq!(midi_of(takes[2]).ctrls.len(), 1);
             // One undo step takes back every take and playlist of the pass.
             assert_eq!(e.undo_label(), Some("MIDI Recording"));
@@ -1121,6 +1131,66 @@ mod tests {
             let track = e.session().track(t).unwrap();
             assert_eq!((track.playlists.len(), track.clips().len()), (1, 0));
             assert_eq!(e.undo_label().map(str::to_string), before);
+        }
+    }
+
+    #[test]
+    fn a_pedal_let_go_after_the_loop_point_keeps_the_round_before_it() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let events = [
+            ev(Q / 2, 0, 0xB0, 64, 127), // round 1: pedal down, a note
+            ev(Q, 0, 0x90, 60, 100),
+            ev(2 * Q, 0, 0x80, 60, 0),
+            WRAP,
+            ev(Q / 8, 0, 0xB0, 64, 0), // round 2: only the pedal comes up
+        ];
+        let pass = MidiPass::Loop { stopped: Some(3 * Q), marked: true };
+        record(&mut e, LOOP, pass, &events, &style(false, &[false], MergeRelease::default()));
+        let kept: Vec<u8> = pitches(&e, t).concat();
+        assert_eq!(kept, [60], "the note of round 1 (Loop Playback, MIDI Merge off)");
+    }
+
+    /// The tail of a gesture after the loop point (the pedal up, the mod wheel or the pitch bend
+    /// going back to rest, channel pressure let go) is no new round: Loop Record makes no empty
+    /// take of it, and with MIDI Merge off it does not replace the round it belongs to.
+    #[test]
+    fn controllers_alone_after_the_loop_point_are_no_new_round() {
+        let tails = [
+            [ev(Q / 8, 0, 0xB0, 66, 0), ev(Q / 4, 0, 0xB0, 67, 10)],
+            [ev(Q / 8, 0, 0xB0, 1, 40), ev(Q / 4, 0, 0xB0, 1, 0)],
+            [ev(Q / 8, 0, 0xE0, 0, 70), ev(Q / 4, 0, 0xE0, 0, 64)],
+            [ev(Q / 8, 0, 0xD0, 30, 0), ev(Q / 4, 0, 0xD0, 0, 0)],
+        ];
+        for tail in tails {
+            for loop_record in [false, true] {
+                let mut e = Engine::default();
+                let t = armed(&mut e, "Keys", "none");
+                let events = [ev(Q, 0, 0x90, 60, 100), ev(2 * Q, 0, 0x80, 60, 0), WRAP, tail[0], tail[1]];
+                let pass = MidiPass::Loop { stopped: Some(3 * Q), marked: true };
+                let take = record(&mut e, LOOP, pass, &events, &style(loop_record, &[false], MergeRelease::default()));
+                let track = e.session().track(t).unwrap();
+                assert_eq!((take.clips.len(), track.playlists.len(), pitches(&e, t)), (1, 1, vec![vec![60]]), "{tail:?}, Loop Record {loop_record}");
+            }
+        }
+    }
+
+    /// A controller overdub over the loop, with no key pressed in any round, is still recorded:
+    /// the last round with controllers replaces (MIDI Merge off), and Loop Record makes a take per
+    /// round with controllers.
+    #[test]
+    fn a_loop_pass_of_controllers_alone_is_recorded() {
+        let events = [ev(Q, 0, 0xB0, 1, 40), WRAP, ev(Q, 0, 0xB0, 1, 90), ev(2 * Q, 0, 0xE0, 0, 70)];
+        let pass = MidiPass::Loop { stopped: Some(3 * Q), marked: true };
+        for (loop_record, takes) in [(false, 1), (true, 2)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let take = record(&mut e, LOOP, pass, &events, &style(loop_record, &[false], MergeRelease::default()));
+            let track = e.session().track(t).unwrap();
+            let ctrls: Vec<usize> = track.playlists.iter().flat_map(|p| p.clips.iter()).map(|c| midi_of(c).ctrls.len()).collect();
+            assert_eq!(take.clips.len(), takes, "Loop Record {loop_record}: {ctrls:?}");
+            // Without Loop Record round 2, cut short by Stop, replaces the loop up to the stop.
+            assert!(ctrls.contains(&2), "the last round's two moves, Loop Record {loop_record}: {ctrls:?}");
         }
     }
 
@@ -1169,7 +1239,7 @@ mod tests {
         // Stopped at the wrap itself: the new round covered nothing and changes nothing.
         e.run("edit.undo").unwrap();
         let mut at_wrap = events[..5].to_vec();
-        at_wrap.push(ev(0, 0, 0xB0, 1, 9));
+        at_wrap.push(ev(0, 0, 0x90, 64, 9));
         record(&mut e, LOOP, MidiPass::Loop { stopped: Some(0), marked: true }, &at_wrap, &style(false, &[false], MergeRelease::default()));
         assert_eq!(pitches(&e, t), [vec![60, 72]]);
     }
