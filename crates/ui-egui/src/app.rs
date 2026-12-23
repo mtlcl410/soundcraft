@@ -46,10 +46,12 @@ impl SoundApp {
             auto_reopens: Vec::new(),
             opened_at,
             reset_since_open: false,
+            reset_stopped_take: false,
             reopen_pending: None,
             device_problem: None,
             input_problem: None,
             signal: Default::default(),
+            open_devices: SoundApp::open_audio_devices,
             recovered_notice: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
@@ -234,9 +236,9 @@ impl SoundApp {
         self.watch_output();
         self.watch_input();
         self.watch_signal();
-        // An input not yet heard is looked at again soon, so its silence is said within a frame of
-        // the second that tells it, not at the idle repaint.
-        if self.recorder.as_ref().is_some_and(|r| r.signal() == soundcraft_playback::record::InputSignal::Waiting) {
+        // An input not yet heard that delivers is looked at again soon, so its silence is said
+        // within a frame of the second that tells it, not at the idle repaint.
+        if self.signal_look_due() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         // A device reset is reopened on the next frame (`watch_output`): ask for it now rather

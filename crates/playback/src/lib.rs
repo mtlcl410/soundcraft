@@ -189,6 +189,8 @@ pub enum IdleRecovery {
     Reopened,
     /// The device is not back yet; another attempt follows in a few seconds.
     Waiting,
+    /// The stream stayed slow after the reopens allowed in a row; it is left to the user.
+    GaveUp,
 }
 
 /// The transport and audio device.
@@ -538,6 +540,27 @@ impl Player {
                 Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), new_side(grx), gtx)
             }
         }
+    }
+
+    /// A player on the silent clock, opening no device: the transport, meters and automation run
+    /// with nothing open. Tests use it as a stand-in for a device.
+    pub fn without_device(session: Arc<Session>) -> Player {
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: latency::ReportedLatency::default(),
+            heard: latency::HeardStamps::default(),
+        });
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let mut side = Side::new(session.sample_rate.as_f64() as f32, grx);
+        side.gone_tracks(&session);
+        let p = Player::silent_clock_with(shared, tx, rx, Arc::clone(&session), Mutex::new(side), gtx);
+        p.side().return_old_sessions(&p.tx);
+        p.update_session(session);
+        p
     }
 
     fn silent_clock(

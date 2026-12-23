@@ -357,6 +357,9 @@ pub struct SoundApp {
     /// the driver answering that open (see `follows_own_open`).
     opened_at: Option<web_time::Instant>,
     reset_since_open: bool,
+    /// A device reset stopped a recording: the status line keeps saying so through the automatic
+    /// reopens that follow (see `SoundApp::reopen_after_reset`), until the user opens the devices.
+    reset_stopped_take: bool,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
@@ -368,6 +371,12 @@ pub struct SoundApp {
     input_problem: Option<String>,
     /// What SoundCraft measured about the input's signal (see `SoundApp::watch_signal`).
     signal: app::SignalWatch,
+    /// Opens the devices of a configuration at a reopen (`SoundApp::open_audio_devices`; tests
+    /// put in their own).
+    open_devices: fn(
+        std::sync::Arc<soundcraft_model::Session>,
+        &soundcraft_playback::AudioConfig,
+    ) -> (soundcraft_playback::Player, Option<soundcraft_playback::record::Recorder>),
     /// A device SoundCraft got back by itself (reopened after a reset, or back after an idle ASIO
     /// recovery): the notice shown and when, to leave the status line after
     /// `RECOVERED_NOTICE_TIME` (see `SoundApp::retire_recovered_notice`).
