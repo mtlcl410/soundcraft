@@ -196,8 +196,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         // The default input paths: every input for a mono track, the pairs In 1-2, In 3-4 … for a
         // stereo one (blocks of its width for a wider one). A range off those that a track already
         // uses (an older session's In 2-3) stays listed, so the sessions that use it keep working
-        // and can share it.
-        let mut firsts: Vec<usize> = (0..channels / width).map(|block| block * width + 1).collect();
+        // and can share it. A device narrower than the track still offers the first block: a
+        // one-input device records that input on both sides of a stereo track.
+        let mut firsts: Vec<usize> = (0..(channels / width).max(1)).map(|block| block * width + 1).collect();
         firsts.extend(app.engine.session().tracks.iter().filter(|t| t.channels().max(1) == width).filter_map(|t| match &t.mixer.input {
             Route::Hardware(name) => {
                 numbered_input(name).filter(|&(first, last)| last + 1 - first == width && last <= channels).map(|(first, _)| first)
@@ -214,9 +215,17 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
                 (crate::localized_format!("In {}-{}", first, last), format!("In {first}-{last}"))
             }
         }));
+        // The track's input when none of the rows is it: a numbered input beyond the device, or a
+        // path the device doesn't have. An older session's "In 3" on a stereo track records In 3-4,
+        // so the row that starts there is it.
+        let starts_at = |value: &str, name: &str| {
+            numbered_input(name).zip(numbered_input(value)).is_some_and(|((first, last), (start, _))| first == last && first == start)
+        };
         if let Some(track) = app.engine.session().track(id)
-            && let Route::Hardware(name) = &track.mixer.input
-            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name))
+            && let Route::Hardware(name) | Route::Input(name) = &track.mixer.input
+            && !fixed
+                .iter()
+                .any(|(_, value)| value.eq_ignore_ascii_case(name) || (matches!(track.mixer.input, Route::Hardware(_)) && starts_at(value, name)))
         {
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
@@ -377,6 +386,49 @@ mod tests {
         let session = h.state().engine.session();
         assert_eq!(session.tracks[0].mixer.output, soundcraft_model::Route::Hardware("Out 9-10".into()));
         assert!(session.busses.is_empty());
+    }
+
+    /// On a device with one input a stereo track still offers In 1-2, which records that input on
+    /// both sides; an older session's "In 3" on a stereo track is the In 3-4 row, not unavailable;
+    /// a named path beyond the device is shown as unavailable rather than left out.
+    #[test]
+    fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut wrong = Vec::new();
+        for (input, channels, take, offered, unavailable_expected) in [
+            ("In 1-2", 1, Some([0, 0]), "In 1-2", false),
+            ("none", 1, None, "In 1-2", false),
+            ("In 3", 8, Some([2, 3]), "In 3-4", false),
+            ("Keys pair", 2, None, "Keys pair (Unavailable)", true),
+        ] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
+            engine.execute("setup.io", &json!({"action": "create_input", "name": "Keys pair", "format": "stereo", "first_channel": 6})).unwrap();
+            let id = engine.session().tracks[0].id;
+            engine.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
+            if let Some(take) = take {
+                let plan = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).unwrap();
+                assert_eq!(plan[0].1, take, "{input} records on {channels} inputs");
+            }
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            let unavailable = h.query_by_label(&format!("{input} (Unavailable)")).is_some();
+            let listed = h.query_by_label(offered).is_some();
+            if unavailable != unavailable_expected || !listed {
+                wrong.push(format!("{input} on {channels}: {offered} listed {listed}, (Unavailable) {unavailable}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

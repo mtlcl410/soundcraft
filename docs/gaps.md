@@ -80,7 +80,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   (In 1-2, In 3-4 …) instead of every adjacent pair; a pair off those that a track already uses
   (In 2-3 in an older session) stays listed. I/O Setup's Inputs page lists the device's default
   input paths, and its Default deletes unused named inputs and moves tracks on a named input that
-  sits on a default path back to that numbered input.
+  sits on a default path back to that numbered input. A named input beyond the open device's inputs
+  stays as it is (its take is refused), so Default never moves a track onto other channels.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
   `setup.playback_engine` changed it while the window was closed or open, and Apply no longer puts
   an earlier choice back. Closing the window from the menu discards unapplied edits, as its close

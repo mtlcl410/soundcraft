@@ -1031,7 +1031,11 @@ fn physical_paths(app: &mut SoundApp, ui: &mut egui::Ui, input: bool, channels: 
         })
         .inner;
     if default {
-        let args = if input { json!({"action": "default_inputs"}) } else { json!({"action": "default_outputs", "channels": channels}) };
+        let args = if input {
+            json!({"action": "default_inputs", "channels": channels})
+        } else {
+            json!({"action": "default_outputs", "channels": channels})
+        };
         let _ = io_run(app, ui.ctx(), "setup.io", args);
     }
     if new_path {

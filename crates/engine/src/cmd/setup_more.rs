@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_input|set_input|rename_input|delete_input|create_output|set_output|rename_output|delete_output|default_inputs|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs)}",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_input|set_input|rename_input|delete_input|create_output|set_output|rename_output|delete_output|default_inputs|default_outputs, name?, new_name?, format?: stereo, first_channel?: 0, channels?: device outputs (default_outputs) or inputs (default_inputs: a path in use beyond them, or all when 0, keeps its name)}",
             always,
             io_setup
         ),
@@ -310,7 +310,8 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(io_state(e.session()));
     }
     if action == "default_inputs" {
-        default_inputs(e.session_mut());
+        let channels = usize::try_from(i64_or(p, "channels", 0).clamp(0, soundcraft_mix::MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0);
+        default_inputs(e.session_mut(), channels);
         return Ok(io_state(e.session()));
     }
     if action == "default_outputs" {
@@ -486,14 +487,20 @@ fn input_channel(p: &Value, default: u16, format: ChannelFormat) -> Result<u16> 
 /// sits where a default path does its default name back. The default paths are the numbered inputs
 /// every device offers (stereo pairs In 1-2, In 3-4 … and mono In 1 … In N), so its tracks move to
 /// that numbered input, on the same channels, and the path goes. A path in use with no default
-/// name (a pair off the defaults, or a wider path) stays.
-fn default_inputs(s: &mut Session) {
+/// name (a pair off the defaults, or a wider path) stays, and so does one beyond the device's
+/// `channels` inputs (0 when unknown, which keeps every path in use): a numbered input there would
+/// record other channels of a smaller device, while the path's take is refused.
+fn default_inputs(s: &mut Session, channels: usize) {
     for path in std::mem::take(&mut s.inputs) {
         let uses = |route: &Route| matches!(route, Route::Input(name) if name.eq_ignore_ascii_case(&path.name));
         if !s.tracks.iter().any(|t| uses(&t.mixer.input)) {
             continue;
         }
         let first = usize::from(path.first_channel);
+        if first + path.format.channels() > channels {
+            s.inputs.push(path);
+            continue;
+        }
         let default = match path.format.channels() {
             1 => Some(format!("In {}", first + 1)),
             2 if first % 2 == 0 => Some(format!("In {}-{}", first + 1, first + 2)),
@@ -897,7 +904,7 @@ mod tests {
             e.execute("track.input", &json!({"track": track, "input": input})).unwrap();
         }
         let before = e.session().inputs.clone();
-        e.execute("setup.io", &json!({"action": "default_inputs"})).unwrap();
+        e.execute("setup.io", &json!({"action": "default_inputs", "channels": 10})).unwrap();
         let input = |e: &Engine, track: &str| e.session().track_by_name(track).unwrap().mixer.input.clone();
         assert_eq!(input(&e, "Keys"), Route::Hardware("In 7-8".into()));
         assert_eq!(input(&e, "Vox"), Route::Hardware("In 5".into()));
