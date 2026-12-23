@@ -1035,6 +1035,46 @@ fn separate_and_range_edits_leave_locked_clips_whole() {
     }
 }
 
+/// Separate leaves a time- or edit-locked clip whole and says how many it left: a locked clip counts
+/// once however many cut points fall inside it, and a point on its edge does not count.
+#[test]
+fn separate_reports_the_locked_clips_it_leaves_whole() {
+    let s = 48_000;
+    let separate = |e: &mut Engine, cmd: &str, tracks: &[TrackId], mut p: Value| {
+        p["tracks"] = json!(tracks.iter().map(|t| t.0).collect::<Vec<_>>());
+        let out = e.execute(cmd, &p).unwrap();
+        (out["separated"].as_u64().unwrap(), out["skipped_locked"].as_u64())
+    };
+    // A 0-2 s, B 2-4 s (locked), C 4-6 s.
+    let spans = [(0, 2 * s, 0), (2 * s, 2 * s, 0), (4 * s, 2 * s, 0)];
+    for lock in ["clip.time_lock", "clip.edit_lock"] {
+        let (mut e, t, ids) = long("slip", &spans);
+        run(&mut e, lock, json!({"clips": [ids[1].0]}));
+        let (before, undo_len) = (e.session().clone(), e.undo_history().len());
+        assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 3 * s})), (0, Some(1)), "{lock}: a point inside");
+        assert_eq!((e.session(), e.undo_history().len()), (&before, undo_len), "{lock}: cutting nothing is no edit");
+        let both_ends = json!({"start": 2 * s + 100, "end": 4 * s - 100});
+        assert_eq!(separate(&mut e, "edit.separate", &[t], both_ends), (0, Some(1)), "{lock}: both ends inside count once");
+        assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 2 * s})), (0, Some(0)), "{lock}: on its edge");
+        assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"start": s, "end": 3 * s})), (1, Some(1)), "{lock}: mixed");
+        // Grid lines every half second: A and C are cut, B counts once and stays whole.
+        run(&mut e, "view.grid", json!({"value": {"samples": s / 2}, "follow_main": false}));
+        let (cut, left) = separate(&mut e, "edit.separate_on_grid", &[t], json!({"start": 0, "end": 6 * s}));
+        assert!(cut >= 2, "{lock}: the unlocked clips are cut");
+        assert_eq!(left, Some(1), "{lock}: grid");
+        assert!(e.session().track(t).unwrap().clips().iter().any(|c| (c.start, c.length) == (2 * s, 2 * s)), "{lock}: B whole");
+        // A locked clip on each of two tracks: counted across tracks.
+        let u = new_track(&mut e);
+        let mut copy = e.session().find_clip(ids[1]).unwrap().1.clone();
+        copy.id = e.session_mut().new_clip_id();
+        e.session_mut().track_mut(u).and_then(|x| x.playlist_mut()).unwrap().clips = vec![copy];
+        assert_eq!(separate(&mut e, "edit.separate", &[t, u], json!({"at": 3 * s})), (0, Some(2)), "{lock}: two tracks");
+    }
+    // Without a lock the clip is cut and none is left.
+    let (mut e, t, _) = long("slip", &spans);
+    assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 3 * s})), (1, Some(0)));
+}
+
 /// Event time edits move the entire timeline, including clips protected from ordinary edits.
 #[test]
 fn event_time_edits_split_and_move_locked_clips() {

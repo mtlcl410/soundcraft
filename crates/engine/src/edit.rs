@@ -94,6 +94,16 @@ pub fn separate_at(s: &mut Session, track: TrackId, at: Samples) -> usize {
     separate_at_if(s, track, at, |_| true)
 }
 
+/// Whether [`separate_at`] would cut a clip on `track` at `at`: a clip without either lock spans it.
+pub fn cuts_at(s: &Session, track: TrackId, at: Samples) -> bool {
+    s.track(track).is_some_and(|t| t.clips().iter().any(|c| !locked(c) && at > c.start && at < c.end()))
+}
+
+/// The time- or edit-locked clips on `track` that span `at`: the ones [`separate_at`] leaves whole there.
+pub fn locked_clips_at(s: &Session, track: TrackId, at: Samples) -> impl Iterator<Item = ClipId> + '_ {
+    s.track(track).into_iter().flat_map(|t| t.clips()).filter(move |c| locked(c) && at > c.start && at < c.end()).map(|c| c.id)
+}
+
 /// [`separate_at`], giving the piece after `at` the next Auto Rename name only when `auto_name`
 /// returns true for it. Any other piece keeps the clip's name, and its scheme does not count up.
 pub fn separate_at_if(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Clip) -> bool) -> usize {
