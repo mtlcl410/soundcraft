@@ -729,7 +729,11 @@ impl SoundApp {
                 here.rate
             );
         }
-        if let Some(to) = back.filter(|_| !left_before && !busy) {
+        // Only an ASIO driver runs on at a rate its interface did not follow. Core Audio and
+        // WASAPI set the device to the rate or fail the open, so exact zeros there are a quiet
+        // source, and the rate just chosen stays.
+        let asio = here.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"));
+        if let Some(to) = back.filter(|_| asio && !left_before && !busy) {
             log::info!("audio input silent: going back to {to} Hz, where “{}” last delivered a signal", here.device);
             let (name, rate) = (here.device.clone(), here.rate);
             self.signal.left.push(here);
@@ -1646,8 +1650,11 @@ mod signal_tests {
 
     const DEV: &str = "ASIO4ALL v2";
 
+    /// An app on ASIO, as `DEV` is.
     fn app() -> super::SoundApp {
-        super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default())
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app
     }
 
     /// A stream-less input at `rate` that delivered `seconds` of exact zeros on 12 channels.
@@ -1684,6 +1691,27 @@ mod signal_tests {
             khz(rate),
             khz(to)
         )
+    }
+
+    /// Core Audio and WASAPI run the device at the rate it was opened at (the open fails where the
+    /// device cannot), so exact zeros there are a quiet source, such as a virtual device that
+    /// nothing plays into or a muted headset: the rate just chosen stays.
+    #[test]
+    fn a_quiet_source_off_asio_keeps_the_rate_the_user_chose() {
+        for system in ["CoreAudio", "WASAPI"] {
+            let mut app = app();
+            app.ui.audio.system = Some(system.into());
+            app.signal.heard = Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: 48_000 });
+            // Apply with 96 kHz, then the armed track's input opens and nothing plays for a second.
+            app.ui.audio.sample_rate = Some(96_000);
+            app.signal.user_open(&app.ui.audio.clone());
+            app.recorder = Some(zeros(96_000, 1.0));
+            app.watch_signal();
+            if let Some(p) = app.player.take() {
+                p.stop();
+            }
+            assert_eq!(app.ui.audio.sample_rate, Some(96_000), "{system}: {}", app.ui.status);
+        }
     }
 
     /// An input still being measured is looked at again soon while its stream delivers; one whose
