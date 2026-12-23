@@ -1709,3 +1709,43 @@ fn hardware_a_real_port_opened_for_a_removed_route_is_free_again() {
     handle.thread().unpark();
     handle.join().unwrap();
 }
+
+/// The audio device goes away during a long note to an external synth. No callback runs any
+/// more, so the Stop never comes back as a stopped block. The app then sends All MIDI Notes Off
+/// (`watch_output`), which ends the note.
+#[test]
+fn a_stop_after_the_audio_device_is_gone_ends_the_sounding_note() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    struct Wire(Sender<Vec<u8>>);
+    impl SyncPort for Wire {
+        fn send_at(&mut self, at: Instant, bytes: &[u8]) -> Result<Instant, String> {
+            let _ = self.0.send(bytes.to_vec());
+            Ok(at)
+        }
+    }
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 9600 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut output = Output::default();
+    let ((tx, rx), (wire, sent)) = (channel(), channel());
+    let (view, stats) = (output.view.clone(), output.stats.clone());
+    let worker = std::thread::spawn(move || {
+        drive(view, Arc::new(s), rx, Default::default(), stats, move |_| Ok((Wire(wire.clone()), None)));
+    });
+    let sender = WorkerSender { tx, worker: worker.thread().clone() };
+    output.worker.replace((sender, worker));
+    output.set_routes(RouteKind::Notes, vec![("DIN".into(), 0)], false, crate::track_midi::TrackMidi::boxed);
+    output.view.lock().unwrap().push(block(Instant::now(), 0., 480., Duration::ZERO));
+    let wait = Duration::from_secs(4);
+    while sent.recv_timeout(wait).expect("the note starts") != [0x90, 60, 100] {}
+    // No callback runs any more, so no stopped block follows this Stop.
+    let (audio, _callback) = channel();
+    output.send_transport(&audio, Cmd::Stop);
+    // What `watch_output` does after that Stop (`Player::midi_output_panic`).
+    output.panic(crate::track_midi::panic_messages);
+    while sent.recv_timeout(wait).expect("the note still sounds 4 s after Stop") != [0x80, 60, 0] {}
+}

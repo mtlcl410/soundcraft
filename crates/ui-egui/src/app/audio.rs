@@ -82,6 +82,12 @@ impl SoundApp {
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         if recording || playing {
             self.stop_play();
+            // The callback no longer runs, so this Stop never comes back to the MIDI output
+            // worker as a stopped block, and a note held on an external synth would keep
+            // sounding. All MIDI Notes Off goes to the worker directly.
+            if let Some(p) = &self.player {
+                p.midi_output_panic();
+            }
         }
         self.ui.status = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
