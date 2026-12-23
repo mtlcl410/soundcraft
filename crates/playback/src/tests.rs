@@ -3196,3 +3196,58 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
+
+/// The key that starts the pass is played live like any other: it sounds until it is let go.
+#[test]
+fn the_key_that_starts_the_pass_keeps_sounding() {
+    for start in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        let mut out = vec![0.0f32; 2048];
+        st.fill(&mut out, 2); // the audio thread has the feed
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        feed.wait_for_event(ports, 1 << (0x9 & 7));
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        assert!(heard(&mut st, 4), "the key sounds while the transport is stopped");
+        feed.set_clock(21_000);
+        if start {
+            let at = feed.waited_event().unwrap();
+            feed.begin_pass_at(at);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+            feed.stop_waiting();
+        }
+        st.fill(&mut out, 2);
+        // Still down 20 ms to 100 ms later.
+        assert!(heard(&mut st, 4), "the key is still down, pass started: {start}");
+    }
+}
+
+/// A sustain pedal held down when the pass starts keeps the released key sounding.
+#[test]
+fn a_held_sustain_pedal_keeps_the_key_that_starts_the_pass_sounding() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    let mut out = vec![0.0f32; 2048];
+    st.fill(&mut out, 2);
+    let mut ports = [0u64; 16];
+    ports[0] = u64::MAX;
+    feed.wait_for_event(ports, 1 << (0x9 & 7));
+    feed.set_clock(500);
+    feed.receive(0, &[0xB0, 64, 127]);
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.set_clock(15_000);
+    feed.receive(0, &[0x80, 60, 0]);
+    // Longer than the synth's release: only the pedal keeps it sounding.
+    assert!(heard(&mut st, 20), "the pedal holds the released key while the transport is stopped");
+    feed.set_clock(21_000);
+    let at = feed.waited_event().unwrap();
+    feed.begin_pass_at(at);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+    feed.stop_waiting();
+    st.fill(&mut out, 2);
+    assert!(heard(&mut st, 20), "the pedal still holds the key after the pass started");
+}

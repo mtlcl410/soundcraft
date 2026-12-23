@@ -325,6 +325,25 @@ impl MixEngine {
         self.main_meter.reset_levels();
     }
 
+    /// Start playing at `pos` from a stopped transport without a [`MixEngine::reset`], so the notes
+    /// held live (and a held sustain pedal) go on sounding: the next block is not taken for a seek.
+    /// Clip controllers are chased, faders start at their level and a failed plugin gets its
+    /// one retry, as after a reset.
+    pub fn start_at(&mut self, pos: Samples) {
+        self.last_end = pos;
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                if p.failed && !p.retried {
+                    p.plugin.reset();
+                    p.failed = false;
+                    p.retried = true;
+                }
+            }
+            s.chase = true;
+            s.fader_db = None;
+        }
+    }
+
     /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
     /// compensation of the tracks that were hearing it, so monitoring that starts again does not
     /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.

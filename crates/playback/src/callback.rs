@@ -406,7 +406,9 @@ impl AudioState {
                     self.playing = true;
                     self.pending_len = 0;
                     self.read = 0.0;
-                    self.mix.reset();
+                    // The transport was stopped and the key that started the pass is still down:
+                    // no reset, so it (and a held sustain pedal) goes on sounding.
+                    self.mix.start_at(self.pos);
                     self.write_held(from, at);
                 }
                 Cmd::Play { from, end, looped } => {
