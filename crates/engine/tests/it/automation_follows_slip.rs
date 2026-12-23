@@ -517,3 +517,83 @@ fn quantize_to_grid_carries_each_clip_its_own_curve() {
     assert_eq!(starts, [54_000, 102_000], "both clips snap onto the grid: {all:?}");
     assert!(same(&heard_by(&e, t, &ids), &heard), "each clip hears {:?}, it heard {heard:?}", heard_by(&e, t, &ids));
 }
+
+/// The value the pan lane plays at `at` (0.0 with no pan lane).
+fn pan_value(e: &Engine, t: TrackId, at: i64) -> f32 {
+    e.session().track(t).unwrap().automation.iter().find(|l| matches!(l.param, AutoParam::Pan(_))).map_or(0.0, |l| l.value_at(at, 0.0))
+}
+
+#[test]
+fn a_paste_outside_shuffle_over_a_locked_clip_leaves_the_curve_under_it_alone() {
+    // A locked clip over [300k, 320k) with rides under it on volume, whose copied range holds
+    // breakpoints, and on pan, whose copied range holds none. A paste of the clip's 48k range at
+    // 290k covers the locked clip: only [290k, 300k) and [320k, 338k) take the copied curve.
+    for mode in ["slip", "grid", "spot"] {
+        for time in [true, false] {
+            let what = format!("{mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, _) = setup(true);
+            let s = e.session_mut();
+            let other = s.new_clip_id();
+            s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(Clip::audio(other, "d", SourceId(8), 400_000, 300_000, 20_000));
+            for (at, v) in [(305_000, -5.0), (315_000, -15.0)] {
+                run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+            }
+            for (at, v) in [(200_000, 0.0), (305_000, -0.5), (315_000, 0.5), (400_000, 0.0)] {
+                run(&mut e, "automation.set_point", json!({"track": t.0, "param": "pan", "at": at, "value": v}));
+            }
+            lock(&mut e, other, time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let at = 290_000;
+            let under: Vec<i64> = (300_000..320_000).step_by(2_500).chain([319_999]).collect();
+            let vol_under: Vec<f32> = under.iter().map(|p| value(&e, t, *p)).collect();
+            let pan_under: Vec<f32> = under.iter().map(|p| pan_value(&e, t, *p)).collect();
+            let heard: Vec<(i64, f32)> =
+                (0..10_000).chain(30_000..48_000).step_by(2_000).chain([47_999]).map(|o| (o, value(&e, t, CLIP.0 + o))).collect();
+            let outside = [(at - 1, value(&e, t, at - 1)), (at + 48_000, value(&e, t, at + 48_000))];
+            run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1}));
+            let before = points(&e, t);
+            run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": at}));
+            assert!(
+                e.session().find_clip(other).is_some_and(|(_, c)| (c.start, c.end()) == (300_000, 320_000)),
+                "{what}: the locked clip stays whole"
+            );
+            for ((p, v), pan) in under.iter().zip(&vol_under).zip(&pan_under) {
+                assert!(close(value(&e, t, *p), *v), "{what}: under the locked clip, volume at {p} reads {} instead of {v}", value(&e, t, *p));
+                assert!(
+                    close(pan_value(&e, t, *p), *pan),
+                    "{what}: under the locked clip, pan at {p} reads {} instead of {pan}",
+                    pan_value(&e, t, *p)
+                );
+            }
+            for (o, h) in &heard {
+                assert!(close(value(&e, t, at + o), *h), "{what}: the pasted curve at offset {o} is {}, the copy had {h}", value(&e, t, at + o));
+            }
+            for (p, v) in outside {
+                assert!(close(value(&e, t, p), v), "{what}: the curve at {p} changed from {v} to {}", value(&e, t, p));
+            }
+            run(&mut e, "edit.undo", json!({}));
+            assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+        }
+    }
+}
+
+#[test]
+fn a_pasted_copy_of_a_locked_clip_takes_the_copied_curve() {
+    // Copy keeps a locked clip's lock, so the pasted copy is locked too; it is not a clip that was
+    // there before, and it hears the curve it was copied with.
+    for mode in ["slip", "grid", "spot"] {
+        for time in [true, false] {
+            let what = format!("{mode}, {} lock", if time { "time" } else { "edit" });
+            let (mut e, t, id) = setup(true);
+            lock(&mut e, id, time);
+            run(&mut e, "edit.mode", json!({"mode": mode}));
+            let heard: Vec<(i64, f32)> = (0..48_000).step_by(2_000).chain([47_999]).map(|o| (o, value(&e, t, CLIP.0 + o))).collect();
+            run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1}));
+            let at = 300_000;
+            run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": at}));
+            for (o, h) in &heard {
+                assert!(close(value(&e, t, at + o), *h), "{what}: the pasted copy hears {} at offset {o}, the copy had {h}", value(&e, t, at + o));
+            }
+        }
+    }
+}
