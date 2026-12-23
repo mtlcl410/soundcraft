@@ -534,6 +534,22 @@ mod tests {
         assert_eq!(ons, 1, "and not struck again: {:?}", calls(&app));
     }
 
+    #[test]
+    fn a_key_held_when_a_pass_that_waited_to_be_armed_starts_playback_goes_dark() {
+        let (mut app, a, _) = app();
+        with_player(&mut app);
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        // The input was armed a frame later: the pass starts the transport from stop.
+        app.start_armed_pass(Vec::new(), 0);
+        assert!(app.engine.transport.playing, "the pass started playback");
+        assert_eq!(app.midi.audition.sounding(a), None, "its Play cut the note, so its key is not lit");
+        app.stop_play();
+    }
+
     /// The audio device is reopened (lost, reconnected, changed) while a key is held: the old
     /// player's Stop silenced the note, and the new player never had it.
     #[test]

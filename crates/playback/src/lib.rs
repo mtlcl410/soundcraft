@@ -42,7 +42,7 @@ use soundcraft_mix::{Loudness, MAX_CHANNELS, MixEngine, PreparedInstance, StripM
 use soundcraft_model::{LivePlugins, LiveSlot, Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -193,8 +193,50 @@ struct Shared {
     output_latency: latency::ReportedLatency,
     /// When session samples are heard, from the output callbacks (see [`Player::heard_at`]).
     heard: latency::HeardStamps,
+    /// Plays and Locates sent to the audio thread, and how many it has taken (see [`Moves`]).
+    moves: Moves,
     /// Notes the editor auditions, for the callback ([`Player::audition`]).
     audition: audition::AuditionQueue,
+}
+
+/// The transport moves (Play, Locate) the UI thread sent, and how many of them the audio thread
+/// has taken. Until it has taken the last one, its playhead (`Shared::position`) is from before
+/// that move: a callback that read its commands before the move stores its own position over the
+/// one the move stored.
+#[derive(Debug, Default)]
+struct Moves {
+    /// Where the last move goes. UI thread.
+    to: AtomicI64,
+    /// Moves sent. UI thread.
+    sent: AtomicU64,
+    /// Moves taken. Audio thread.
+    taken: AtomicU64,
+}
+
+impl Shared {
+    /// UI thread: the transport is sent to `at` (a Play or a Locate, sent right after this).
+    fn request_move(&self, at: Samples) {
+        self.moves.to.store(at, Ordering::Relaxed);
+        self.position.store(at, Ordering::Relaxed);
+        self.moves.sent.fetch_add(1, Ordering::Release);
+    }
+
+    /// Audio thread: a move to `at` is taken; the playhead is there from now on.
+    fn take_move(&self, at: Samples) {
+        self.position.store(at, Ordering::Relaxed);
+        self.moves.taken.fetch_add(1, Ordering::Release);
+    }
+
+    /// UI thread: the playhead of the audio engine, or where the last move sent goes while the
+    /// audio thread has not taken it: from there it renders next.
+    fn playhead(&self) -> Samples {
+        // The position is read after the count: once the move is taken, it is the move's or later.
+        if self.moves.taken.load(Ordering::Acquire) >= self.moves.sent.load(Ordering::Acquire) {
+            self.position.load(Ordering::Relaxed)
+        } else {
+            self.moves.to.load(Ordering::Relaxed)
+        }
+    }
 }
 
 /// What stopped the audio output.
@@ -391,6 +433,7 @@ impl Player {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: latency::ReportedLatency::default(),
             heard: latency::HeardStamps::default(),
+            moves: Moves::default(),
             audition: audition::AuditionQueue::default(),
         });
         let want = session.sample_rate.hz();
@@ -741,7 +784,7 @@ impl Player {
     /// Start playback at `from`, stopping at `end`, or looping `looped`. Like [`Player::stop`], it
     /// resets the instruments and cancels the auditions sent before it.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.shared.position.store(from, Ordering::Relaxed);
+        self.shared.request_move(from);
         self.shared.playing.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Play { from, end, looped });
@@ -808,7 +851,7 @@ impl Player {
 
     /// Move to `at`. Like [`Player::stop`], it cancels the auditions sent before it.
     pub fn locate(&self, at: Samples) {
-        self.shared.position.store(at, Ordering::Relaxed);
+        self.shared.request_move(at);
         let _ = self.tx.send(Cmd::CutAuditions(self.shared.audition.cut()));
         let _ = self.tx.send(Cmd::Locate(at));
     }
@@ -832,8 +875,10 @@ impl Player {
         self.shared.speed.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
+    /// The audio engine's playhead: from here it renders next. After a Play or a Locate, where
+    /// that goes, also while a callback that started before it still renders.
     pub fn position(&self) -> Samples {
-        self.shared.position.load(Ordering::Relaxed)
+        self.shared.playhead()
     }
 
     pub fn is_playing(&self) -> bool {

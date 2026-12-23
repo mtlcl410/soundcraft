@@ -3117,6 +3117,23 @@ fn a_cancelled_synthetic_release_is_no_bypass_click() {
     assert_eq!(bypassed, [false, false], "the cancelled release did not run the slot-and-below click");
 }
 
+/// A pass waiting for its input to be armed is given up by a Stop, a second Record or a new
+/// document queued in the same frame, before the frame retries the arming: it never starts.
+#[test]
+fn stop_record_or_a_new_document_give_up_a_pass_waiting_to_be_armed_before_it_is_retried() {
+    for command in ["transport.stop", "transport.record", "session.new"] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        app.record_arming = Some(Vec::new());
+        app.ui.status.clear();
+        app.run(command, json!({})).unwrap();
+        app.handle_transport(0.25);
+        assert!(app.record_arming.is_none(), "{command}");
+        assert!(!app.engine.transport.recording, "{command}");
+        assert!(!app.ui.status.starts_with("Cannot record"), "{command}: the waiting pass was retried first: {}", app.ui.status);
+        assert!(app.take_plan.is_none(), "{command}");
+    }
+}
+
 /// The demo instrument already holds cutoff, so the editor value is stored with the state as one
 /// undo step. The blob itself is not journaled, and nothing earlier is replaced.
 fn held_param_history(history: &[String]) -> Vec<String> {

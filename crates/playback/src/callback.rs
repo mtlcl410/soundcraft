@@ -247,6 +247,10 @@ pub(crate) struct AudioState {
     /// MIDI in, for tests of what happens right there.
     #[cfg(test)]
     pub(crate) before_capture: Option<Box<dyn FnMut() + Send>>,
+    /// Called after the commands were read and before the callback renders, for tests of what
+    /// the UI thread does while a callback renders.
+    #[cfg(test)]
+    pub(crate) after_commands: Option<Box<dyn FnMut() + Send>>,
     /// Retired plugin instances go back to the UI thread to be dropped there.
     garbage: Sender<Vec<Box<dyn Plugin>>>,
     old_sessions: Option<SyncSender<Arc<Session>>>,
@@ -332,6 +336,8 @@ impl AudioState {
             before_commands: None,
             #[cfg(test)]
             before_capture: None,
+            #[cfg(test)]
+            after_commands: None,
             unsent: MeterSnapshot::default(),
             forget_shared: Vec::new(),
         }
@@ -460,6 +466,7 @@ impl AudioState {
                     self.read = 0.0;
                     self.mix.reset();
                     self.pass_started = true;
+                    self.moved(from);
                 }
                 Cmd::Stop => {
                     rolling = false;
@@ -490,6 +497,7 @@ impl AudioState {
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
+                    self.moved(at);
                 }
             }
         }
@@ -500,6 +508,25 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+    }
+
+    /// A Play or a Locate to `at` was read. The playhead is there from now on, also for the UI
+    /// thread before the next block is rendered. A record pass the UI has begun meanwhile, whose
+    /// start command comes after this one, was begun as the transport was sent here: its MIDI
+    /// take starts where the player hears from now on (the loop start when `at` is at the loop's
+    /// end, as the next block goes round), not where this callback's first read of the queue
+    /// placed it, before the move.
+    fn moved(&mut self, at: Samples) {
+        self.shared.take_move(at);
+        if let Some(feed) = &self.midi
+            && feed.begin_pending()
+        {
+            let heard = match self.looped {
+                Some(l) if at >= l.end => l.start,
+                _ => at,
+            };
+            feed.set_heard_begin(feed.record_from(), heard);
+        }
     }
 
     fn send_garbage(&mut self) {
@@ -734,6 +761,19 @@ impl AudioState {
             // Rounds rendered but not heard yet stay owed to the next callback.
             let owed = take.flush();
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
+        }
+        // Where the player was hearing as the pass was begun: what was played from then on is
+        // placed from there, so a MIDI take punched in while playing starts there. Nothing
+        // played later goes before it, also when a later callback has a longer output latency or
+        // runs late (its events look older): the take is written on from there in its round,
+        // until the transport moves.
+        let begin = feed.record_from();
+        if begin != i64::MIN && take.writing() && !feed.heard_begin_known(begin) {
+            let at = take.heard_at(take_frames(begin));
+            feed.set_heard_begin(begin, at);
+            if take.looped.is_none() {
+                take.reach = take.reach.max(at);
+            }
         }
         let heard = take.heard();
         self.midi_reach = take.reach;
@@ -1063,6 +1103,10 @@ impl AudioState {
         }
         self.midi_started = false;
         let next = self.next_heard(speed);
+        #[cfg(test)]
+        if let Some(hook) = &mut self.after_commands {
+            hook();
+        }
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -1260,8 +1304,19 @@ impl TakeWriter<'_> {
     fn within(&self, stamp: i64) -> bool {
         // Whether a pass was begun first, then when: the time is stored before the pass counts
         // as begun, so a pass seen as begun here has its own start time.
-        let on = self.running || (self.playing && (self.begun || self.feed.begin_pending()));
-        on && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
+        self.writing() && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
+    }
+
+    /// Whether a pass is being written: one runs, or the UI has begun one while playing.
+    fn writing(&self) -> bool {
+        self.running || (self.playing && (self.begun || self.feed.begin_pending()))
+    }
+
+    /// Where an entry `age` session frames old goes, in a pass that does not loop, at the
+    /// earliest ([`Self::at`] also keeps it after what was written ahead of it): where the
+    /// player was hearing then, and never before the floor nor at the playhead itself.
+    fn heard_at(&self, age: i64) -> Samples {
+        self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).max(self.floor).min(self.pos.saturating_sub(1))
     }
 
     /// Write down the event `e`, stamped `stamp`, that arrived `age` session frames ago.
