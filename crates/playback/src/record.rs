@@ -122,6 +122,9 @@ struct Shared {
     inside: AtomicU64,
     /// What the input stream's callbacks report (see [`Recorder::input_latency`]).
     input_latency: crate::latency::ReportedLatency,
+    /// How many times [`Self::await_callback`] ran (tests).
+    #[cfg(test)]
+    awaited: AtomicUsize,
 }
 
 impl Shared {
@@ -136,6 +139,8 @@ impl Shared {
             failed,
             inside: AtomicU64::new(0),
             input_latency: Default::default(),
+            #[cfg(test)]
+            awaited: AtomicUsize::new(0),
         }
     }
 
@@ -157,6 +162,8 @@ impl Shared {
     /// disarming takes the input as unarmed: `armed`, and `inside` as the callback counts itself
     /// in, are in one order (`SeqCst`) with the disarming and this read.
     fn await_callback(&self) -> Option<u64> {
+        #[cfg(test)]
+        self.awaited.fetch_add(1, Ordering::Relaxed);
         let running = self.inside.load(Ordering::SeqCst);
         let start = Instant::now();
         while running % 2 == 1 && self.inside.load(Ordering::SeqCst) == running {
@@ -970,9 +977,9 @@ mod tests {
         assert!(shared.armed.load(Ordering::SeqCst));
         assert_eq!(r.finish(), (Vec::new(), None));
         assert!(!shared.armed.load(Ordering::SeqCst));
-        let start = Instant::now();
+        let awaited = shared.awaited.load(Ordering::Relaxed);
         assert_eq!(r.finish(), (Vec::new(), None), "a second finish");
-        assert!(start.elapsed() < Duration::from_millis(15), "a second finish waits for nothing");
+        assert_eq!(shared.awaited.load(Ordering::Relaxed), awaited, "a second finish waits for nothing");
         assert_eq!(r.arm(vec![(TrackId(1), vec![0], next.clone())], ONE_FILE, &|| 7_000), Ok(Armed::Waiting), "the next take waits");
         assert!(!shared.armed.load(Ordering::SeqCst), "the input stays unarmed");
         assert_eq!(r.retry_arm(&|| 7_000), Ok(Armed::Waiting));
