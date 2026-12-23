@@ -120,7 +120,9 @@ pub fn strip_silence(
     cut_points.push(r.end);
     let old: std::collections::HashSet<_> = s.track(t).map(|x| x.clips().iter().map(|c| c.id).collect()).unwrap_or_default();
     crate::edit::separate_at_points(s, t, &cut_points);
+    let new_pieces: Vec<_> = s.track(t).map(|x| x.clips().iter().map(|c| c.id).filter(|id| !old.contains(id)).collect()).unwrap_or_default();
     let kept = strip_pieces(s, t, r, &keep, mode);
+    crate::edit::drop_cut_out_clip_effects(s, &new_pieces);
     crate::edit::auto_name_new_clips(s, t, &old, |c| !(named && c.is_audio() && c.start >= r.start && c.end() <= r.end));
     Ok(kept)
 }
@@ -307,6 +309,37 @@ mod strip_tests {
         let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0, "mode": mode});
         let r = e.execute("edit.strip_silence", &p).unwrap();
         (r, e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect())
+    }
+
+    #[test]
+    fn kept_pieces_keep_clip_effects_and_cut_out_pieces_leave_none() {
+        for mode in ["strip", "extract", "separate"] {
+            let (mut e, t) = tone_gap_tone();
+            let id = e.session().track(t).unwrap().clips()[0].id;
+            let s = e.session_mut();
+            s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
+            s.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
+            let p = json!({"track": t.0, "start": 0, "end": 144_000, "pad_before_ms": 0, "pad_after_ms": 0, "mode": mode});
+            e.execute("edit.strip_silence", &p).unwrap();
+            let s = e.session();
+            let kept: Vec<_> = s.track(t).unwrap().clips().iter().map(|c| c.id).collect();
+            assert!(!kept.is_empty(), "{mode}");
+            for c in &kept {
+                assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", c.0)), Some(&-6.0), "{mode}");
+                assert!(s.edit.flag(&format!("clip_fx.bypass.{}", c.0)), "{mode}");
+            }
+            // Only the original clip's own keys may outlive its clip (as when a clip is deleted).
+            let owner = |k: &str| {
+                k.rsplit_once('.')
+                    .and_then(|(head, last)| last.parse::<u64>().ok().filter(|_| head == "clip_fx.bypass"))
+                    .or_else(|| k.strip_prefix("clip_fx.")?.split('.').next()?.parse().ok())
+            };
+            let keys = s.edit.values.keys().chain(s.edit.flags.iter()).filter(|k| k.starts_with("clip_fx."));
+            for k in keys {
+                let o = owner(k).unwrap();
+                assert!(o == id.0 || kept.iter().any(|c| c.0 == o), "{mode}: {k} outlives its piece");
+            }
+        }
     }
 
     #[test]

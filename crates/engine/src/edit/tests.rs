@@ -545,3 +545,138 @@ fn trimmed_clip_scales_a_stretched_clips_offset() {
     let c = trimmed_clip(&s, id, Some(0), None, false).unwrap();
     assert_eq!((c.start, c.source_offset()), (8000, 0));
 }
+
+/// A clip's Clip Effects values (keys without the clip prefix) and its bypass flag.
+fn clip_fx_of(s: &Session, id: ClipId) -> (Vec<(String, f64)>, bool) {
+    let pre = format!("clip_fx.{}.", id.0);
+    let values = s.edit.values.iter().filter_map(|(k, v)| k.strip_prefix(&pre).map(|k| (k.to_string(), *v))).collect();
+    (values, s.edit.flag(&format!("clip_fx.bypass.{}", id.0)))
+}
+
+/// Gives the track's only clip Clip Effects and a bypass flag, plus a decoy key for another id
+/// that shares its digits. Returns the clip's id.
+fn give_clip_fx(s: &mut Session, t: TrackId) -> ClipId {
+    let id = s.track(t).unwrap().clips()[0].id;
+    s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0);
+    s.edit.values.insert(format!("clip_fx.{}.eq.input_gain", id.0), 2.5);
+    s.edit.values.insert(format!("clip_fx.{}0.gain", id.0), 9.0);
+    s.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
+    id
+}
+
+fn piece_ids(s: &Session, t: TrackId) -> Vec<ClipId> {
+    s.track(t).unwrap().clips().iter().map(|c| c.id).collect()
+}
+
+#[test]
+fn separate_keeps_clip_effects_on_both_pieces() {
+    let (mut s, t) = session_with_clip();
+    let id = give_clip_fx(&mut s, t);
+    let fx = clip_fx_of(&s, id);
+    let decoy = format!("clip_fx.{}0.gain", id.0);
+    assert_eq!(separate_at(&mut s, t, 3000), 1);
+    let ids = piece_ids(&s, t);
+    assert_eq!(ids[0], id);
+    assert_ne!(ids[1], id);
+    for piece in &ids {
+        assert_eq!(clip_fx_of(&s, *piece), fx);
+    }
+    // The other clip's key that shares the digits is neither copied nor changed.
+    assert_eq!(s.edit.values.get(&decoy), Some(&9.0));
+    assert_eq!(s.edit.values.keys().filter(|k| k.ends_with(".gain")).count(), 3);
+}
+
+#[test]
+fn separate_without_clip_effects_adds_none() {
+    let (mut s, t) = session_with_clip();
+    let (values, flags) = (s.edit.values.clone(), s.edit.flags.clone());
+    assert_eq!(separate_at(&mut s, t, 3000), 1);
+    assert_eq!((s.edit.values.clone(), s.edit.flags.clone()), (values, flags));
+}
+
+#[test]
+fn separate_all_at_keeps_clip_effects_on_a_locked_clip() {
+    let (mut s, t) = session_with_clip();
+    let id = give_clip_fx(&mut s, t);
+    s.find_clip_mut(id).unwrap().time_locked = true;
+    let fx = clip_fx_of(&s, id);
+    assert_eq!(separate_all_at(&mut s, t, 3000), 1);
+    for piece in piece_ids(&s, t) {
+        assert_eq!(clip_fx_of(&s, piece), fx);
+    }
+}
+
+#[test]
+fn separate_at_points_keeps_clip_effects_on_every_piece() {
+    let (mut s, t) = session_with_clip();
+    let id = give_clip_fx(&mut s, t);
+    let fx = clip_fx_of(&s, id);
+    assert_eq!(separate_at_points(&mut s, t, &[4000, 2000, 3000]), 3);
+    let ids = piece_ids(&s, t);
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[0], id);
+    for piece in ids {
+        assert_eq!(clip_fx_of(&s, piece), fx);
+    }
+}
+
+#[test]
+fn clear_inside_a_clip_keeps_clip_effects_on_the_remnants_only() {
+    let (mut s, t) = session_with_clip();
+    let id = give_clip_fx(&mut s, t);
+    let fx = clip_fx_of(&s, id);
+    let removed = clear_range(&mut s, t, Range::new(2000, 3000), false);
+    assert_eq!(removed.len(), 1);
+    let ids = piece_ids(&s, t);
+    assert_eq!(ids.len(), 2);
+    for piece in &ids {
+        assert_eq!(clip_fx_of(&s, *piece), fx);
+    }
+    // The cut-out piece left the playlist, so no key is kept for it.
+    assert_eq!(clip_fx_of(&s, removed[0].id), (Vec::new(), false));
+    assert_eq!(s.edit.values.keys().filter(|k| k.ends_with(".gain")).count(), 3);
+}
+
+#[test]
+fn heal_rejoins_pieces_with_the_same_clip_effects() {
+    let (mut s, t) = session_with_clip();
+    let id = give_clip_fx(&mut s, t);
+    let fx = clip_fx_of(&s, id);
+    assert_eq!(separate_at(&mut s, t, 3000), 1);
+    let right = piece_ids(&s, t)[1];
+    assert_eq!(heal(&mut s, t, Range::new(0, 10_000)), 1);
+    assert_eq!(clips(&s, t), vec![(1000, 4000, 1000)]);
+    assert_eq!(piece_ids(&s, t), vec![id]);
+    assert_eq!(clip_fx_of(&s, id), fx);
+    // The joined-in piece is gone, and so are its keys.
+    assert_eq!(clip_fx_of(&s, right), (Vec::new(), false));
+}
+
+#[test]
+fn heal_refuses_pieces_whose_clip_effects_differ() {
+    type Change = fn(&mut Session, ClipId);
+    let changes: [Change; 4] = [
+        |s, c| {
+            s.edit.values.insert(format!("clip_fx.{}.gain", c.0), -3.0);
+        },
+        |s, c| {
+            s.edit.values.remove(&format!("clip_fx.{}.eq.input_gain", c.0));
+        },
+        |s, c| {
+            s.edit.values.insert(format!("clip_fx.{}.comp.ratio", c.0), 4.0);
+        },
+        |s, c| s.edit.set_flag(&format!("clip_fx.bypass.{}", c.0), false),
+    ];
+    for change in changes {
+        for side in 0..2 {
+            let (mut s, t) = session_with_clip();
+            give_clip_fx(&mut s, t);
+            assert_eq!(separate_at(&mut s, t, 3000), 1);
+            let piece = piece_ids(&s, t)[side];
+            change(&mut s, piece);
+            let plan = plan_heal(&s, &[t], Range::new(0, 10_000));
+            assert_eq!(plan.report.healed, 0);
+            assert_eq!(plan.report.skipped.iter().map(|k| k.reason).collect::<Vec<_>>(), vec!["clip_metadata"]);
+        }
+    }
+}

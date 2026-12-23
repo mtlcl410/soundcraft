@@ -121,6 +121,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
         return 0;
     };
     let mut out = Vec::with_capacity(pl.clips.len() + ids.len());
+    let mut pieces = Vec::new();
     let mut count = 0;
     for c in pl.clips.drain(..) {
         if at > c.start
@@ -132,6 +133,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
             if auto_name(&r) {
                 take_auto_name(&mut schemes, &mut r);
             }
+            pieces.push((l.id, r.id));
             out.push(l);
             out.push(r);
             count += 1;
@@ -142,6 +144,7 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     pl.clips = out;
     pl.sort();
     s.auto_names = schemes;
+    copy_clip_effects(s, &pieces);
     count
 }
 
@@ -165,12 +168,14 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     let mut ids: Vec<ClipId> = (0..n_split).map(|_| s.new_clip_id()).collect();
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
     let mut out = Vec::with_capacity(pl.clips.len() + n_split);
+    let mut pieces = Vec::new();
     for c in pl.clips.drain(..) {
         let mut rest = c;
         for p in &pts[within(&rest)] {
             let Some(id) = ids.pop() else { break };
             match split_clip(&rest, *p, id, t) {
                 Some((l, r)) => {
+                    pieces.push((l.id, r.id));
                     out.push(l);
                     rest = r;
                 }
@@ -181,7 +186,52 @@ pub fn separate_at_points(s: &mut Session, track: TrackId, points: &[Samples]) -
     }
     pl.clips = out;
     pl.sort();
+    copy_clip_effects(s, &pieces);
     n_split
+}
+
+/// The `edit.values` prefix of a clip's Clip Effects settings, and its bypass flag.
+fn clip_fx_keys(id: ClipId) -> (String, String) {
+    (format!("clip_fx.{}.", id.0), format!("clip_fx.bypass.{}", id.0))
+}
+
+/// A clip's Clip Effects settings, with the clip prefix stripped, and whether they are bypassed.
+fn clip_fx_settings(s: &Session, id: ClipId) -> (Vec<(&str, f64)>, bool) {
+    let (prefix, bypass) = clip_fx_keys(id);
+    let values = s.edit.values.range(prefix.clone()..).map_while(|(k, v)| k.strip_prefix(prefix.as_str()).map(|rest| (rest, *v))).collect();
+    (values, s.edit.flag(&bypass))
+}
+
+/// Gives each split's new piece the Clip Effects settings and bypass of the piece it was cut from,
+/// in order, so a piece cut from an earlier new piece gets them too. Clip Effects stay with the
+/// clip through a separation, like its clip gain.
+fn copy_clip_effects(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
+    for &(from, to) in pieces {
+        let (values, bypass) = clip_fx_settings(s, from);
+        let (prefix, to_bypass) = clip_fx_keys(to);
+        let values: Vec<(String, f64)> = values.into_iter().map(|(rest, v)| (format!("{prefix}{rest}"), v)).collect();
+        // Replace, so keys a malformed session left under the new id don't mix in.
+        drop_clip_effects(s, to);
+        s.edit.values.extend(values);
+        s.edit.set_flag(&to_bypass, bypass);
+    }
+}
+
+/// Drops the Clip Effects of pieces a split just made (`new_pieces`) that the caller has since
+/// removed again: those pieces never existed before, so their copies go with them.
+pub(crate) fn drop_cut_out_clip_effects(s: &mut Session, new_pieces: &[ClipId]) {
+    for &id in new_pieces {
+        if s.find_clip(id).is_none() {
+            drop_clip_effects(s, id);
+        }
+    }
+}
+
+/// Removes a clip's Clip Effects settings and bypass flag.
+fn drop_clip_effects(s: &mut Session, id: ClipId) {
+    let (prefix, bypass) = clip_fx_keys(id);
+    s.edit.values.retain(|k, _| !k.starts_with(&prefix));
+    s.edit.set_flag(&bypass, false);
 }
 
 /// Gives `c` the next name of its Auto Rename scheme, when it has one, and counts the scheme up.
@@ -238,6 +288,7 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
         return Vec::new();
     }
     let separate = if keep_locked { separate_at } else { separate_all_at };
+    let first_new = s.next_id;
     separate(s, track, range.start);
     separate(s, track, range.end);
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return Vec::new() };
@@ -252,6 +303,8 @@ fn remove_range(s: &mut Session, track: TrackId, range: Range, shuffle: bool, ke
             true
         }
     });
+    let cut_out: Vec<ClipId> = removed.iter().map(|c| c.id).filter(|id| id.0 >= first_new).collect();
+    drop_cut_out_clip_effects(s, &cut_out);
     // Like Shuffle's ripple, a locked clip still in the range keeps the clips after it where they are.
     if shuffle && !holds_locked(s, track, range) {
         let moved = ripple(s, track, range.end, -range.len());
@@ -634,6 +687,10 @@ impl HealPlan {
                 pl.clips = clips;
             }
         }
+        // A joined-in piece is gone; its Clip Effects matched the survivor's.
+        for &joined in self.survivors.keys() {
+            drop_clip_effects(s, joined);
+        }
         if !self.survivors.is_empty() {
             let mut seen = std::collections::BTreeSet::new();
             s.edit.selected_clips =
@@ -772,17 +829,18 @@ fn heal_pair(
     if a.loop_id.is_some() || b.loop_id.is_some() {
         return Err("looped");
     }
-    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) {
+    // Pieces cut from one clip share its Clip Effects, which the joined clip keeps; pieces whose
+    // settings differ since would lose the right piece's.
+    if has_heal_metadata(s, a.id) || has_heal_metadata(s, b.id) || clip_fx_settings(s, a.id) != clip_fx_settings(s, b.id) {
         return Err("clip_metadata");
     }
     Ok((length, parent))
 }
 
+/// Per-clip settings a join would lose, other than Clip Effects (which [`heal_pair`] compares).
 fn has_heal_metadata(s: &Session, id: ClipId) -> bool {
     let has_prefix = |prefix: String| s.edit.values.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
-    has_prefix(format!("clip_fx.{}.", id.0))
-        || has_prefix(format!("elastic.{}.", id.0))
-        || s.edit.flag(&format!("clip_fx.bypass.{}", id.0))
+    has_prefix(format!("elastic.{}.", id.0))
         || ["pitch", "bpm", "len0"].iter().any(|key| s.edit.values.contains_key(&format!("clip.{key}.{}", id.0)))
         || s.midi_originals.contains_key(&id.0)
 }
