@@ -740,16 +740,20 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
-    /// MIDI Editor's view and tool.
+    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), the MIDI
+    /// Editor's view and tool, nor the pre/post-roll lengths and Pre/Post-Roll: those are transport
+    /// settings with no undo entry of their own, so undoing an earlier edit must not bring back the
+    /// values its snapshot held.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
         let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
+        let roll = |s: &Session| (s.edit.pre_roll, s.edit.post_roll, s.edit.pre_post_roll);
         let ed = &self.doc.edit;
         if ed.edit_mode != from.edit.edit_mode
             || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
             || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
+            || roll(&self.doc) != roll(from)
         {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
             ed.edit_mode = from.edit.edit_mode;
@@ -762,6 +766,7 @@ impl Engine {
                     None => ed.values.remove(k),
                 };
             }
+            (ed.pre_roll, ed.post_roll, ed.pre_post_roll) = roll(from);
         }
     }
 

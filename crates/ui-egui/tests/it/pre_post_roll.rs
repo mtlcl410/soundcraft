@@ -351,3 +351,66 @@ fn an_untouched_bars_and_beats_field_keeps_a_length_that_shares_its_text() {
         assert_eq!(field_text(&h, "Pre-roll"), "1| 0| 000");
     }
 }
+
+/// The x of `at` in the Edit window timeline.
+fn x_at(h: &Harness<'_, SoundApp>, at: i64) -> f32 {
+    let s = h.state().engine.session();
+    let [x0, ..] = h.state().edit_layout.timeline;
+    x0 + ((at - s.edit.zoom.scroll) as f64 / s.edit.zoom.samples_per_px) as f32
+}
+
+/// In Grid mode a flag dropped on an off-grid selection edge lands on the edge, not on the grid
+/// line next to it: dragging a flag to the selection edge sets its length to zero (Pro Tools
+/// Reference Guide, "Setting Pre- and Post-Roll in a Playlist").
+#[test]
+fn a_flag_dropped_on_an_off_grid_selection_edge_sets_zero_in_grid_mode() {
+    let mut h = harness("min_secs");
+    let (start, end) = (4 * SEC + 14_400, 6 * SEC + 14_400);
+    h.state_mut().run("edit.mode", json!({"mode": "grid"})).unwrap();
+    h.state_mut().run("view.grid", json!({"value": {"seconds": 1.0}})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": start, "end": end})).unwrap();
+    h.run_steps(2);
+    let pre = h.get_by_label("Pre-roll flag").rect().center();
+    let to = Pos2::new(x_at(&h, start), pre.y);
+    drag(&mut h, pre, to, Modifiers::NONE);
+    let post = h.get_by_label("Post-roll flag").rect().center();
+    let to = Pos2::new(x_at(&h, end), post.y);
+    drag(&mut h, post, to, Modifiers::NONE);
+    assert_eq!(roll(&h), (0, 0));
+    // Away from the edge the flag still snaps to the grid: 3 s, one second before the selection start.
+    let pre = h.get_by_label("Pre-roll flag").rect().center();
+    let to = Pos2::new(x_at(&h, 3 * SEC + 2_000), pre.y);
+    drag(&mut h, pre, to, Modifiers::NONE);
+    assert_eq!(roll(&h).0, start - 3 * SEC);
+}
+
+/// A focused flag moves by the Nudge value with the Left and Right arrow keys: away from the
+/// selection lengthens its roll, towards it shortens it, down to zero.
+#[test]
+fn arrow_keys_move_a_focused_flag_by_the_nudge_value() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 0.5}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Pre-roll flag").focus();
+    h.run_steps(2);
+    let before = h.state().engine.session().edit.selection;
+    h.key_press(Key::ArrowLeft);
+    h.run_steps(2);
+    assert_eq!(roll(&h), (2 * SEC + SEC / 2, 2 * SEC));
+    for _ in 0..6 {
+        h.key_press(Key::ArrowRight);
+        h.run_steps(2);
+    }
+    assert_eq!(roll(&h), (0, 2 * SEC), "the pre-roll stops at zero");
+    assert_eq!(h.state().engine.session().edit.selection, before, "the arrows move the flag, not the selection");
+    h.get_by_label("Post-roll flag").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    // That took the post-roll flag past the right edge of the view; it keeps the focus.
+    h.key_press(Key::ArrowLeft);
+    h.run_steps(2);
+    assert_eq!(roll(&h), (0, 2 * SEC + SEC / 2));
+}
