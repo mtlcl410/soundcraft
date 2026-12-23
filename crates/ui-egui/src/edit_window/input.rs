@@ -372,9 +372,8 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         match eff {
             Tool::Grabber => {
                 if let Some(c) = &hit {
-                    let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
-                    ids.push(c.id.0);
-                    let _ = app.run("edit.select", json!({"clips": ids}));
+                    // Shift adds the clip to the selection as it is: only the clicked clip follows its edit groups.
+                    let _ = app.run("edit.select", json!({"clips": [c.id.0], "add": mods.shift}));
                     if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),

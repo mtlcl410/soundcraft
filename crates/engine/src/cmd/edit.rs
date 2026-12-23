@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             repeat_to_fill
         ),
         cmd!(noundo "edit.select_all", "Select All", ["Edit"], Some("Cmd+A"), "{}", always, select_all),
-        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups)}", always, select),
+        cmd!(noundo "edit.select", "Set Edit Selection", [], None, "{tracks?: [id|name], start?, end?, clips?: [id], sources?: [id] (Clip List files), exact?: bool (ignore edit groups), add?: bool (keep the selected clips as they are; only `clips` follow their edit groups)}", always, select),
         cmd!(noundo "edit.select_none", "Deselect All", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
             s.edit.selected_tracks.clear();
@@ -534,9 +534,14 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         p.get("clips").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::ClipId).collect::<Vec<_>>());
     let sources =
         p.get("sources").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(soundcraft_model::SourceId).collect::<Vec<_>>());
-    let list_changes = clips.is_some() || sources.is_some() || st.is_some();
     let exact = bool_or(p, "exact", false);
+    let add = bool_or(p, "add", false);
     let s = e.session();
+    // With `add`, ids of clips that are gone add nothing, and an empty `clips` keeps the selected clips.
+    let clips = clips.map(|c| if add { c.into_iter().filter(|id| s.find_clip(*id).is_some()).collect::<Vec<_>>() } else { c });
+    let add_none = add && clips.as_ref().is_some_and(Vec::is_empty);
+    let clips = clips.filter(|_| !add_none);
+    let list_changes = clips.is_some() || sources.is_some() || st.is_some();
     let mut ed = s.edit.clone();
     if let Some(mut t) = tracks {
         // Active edit groups select all their members together.
@@ -554,25 +559,48 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         // Active edit groups select the members' clips in the span too, and the members. Both go
         // one step from the clips given, as a grouped trim does: a member's other group doesn't
         // chain on. The shown members only: a hidden one stays out of later edits on the selection.
+        // With `add` the selected clips stay as they are and are not given again, so a member that
+        // came in through one group doesn't bring in its other group's clips. The tracks are then
+        // the clips' own tracks, the given clips' members, and the kept clips' members that are
+        // still selected; a selected track that is no kept clip's member goes.
+        let kept: Vec<ClipId> = if add { ed.selected_clips.iter().copied().filter(|id| s.find_clip(*id).is_some()).collect() } else { Vec::new() };
+        let mut new: Vec<ClipId> = Vec::new();
+        for id in c {
+            if !new.contains(&id) {
+                new.push(id);
+            }
+        }
         let mut given = Vec::new();
-        for (t, _) in c.iter().filter_map(|id| s.find_clip(*id)) {
+        for (t, _) in new.iter().filter_map(|id| s.find_clip(*id)) {
             if !given.contains(&t) {
                 given.push(t);
             }
         }
-        let partners = if exact { Vec::new() } else { edit_group_partners(s, &given) };
-        let c = if exact { c } else { with_group_clips(s, c) };
-        select_clip_ids(s, &mut ed, c);
-        if !exact {
-            for t in partners {
-                if !ed.selected_tracks.contains(&t) {
-                    ed.selected_tracks.push(t);
+        let mut extra = if exact { Vec::new() } else { edit_group_partners(s, &given) };
+        if !kept.is_empty() {
+            let mut held = Vec::new();
+            for (t, _) in kept.iter().filter_map(|id| s.find_clip(*id)) {
+                if !held.contains(&t) {
+                    held.push(t);
                 }
             }
+            let near = edit_group_partners(s, &held);
+            extra.extend(ed.selected_tracks.iter().copied().filter(|t| near.contains(t)));
+        }
+        let grown = if exact { new } else { with_group_clips(s, new) };
+        let mut all = kept.clone();
+        all.extend(grown.into_iter().filter(|id| !kept.contains(id)));
+        select_clip_ids(s, &mut ed, all);
+        for t in extra {
+            if !ed.selected_tracks.contains(&t) {
+                ed.selected_tracks.push(t);
+            }
+        }
+        if !exact || !kept.is_empty() {
             let order: Vec<TrackId> = s.tracks.iter().map(|x| x.id).collect();
             ed.selected_tracks.sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(usize::MAX));
         }
-    } else if list_changes {
+    } else if list_changes && !add_none {
         ed.selected_clips.clear();
     }
     if list_changes {
@@ -1814,6 +1842,64 @@ mod tests {
         let ed = &e.session().edit;
         assert_eq!(ed.selected_tracks, [t[0]], "A's group partner B was not asked for");
         assert!(ed.selected_clips.is_empty());
+    }
+
+    /// `add` keeps the selected clips as they are, on their tracks, and adds the given clips, which alone
+    /// go one step through their tracks' groups: with A–B and B–C, after a click on A (A, B) an
+    /// added clip on D brings in only D, not C through B. An added clip that is already selected is
+    /// a click on it (B adds C); with `exact` it adds only itself; with nothing selected `add` is a
+    /// plain select.
+    #[test]
+    fn adding_clips_expands_only_the_added_clips_groups() {
+        let range = soundcraft_time::Range::new;
+        let picked = |e: &Engine| {
+            let ed = &e.session().edit;
+            let mut c = ed.selected_clips.clone();
+            c.sort();
+            (c, ed.selected_tracks.clone(), ed.selection)
+        };
+        let (mut e, t, ids) = overlapping_groups(4, &[&[0, 1], &[1, 2]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[3][1].0], "add": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[1][0], ids[3][1]], vec![t[0], t[1], t[3]], range(0, 40_000)), "no C through B");
+        e.execute("edit.select", &json!({"clips": [ids[1][0].0], "add": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[1][0], ids[2][0], ids[3][1]], t.clone(), range(0, 40_000)), "B clicked: C too");
+        assert_eq!(e.session().edit.selected_clips.len(), 4, "no clip twice");
+
+        let (mut e, t, ids) = overlapping_groups(4, &[&[0, 1], &[1, 2]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[2][1].0], "add": true, "exact": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[1][0], ids[2][1]], vec![t[0], t[1], t[2]], range(0, 40_000)), "exact");
+
+        let (mut e, t, ids) = overlapping_groups(4, &[&[0, 1], &[1, 2]]);
+        e.execute("edit.select", &json!({"tracks": [t[3].0], "start": 0, "end": 10, "exact": true})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0], "add": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[1][0]], vec![t[0], t[1]], range(0, 24_000)), "nothing selected: a plain select");
+        let before = e.session().edit.clone();
+        e.execute("edit.select", &json!({"clips": [], "add": true})).unwrap();
+        e.execute("edit.select", &json!({"clips": [999_999], "add": true})).unwrap();
+        assert_eq!(e.session().edit, before, "adding no clips, or a clip that is gone, changes nothing");
+
+        // Groups A–B and C–E: after a click on A, a click on track C's name selects C and E and the
+        // clips stay; an added clip on D keeps A's and B's clips on their tracks, and C and E go.
+        let (mut e, t, ids) = overlapping_groups(5, &[&[0, 1], &[2, 4]]);
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t[2].0]})).unwrap();
+        assert_eq!(e.session().edit.selected_tracks, [t[2], t[4]]);
+        e.execute("edit.select", &json!({"clips": [ids[3][0].0], "add": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[1][0], ids[3][0]], vec![t[0], t[1], t[3]], range(0, 24_000)), "tracks of the clips");
+
+        // A–B with B's clip running past A's: a click on A selects A's clip and tracks A and B; an
+        // added clip on D keeps B, A's member, among the tracks.
+        let (mut e, t, ids) = overlapping_groups(4, &[&[0, 1]]);
+        e.execute("edit.trim_clip", &json!({"clip": ids[1][0].0, "end": 28_000, "exact": true})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0][0].0]})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0]], vec![t[0], t[1]], range(0, 24_000)));
+        e.execute("edit.select", &json!({"clips": [ids[3][0].0], "add": true})).unwrap();
+        assert_eq!(picked(&e), (vec![ids[0][0], ids[3][0]], vec![t[0], t[1], t[3]], range(0, 24_000)), "B stays");
+        // With a start or sources given too, adding a clip that is gone still keeps the clips.
+        e.execute("edit.select", &json!({"clips": [999_999], "add": true, "start": 0, "end": 24_000})).unwrap();
+        assert_eq!(e.session().edit.selected_clips, [ids[0][0], ids[3][0]]);
     }
 
     /// Tracks in one active Edit group, each with its clips `(start, length, offset, file frames)`.

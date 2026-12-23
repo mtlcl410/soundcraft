@@ -747,6 +747,65 @@ fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
     }
 }
 
+/// Four MIDI tracks A–D, each with one clip at 40_000..72_000, in Edit groups A–B and B–C, with
+/// the Grabber. Returns the harness, the tracks and their clips.
+fn overlapping_grabber() -> (Harness<'static, SoundApp>, [TrackId; 4], [ClipId; 4]) {
+    use soundcraft_model::ChannelFormat;
+    let mut session = Session::default();
+    let tracks = ["A", "B", "C", "D"].map(|name| session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some(name)));
+    let clips = tracks.map(|t| {
+        let id = session.new_clip_id();
+        session.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(
+            id,
+            "Notes",
+            40_000,
+            32_000,
+            soundcraft_midi::Sequence::default(),
+        ));
+        id
+    });
+    let mut engine = soundcraft_engine::Engine::new(session);
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+    for pair in [[tracks[0], tracks[1]], [tracks[1], tracks[2]]] {
+        engine.execute("track.group", &json!({"tracks": pair.map(|t| t.0), "edit": true, "mix": false})).unwrap();
+    }
+    (harness_with(engine), tracks, clips)
+}
+
+/// Groups A–B and B–C: a click on A's clip selects A and B; a Shift-click on D's clip keeps that
+/// selection as it is and adds D, without B's other group bringing in C, so a Cut leaves C alone.
+/// A Shift-click on C's clip is a click on C: it adds C and its partner B.
+#[test]
+fn shift_click_with_overlapping_edit_groups_adds_only_the_clicked_clips_group() {
+    let at = |h: &Harness<SoundApp>, i: usize| pos2(x_of(h.state().engine.session(), timeline(h), 56_000), row(h, i).center().y);
+    let picked = |h: &Harness<SoundApp>| {
+        let ed = &h.state().engine.session().edit;
+        let mut clips = ed.selected_clips.clone();
+        clips.sort();
+        (clips, ed.selected_tracks.clone())
+    };
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    assert_eq!(picked(&h), (vec![c[0], c[1]], vec![t[0], t[1]]), "a click on A");
+    let p = at(&h, 3);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[3]], vec![t[0], t[1], t[3]]), "B, added by A's group, does not bring in C");
+    h.state_mut().run("edit.cut", json!({})).unwrap();
+    let s = h.state().engine.session();
+    assert_eq!(c.map(|id| s.find_clip(id).is_some()), [false, false, true, false], "the Cut leaves C alone");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+
+    let (mut h, t, c) = overlapping_grabber();
+    let p = at(&h, 0);
+    click(&mut h, p);
+    let p = at(&h, 2);
+    click_with(&mut h, p, egui::Modifiers::SHIFT);
+    assert_eq!(picked(&h), (vec![c[0], c[1], c[2]], vec![t[0], t[1], t[2]]), "a Shift-click on C adds C and B");
+}
+
 fn held_grouped_drag(h: &mut Harness<SoundApp>) -> (Pos2, Samples) {
     let grab = grouped_grab_point(h);
     let to = grab + vec2(60.0, 0.0);
