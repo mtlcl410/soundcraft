@@ -3312,3 +3312,38 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
+
+/// Delete in a clip's right-click menu removes that clip, whether it was selected before or not. Another Edit group
+/// member's longer clip under it, which isn't selected, stays whole.
+#[test]
+fn deleting_a_grouped_clip_from_its_menu_leaves_the_other_members_clip_whole() {
+    for selected in [true, false] {
+        let mut s = Session::default();
+        let tracks = ["Boom", "Room"].map(|n| s.add_track(TrackKind::Midi, soundcraft_model::ChannelFormat::Mono, Some(n)));
+        for (t, start, len) in [(tracks[0], 40_000, 32_000), (tracks[1], 0, 200_000)] {
+            let clip = Clip::midi(s.new_clip_id(), "Notes", start, len, soundcraft_midi::Sequence::default());
+            s.track_mut(t).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+        }
+        let boom = s.track(tracks[0]).unwrap().clips()[0].id;
+        let mut engine = soundcraft_engine::Engine::new(s);
+        engine.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "edit": true, "mix": false})).unwrap();
+        engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+        if selected {
+            engine.execute("edit.select", &json!({"clips": [boom.0]})).unwrap();
+            assert_eq!(engine.session().edit.selected_clips, [boom], "Room's clip is not selected with it");
+        }
+        let mut h = harness_with(engine);
+        let at = pos2(x_of(h.state().engine.session(), timeline(&h), 56_000), row(&h, 0).center().y);
+        h.hover_at(at);
+        h.step();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Delete").click();
+        h.run_steps(3);
+        let left = tracks.map(|t| h.state().engine.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>());
+        assert_eq!(left, [vec![], vec![(0, 200_000)]], "selected before: {selected}");
+    }
+}

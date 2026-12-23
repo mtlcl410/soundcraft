@@ -595,7 +595,9 @@ fn clip_context_menu(app: &mut SoundApp, ui: &mut Ui, clip: Option<ClipId>) {
         let selected: Vec<u64> = s.edit.selected_clips.iter().map(|id| id.0).collect();
         let track: Vec<u64> = s.find_clip(c).map(|(t, _)| t.0).into_iter().collect();
         if !in_selection {
-            let _ = app.run("edit.select", json!({"clips": [c.0]}));
+            // The clicked clip alone: its Edit group's members don't join the selection, so Clear doesn't empty the
+            // clip's span on their tracks.
+            let _ = app.run("edit.select", json!({"clips": [c.0], "exact": true}));
             let _ = app.run("edit.clear", json!({}));
         } else if selected.is_empty() {
             let _ = app.run("edit.clear", json!({}));
