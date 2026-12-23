@@ -35,7 +35,7 @@ impl SoundApp {
 
     /// Open the audio devices of `audio` for `session`. Where the audio system calls a device's
     /// callbacks in the order its streams opened (ASIO, Core Audio) and the input is the output's
-    /// device, the input opens first, as Pro Tools' Playback Engine opens both: the output callback
+    /// device, the input opens first, and the device opens both ways at launch: the output callback
     /// then mixes the input of the same device cycle, and input monitoring adds no device buffer of
     /// its own. Elsewhere, on two devices, or without an input, the player opens alone and the
     /// input opens on the next record or monitor. See [`Player::with_input`].
@@ -56,17 +56,49 @@ impl SoundApp {
         self.recorder_failed = false;
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
+        let opened = input.is_some();
         self.recorder = input;
+        self.default_input_unchecked = opened;
         self.player = Some(player);
+        if opened {
+            self.input_back();
+        }
+    }
+
+    /// An input opened: a "Cannot record" for want of one that the status line still shows is no
+    /// longer true (Windows 11, RME native ASIO: back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line kept "Cannot record: no audio input
+    /// device"). Anything shown since stays.
+    fn input_back(&mut self) {
+        if self.input_problem.take().is_some_and(|shown| shown == self.ui.status) {
+            self.ui.status.clear();
+        }
     }
 
     /// Adopt an input opened with the output at startup (see [`Self::open_audio_devices`]).
     pub fn set_audio_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
+        self.default_input_unchecked = input.is_some();
         self.recorder = input;
+    }
+
+    /// The first time the input opened with the output is wanted (a record or monitor), with no
+    /// input chosen: when the system default input is another device now (the user picked another
+    /// microphone in the system settings since the launch), close it, so that [`Self::ensure_input`]
+    /// opens the default as it is now. An input opened by a record or monitor is the default of
+    /// that moment and is not checked again, as before this input opened at launch.
+    fn recheck_default_input(&mut self) {
+        if !std::mem::take(&mut self.default_input_unchecked) || self.engine.transport.recording || self.take_tail.is_some() {
+            return;
+        }
+        if let Some(r) = self.recorder.as_ref().filter(|r| r.default_input_moved(&self.ui.audio)) {
+            log::info!("the system default input is no longer “{}”; opening the default input now", r.device_name);
+            self.recorder = None;
+        }
     }
 
     /// Open the input device once (for recording and input monitoring) and feed the player.
     pub(super) fn ensure_input(&mut self) {
+        self.recheck_default_input();
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
@@ -76,6 +108,7 @@ impl SoundApp {
                     p.set_input(std::sync::Arc::clone(&r.monitor));
                 }
                 self.recorder = Some(r);
+                self.input_back();
             }
             Err(e) => {
                 self.recorder_failed = true;
@@ -121,6 +154,9 @@ impl SoundApp {
     pub(super) fn watch_input(&mut self) {
         let recording = self.engine.transport.recording;
         let Some(r) = &mut self.recorder else { return };
+        while let Some(trim) = r.monitor.take_trim() {
+            log_monitor_trim(trim);
+        }
         let Some(trouble) = r.trouble() else {
             let lost = r.lost_ms();
             if recording && lost > self.lost_shown {
@@ -129,6 +165,16 @@ impl SoundApp {
             }
             return;
         };
+        // An input nobody uses (opened with the output at launch, nothing armed or monitored, no
+        // take finishing its tail) that goes away is closed without a word: nothing was lost, and
+        // the next record or monitor opens an input again, as when none opened at launch. Apply at
+        // another rate, another app changing the device's rate, or an unplug can end it so.
+        if matches!(trouble, Trouble::Device(_)) && !recording && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
+            log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
+            self.recorder = None;
+            self.default_input_unchecked = false;
+            return;
+        }
         if recording {
             self.stop_play();
         }
@@ -160,6 +206,23 @@ impl SoundApp {
             p.close_editors();
         }
         self.reopen_audio();
+    }
+}
+
+/// Log a trim of the monitor input (see `InputRing::settle`). The one when the output starts
+/// reading is expected where the input opens first (it runs while the output opens), so it is
+/// information; one while monitoring ran means the input got ahead of the output.
+fn log_monitor_trim(trim: soundcraft_playback::record::MonitorTrim) {
+    let ms = |frames: usize| if trim.rate == 0 { 0.0 } else { frames as f64 * 1000.0 / f64::from(trim.rate) };
+    let (n, t) = (trim.frames, trim.kept);
+    if trim.running {
+        log::warn!("monitor input was {n} frames behind ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)", ms(n), ms(t));
+    } else {
+        log::info!(
+            "monitor input was {n} frames behind when the output started ({:.1} ms); dropped to keep monitoring latency at {t} frames ({:.1} ms)",
+            ms(n),
+            ms(t)
+        );
     }
 }
 
@@ -221,6 +284,67 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 mod audio_input_tests {
     use super::wants_audio_input;
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
+
+    /// Measured on Windows 11 (RME native ASIO): back at 48 kHz from a rate the input had not
+    /// opened at, the input recorded but the status line still said "Cannot record: no audio input
+    /// device". An input that opens clears it; a newer status stays.
+    #[test]
+    fn an_input_that_opens_clears_the_cannot_record_it_caused() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.start_recording();
+        assert_eq!(app.ui.status, "Cannot record: no audio input device");
+        app.input_back();
+        assert_eq!(app.ui.status, "", "the input is there now");
+        app.input_back();
+        app.start_recording();
+        app.ui.status = "Saved".into();
+        app.input_back();
+        assert_eq!(app.ui.status, "Saved", "a newer status stays");
+    }
+
+    /// The input opened with the output at launch goes away (Apply at another rate, another app
+    /// changing the rate, an unplug) while no track is armed or monitored: nobody used it, so the
+    /// next record or monitor opens an input again instead of being refused until Reconnect.
+    #[test]
+    fn an_idle_input_that_goes_away_opens_again_on_the_next_record() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.watch_input();
+        assert!(app.recorder.is_none(), "the lost input is closed");
+        assert!(!app.recorder_failed, "nobody used it: the next arm has to open an input");
+        assert_eq!(app.ui.status, "", "nothing to act on: the next record opens an input");
+    }
+
+    /// The input opened with the output is checked against the system default input once, at
+    /// the first record or monitor; one whose device identity is unknown stays open.
+    #[test]
+    fn the_input_opened_at_launch_is_checked_against_the_default_once() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        assert!(app.default_input_unchecked, "opened with the output");
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked at the first record or monitor");
+        assert!(app.recorder.is_some(), "an input of unknown identity is not taken for another device");
+        app.set_audio_input(None);
+        assert!(!app.default_input_unchecked, "nothing opened with the output");
+    }
+
+    /// An armed track did use the input: losing it is said, and waits for Reconnect, as before.
+    #[test]
+    fn a_used_input_that_goes_away_still_asks_for_reconnect() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "an armed track's input waits for Reconnect");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
 
     #[test]
     fn only_audio_tracks_ask_for_the_audio_input() {
