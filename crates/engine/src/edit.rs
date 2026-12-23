@@ -991,7 +991,9 @@ fn curves_under(t: &Track, c: &Clip) -> Vec<(AutoParam, Vec<AutomationPoint>)> {
 /// moved (`None` or 0 leaves it where it is), as Snap to Next and Previous do. Automation follows as
 /// in [`move_clips`], but for all of them at once: every curve is read before any clip moves, every
 /// place they leave becomes a line, and each curve is then written where its clip landed, so no
-/// clip picks up a curve another one has already moved or flattened. Returns how many clips moved.
+/// clip picks up a curve another one has already moved or flattened. A clip that an earlier one
+/// covered in part before it moved carries only the part of its curve under what was left of it,
+/// so it does not write over the clip that covered it. Returns how many clips moved.
 pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnMut(&Session, ClipId) -> Option<Samples>) -> usize {
     let follow = follows_moves(s);
     let mut before: Vec<(ClipId, TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)> = Vec::new();
@@ -1003,27 +1005,42 @@ pub fn move_clips_in_turn(s: &mut Session, order: &[ClipId], mut delta: impl FnM
         }
     }
     let mut moved = 0;
-    let mut landed: Vec<(ClipId, Samples)> = Vec::new();
+    // For each clip that moved: how far, and the place it had just before, which is less than it
+    // had at the start when an earlier clip landed over part of it.
+    let mut landed: Vec<(ClipId, Samples, Samples, Samples)> = Vec::new();
     for id in order {
         let Some(d) = delta(s, *id).filter(|d| *d != 0) else { continue };
-        let was = s.find_clip(*id).map(|(_, c)| c.start);
+        let was = s.find_clip(*id).map(|(_, c)| (c.start, c.end()));
         moved += move_clips_with(s, &[*id], d, &[], false);
-        if let (Some(was), Some(now)) = (was, s.find_clip(*id).map(|(_, c)| c.start))
+        if let (Some((was, was_end)), Some(now)) = (was, s.find_clip(*id).map(|(_, c)| c.start))
             && now != was
         {
-            landed.push((*id, now - was));
+            landed.push((*id, now - was, was, was_end));
         }
     }
-    let moved_curves: Vec<_> = landed.iter().filter_map(|(id, by)| before.iter().find(|b| b.0 == *id).map(|b| (b, *by))).collect();
-    let mut left: Vec<TrackId> = moved_curves.iter().map(|(b, _)| b.1).collect();
+    let moved_curves: Vec<_> =
+        landed.iter().filter_map(|(id, by, from, to)| before.iter().find(|b| b.0 == *id).map(|b| (b, *by, *from, *to))).collect();
+    let mut left: Vec<TrackId> = moved_curves.iter().map(|(b, ..)| b.1).collect();
     left.sort_unstable_by_key(|t| t.0);
     left.dedup();
     for t in left {
-        flatten_spans(s, t, moved_curves.iter().filter(|(b, _)| b.1 == t).map(|(b, _)| (b.2, b.3)).collect(), &HashSet::new());
+        flatten_spans(s, t, moved_curves.iter().filter(|(b, ..)| b.1 == t).map(|(b, ..)| (b.2, b.3)).collect(), &HashSet::new());
     }
-    for ((_, t, start, end, lanes), by) in moved_curves {
+    for ((_, t, start, end, lanes), by, from, to) in moved_curves {
+        // The part of the clip's first place that it still had when it moved.
+        let (from, to) = (from.max(*start), to.min(*end));
+        if to <= from {
+            continue;
+        }
         for (param, curve) in lanes {
-            write_curve_unlocked(s, *t, param, start.saturating_add(by), end.saturating_sub(*start), curve, &HashSet::new());
+            if (from, to) == (*start, *end) {
+                write_curve_unlocked(s, *t, param, from.saturating_add(by), to - from, curve, &HashSet::new());
+            } else {
+                let mut whole = AutomationLane::new(param.clone());
+                whole.points = curve.clone();
+                let part = curve_over(&whole, from - start, to - start);
+                write_curve_unlocked(s, *t, param, from.saturating_add(by), to - from, &part, &HashSet::new());
+            }
         }
     }
     moved
