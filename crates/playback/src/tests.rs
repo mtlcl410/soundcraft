@@ -3251,3 +3251,47 @@ fn a_held_sustain_pedal_keeps_the_key_that_starts_the_pass_sounding() {
     st.fill(&mut out, 2);
     assert!(heard(&mut st, 20), "the pedal still holds the key after the pass started");
 }
+
+/// Zero crossings of the left channel over `callbacks` device callbacks.
+fn crossings(st: &mut AudioState, callbacks: usize) -> usize {
+    let mut out = vec![0.0f32; 2048];
+    let mut left = Vec::new();
+    for _ in 0..callbacks {
+        st.fill(&mut out, 2);
+        left.extend(out.iter().step_by(2).copied());
+    }
+    left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count()
+}
+
+/// A pitch wheel held up when the pass starts keeps the key bent.
+#[test]
+fn a_held_pitch_bend_survives_the_pass_start() {
+    for start in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        let mut out = vec![0.0f32; 2048];
+        st.fill(&mut out, 2);
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        feed.wait_for_event(ports, 1 << (0x9 & 7) | 1 << (0xE & 7));
+        feed.set_clock(500);
+        feed.receive(0, &[0xE0, 0x7F, 0x7F]); // wheel up and held
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 45, 100]);
+        st.fill(&mut out, 2);
+        let before = crossings(&mut st, 8);
+        feed.set_clock(21_000);
+        if start {
+            let at = feed.waited_event().unwrap();
+            feed.begin_pass_at(at);
+            tx.send(Cmd::Recording(true, 0)).unwrap();
+            tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+            feed.stop_waiting();
+        }
+        st.fill(&mut out, 2);
+        let after = crossings(&mut st, 8);
+        assert!(
+            (before as i64 - after as i64).abs() * 20 <= before as i64,
+            "pitch kept while the wheel is held, pass started: {start}: {before} vs {after}"
+        );
+    }
+}
