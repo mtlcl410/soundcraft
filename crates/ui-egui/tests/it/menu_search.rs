@@ -512,3 +512,27 @@ fn a_used_input_and_a_bus_of_its_name_are_told_apart_in_the_input_menu() {
     type_text(&mut h, "In");
     assert_eq!((used(&h, "In 3"), used(&h, "In 4")), expected, "the search's rows, too");
 }
+
+/// A Master fader's output cannot be routed into a track (`track.route_to_track` refuses it), so
+/// its Output menu offers no Track submenu, and its search lists no tracks, while its Bus entries
+/// stay. Vox, with the same Aux Input eligible, still gets both.
+#[test]
+fn a_master_faders_output_menu_offers_no_track() {
+    let mut engine = vox();
+    engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
+    let verb = engine.session().track_by_name("Verb").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+    engine.execute("track.new", &json!({"name": "Main", "kind": "master"})).unwrap();
+    engine.execute("mix.new_bus", &json!({"name": "Stem"})).unwrap();
+    let mut h = harness(engine);
+    let without_menu = h.query_all_by_label("Track").count();
+    open(&mut h, "Output for Main");
+    assert!(h.query_by_label("Bus").is_some(), "the Output menu is open");
+    assert_eq!(h.query_all_by_label("Track").count(), without_menu, "no Track submenu on a Master fader");
+    type_text(&mut h, "ver");
+    assert!(h.query_by_label("Track: Verb").is_none(), "the search lists no track either");
+    press(&mut h, Key::Escape);
+    open(&mut h, "Output for Vox");
+    type_text(&mut h, "ver");
+    assert!(h.query_by_label("Track: Verb").is_some(), "Vox's search still lists Verb");
+}
