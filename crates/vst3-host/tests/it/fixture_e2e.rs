@@ -127,7 +127,7 @@ fn program_and_max_block_splits_advance_the_transport_from_the_block_start() {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 9, "{found:?}");
+    assert_eq!(found.len(), 11, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -729,4 +729,29 @@ fn reactivate_flushes_internal_state_while_state_survives_without_it() {
     p.reactivate().unwrap();
     assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
     set_fixture_echo_memory(false);
+}
+
+/// A plugin that reads one entry past a channel's 130 controllers answers controller 130 with
+/// some other parameter. Without `kIsProgramChange` on it, Program Change sends nothing.
+#[test]
+fn a_wrong_answer_for_controller_130_does_not_take_the_program_number() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth Wrong 130")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    p.midi(10, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert_eq!(io[0][10], 0.0, "the program number went to the volume parameter");
+}
+
+/// A Program Change on the first sample comes after a host value of the same parameter set
+/// before it, so it wins (the call order of #1628).
+#[test]
+fn a_program_change_after_a_host_value_of_its_parameter_wins_at_the_first_sample() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth Shown Program")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.set_param("2000", 2.0), "the Program parameter is listed (plain: the program number)");
+    p.midi(0, [0xC0, 5, 0]);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!((io[0][0] - 15.0).abs() < 1e-5, "the earlier host value (program 2) won: {}", io[0][0]);
 }

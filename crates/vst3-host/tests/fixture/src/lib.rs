@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (nine audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (eleven audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -19,6 +19,10 @@
 //!   instead (samples on the left channel, quarter notes on the right). Its state is one byte:
 //!   the number of programs less one (the parameter's step count, 7 by default); loading another
 //!   changes the bank size, as an instrument that loads another bank does.
+//! - "Fixture Synth Shown Program": the same synth with its Program Change parameter not hidden,
+//!   so the host can set it too.
+//! - "Fixture Synth Wrong 130": the same synth, but it answers controller 130 with the CC 7
+//!   parameter, as a plugin that reads one entry past a channel's 130 controllers does.
 //! - "Fixture Wide 16x64", "Fixture Wide 32 buses", "Fixture Wide 65 buses", "Fixture Wide 65
 //!   channels" (`Fx`): effects advertising wide layouts (16 buses of 64 channels, 32 and 65 buses
 //!   of 2 channels, one bus of 65 channels per direction), through `getBusInfo` only. `process` writes 1.0 into every channel
@@ -55,6 +59,8 @@ const WIDE32_CID: TUID = uid(0x5C0A1D06, 0x11112222, 0x33334444, 0x55556666);
 const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 const MONO_IN_CID: TUID = uid(0x5C0A1D08, 0x11112222, 0x33334444, 0x55556666);
 const ANY_LAYOUT_CID: TUID = uid(0x5C0A1D09, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_SHOWN_CID: TUID = uid(0x5C0A1D31, 0x11112222, 0x33334444, 0x55556666);
+const SYNTH_WRONG_CID: TUID = uid(0x5C0A1D32, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -547,6 +553,10 @@ impl IEditControllerTrait for GainController {
 // ---- synth ---------------------------------------------------------------------------------
 
 struct Synth {
+    /// The Program Change parameter is listed without `kIsHidden`.
+    program_shown: bool,
+    /// Controller 130 answers with the CC 7 parameter, not the Program Change one.
+    wrong_130: bool,
     level: AtomicU32,
     context_output: AtomicBool,
     /// The Program Change parameter's step count: the number of programs less one.
@@ -565,7 +575,7 @@ const PROGRAM_PARAM: ParamID = 2000;
 impl IMidiMappingTrait for Synth {
     unsafe fn getMidiControllerAssignment(&self, bus: i32, channel: i16, ctrl: CtrlNumber, id: *mut ParamID) -> tresult {
         if bus == 0 && channel == 0 && (ctrl == 7 || ctrl == 130) {
-            unsafe { *id = if ctrl == 130 { PROGRAM_PARAM } else { VOLUME_PARAM } };
+            unsafe { *id = if ctrl == 130 && !self.wrong_130 { PROGRAM_PARAM } else { VOLUME_PARAM } };
             kResultOk
         } else {
             kResultFalse
@@ -763,7 +773,10 @@ impl IEditControllerTrait for Synth {
         info.id = PROGRAM_PARAM;
         copy_c16("Program", &mut info.title);
         info.stepCount = self.programs.load(Ordering::Relaxed);
-        info.flags = ParameterInfo_::ParameterFlags_::kIsProgramChange | ParameterInfo_::ParameterFlags_::kIsHidden;
+        info.flags = ParameterInfo_::ParameterFlags_::kIsProgramChange;
+        if !self.program_shown {
+            info.flags |= ParameterInfo_::ParameterFlags_::kIsHidden;
+        }
         kResultOk
     }
     unsafe fn getParamStringByValue(&self, _id: u32, _n: f64, _s: *mut String128) -> tresult {
@@ -1032,10 +1045,12 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 10] = [
+const CLASSES: [(TUID, &str, &str, &str); 12] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
+    (SYNTH_SHOWN_CID, "Audio Module Class", "Fixture Synth Shown Program", "Instrument|Synth"),
+    (SYNTH_WRONG_CID, "Audio Module Class", "Fixture Synth Wrong 130", "Instrument|Synth"),
     (WIDE16_CID, "Audio Module Class", "Fixture Wide 16x64", "Fx"),
     (WIDE32_CID, "Audio Module Class", "Fixture Wide 32 buses", "Fx"),
     (WIDE65B_CID, "Audio Module Class", "Fixture Wide 65 buses", "Fx"),
@@ -1085,8 +1100,10 @@ impl IPluginFactoryTrait for Factory {
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
-        } else if cid == SYNTH_CID {
+        } else if cid == SYNTH_CID || cid == SYNTH_SHOWN_CID || cid == SYNTH_WRONG_CID {
             ComWrapper::new(Synth {
+                program_shown: cid == SYNTH_SHOWN_CID,
+                wrong_130: cid == SYNTH_WRONG_CID,
                 level: AtomicU32::new(0),
                 context_output: AtomicBool::new(false),
                 programs: AtomicI32::new(7),

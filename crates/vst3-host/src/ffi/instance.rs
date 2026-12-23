@@ -61,10 +61,19 @@ pub(super) fn program_params_of(c: &ComPtr<sv::IEditController>) -> ProgramParam
         let mut id: sv::ParamID = 0;
         let channel = i16::try_from(channel).unwrap_or(i16::MAX);
         // SAFETY: valid mapping interface on the main thread; `id` is a local.
-        ok(unsafe { m.getMidiControllerAssignment(0, channel, program, &mut id) })
-            .then(|| (id, params.iter().find(|p| p.id == id).map_or(0, |p| p.step_count)))
+        ok(unsafe { m.getMidiControllerAssignment(0, channel, program, &mut id) }).then_some(id).and_then(|id| program_param(id, &params))
     })
 }
+
+/// The answer for controller 130, if it names a parameter flagged `kIsProgramChange`, with that
+/// parameter's step count. 130 is also `kCountCtrlNumber`, and a plugin with a table of 130
+/// controllers per channel can answer with the entry one past the channel's row (another channel's
+/// Bank Select): any other parameter is refused.
+fn program_param(id: u32, params: &[RawParam]) -> Option<(u32, i32)> {
+    params.iter().find(|p| p.id == id && p.flags & PARAM_PROGRAM_CHANGE != 0).map(|p| (id, p.step_count))
+}
+
+pub(crate) const PARAM_PROGRAM_CHANGE: i32 = sv::ParameterInfo_::ParameterFlags_::kIsProgramChange;
 
 pub(crate) const PARAM_READ_ONLY: i32 = sv::ParameterInfo_::ParameterFlags_::kIsReadOnly;
 
@@ -668,4 +677,21 @@ pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let (c, d) = take(rest)?;
     let ctrl = rest.get(c..d)?;
     (d == rest.len()).then_some((comp, ctrl))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(id: u32, flags: i32) -> RawParam {
+        RawParam { id, title: String::new(), units: String::new(), step_count: 7, default_normalized: 0.0, flags }
+    }
+
+    #[test]
+    fn controller_130_names_a_program_change_parameter_or_nothing() {
+        let params = [raw(1, 0), raw(2000, PARAM_PROGRAM_CHANGE | PARAM_HIDDEN)];
+        assert_eq!(program_param(2000, &params), Some((2000, 7)), "a hidden Program Change parameter");
+        assert_eq!(program_param(1, &params), None, "a listed parameter without the flag (another channel's Bank Select)");
+        assert_eq!(program_param(3, &params), None, "a parameter the plugin doesn't list");
+    }
 }

@@ -659,7 +659,8 @@ impl Plugin for Vst3Plugin {
                     && let Some(value) = program_value(d1, steps)
                     && self.controls.len() < self.controls.capacity()
                 {
-                    self.controls.push((time, id, value, self.controls.len() as u64));
+                    let order = self.next_call();
+                    self.controls.push((time, id, value, order));
                 }
                 return;
             }
