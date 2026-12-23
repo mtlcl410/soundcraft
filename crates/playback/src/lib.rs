@@ -185,6 +185,8 @@ pub struct Player {
     #[cfg(target_arch = "wasm32")]
     _stream: Option<cpal::Stream>,
     pub device_name: String,
+    /// What tells whether the input runs on the output's clock (see `devices::same_clock`).
+    pub clock: devices::Clock,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -338,6 +340,7 @@ impl Player {
         };
         match open_device(want, want_ch, cfg, found) {
             Ok((device, config, format, name, buffer_range)) => {
+                let clock = devices::Clock::of(&device, false);
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -385,6 +388,7 @@ impl Player {
                             side: new_side(grx),
                             _stream: Some(stream),
                             device_name: name,
+                            clock,
                             device_rate: rate,
                             device_channels: config.channels,
                             device_buffer: buffer,
@@ -472,6 +476,7 @@ impl Player {
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
+            clock: devices::Clock::default(),
             silent: true,
             output_retried: false,
         }
@@ -498,6 +503,7 @@ impl Player {
             device_buffer: None,
             device_buffer_range: None,
             device_buffer_running: None,
+            clock: devices::Clock::default(),
             silent: true,
             output_retried: false,
         }

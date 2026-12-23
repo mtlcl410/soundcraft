@@ -248,17 +248,75 @@ fn in_open_order(host: &str) -> bool {
 }
 
 /// Whether `input` and `output` run on one clock under audio system `host`, where SoundCraft can
-/// tell ([`knows_clock`]): one Core Audio device does (an Aggregate Device counts as one; Core
-/// Audio keeps its members in step), and so does one ASIO driver, which runs both directions; two
+/// tell ([`knows_clock`]), by their [`Clock`]: one Core Audio device does (an Aggregate Device
+/// counts as one; Core Audio keeps its members in step), and so do two Core Audio devices of one
+/// non-zero clock domain; one ASIO driver does, which runs both directions. Other pairs of
 /// devices do not (measured on macOS: an RME UFX in and the built-in output out drift apart by
 /// about 9.5 ppm). Two clocks drift apart over a long take, and the monitor buffer between them
 /// runs short or piles up.
 ///
-/// `None` (unknown) on every other audio system, where the names do not say: WASAPI names one
+/// `None` (unknown) on every other audio system, where nothing here says: WASAPI names one
 /// interface's input and output endpoints differently ("Speakers (Model 12)", "Microphone (Model
-/// 12)"), and an ALSA name such as "default" or "pipewire" can be a different card each way.
-pub fn same_clock(host: &str, output: &str, input: &str) -> Option<bool> {
-    knows_clock(host).then(|| output == input)
+/// 12)") and reports no clock domain, and an ALSA name such as "default" or "pipewire" can be a
+/// different card each way.
+pub fn same_clock(host: &str, output: &Clock, input: &Clock) -> Option<bool> {
+    knows_clock(host).then(|| output.shared_with(input))
+}
+
+/// What tells whether an output and an input run on one clock (see [`same_clock`]): the device's
+/// [`identity`] (the device UID on Core Audio, the driver on ASIO) and, on Core Audio, its clock
+/// domain (`kAudioDevicePropertyClockDomain`). Apple documents that devices reporting the same
+/// non-zero domain are synchronized in hardware, and that 0 means unspecified, to be treated as a
+/// clock of its own: a Mac's built-in microphone and speakers are two devices of one domain, an
+/// RME UFX reports 0 (measured, macOS 26.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Clock {
+    id: Option<String>,
+    domain: u32,
+}
+
+impl Clock {
+    /// A device of identity `id` (unknown: `None`) in clock domain `domain` (0: unspecified).
+    pub fn new(id: Option<String>, domain: u32) -> Clock {
+        Clock { id, domain }
+    }
+
+    /// The clock of `d`, opened (or to be opened) as an input or an output.
+    pub(crate) fn of(d: &cpal::Device, input: bool) -> Clock {
+        Clock { id: identity(d), domain: clock_domain(d, input) }
+    }
+
+    /// The device's identity, when the audio system reports one.
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// One device (by identity), or two devices of one non-zero clock domain.
+    fn shared_with(&self, other: &Clock) -> bool {
+        (self.id.is_some() && self.id == other.id) || (self.domain != 0 && self.domain == other.domain)
+    }
+}
+
+/// `kAudioDevicePropertyClockDomain` of the Core Audio device `d`, read like the device latency
+/// (see `latency::coreaudio_device_latency`); 0 (unspecified) when it cannot be read.
+#[cfg(target_os = "macos")]
+fn clock_domain(d: &cpal::Device, input: bool) -> u32 {
+    use coreaudio::audio_unit::macos_helpers::{audio_unit_from_device_id_uninitialized, get_device_id_from_name};
+    use coreaudio::audio_unit::{Element, Scope};
+    /// `kAudioDevicePropertyClockDomain` ('clkd').
+    const CLOCK_DOMAIN: u32 = u32::from_be_bytes(*b"clkd");
+    let read = || {
+        let id = get_device_id_from_name(&device_name(d)?, input)?;
+        let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
+        unit.get_property::<u32>(CLOCK_DOMAIN, Scope::Global, Element::Output).ok()
+    };
+    read().unwrap_or(0)
+}
+
+/// Elsewhere no audio system here reports a clock domain: one device is one clock.
+#[cfg(not(target_os = "macos"))]
+fn clock_domain(_d: &cpal::Device, _input: bool) -> u32 {
+    0
 }
 
 /// Whether [`same_clock`] can tell under audio system `host`: Core Audio and ASIO.
@@ -266,31 +324,47 @@ pub fn knows_clock(host: &str) -> bool {
     matches!(host, "CoreAudio" | "ASIO")
 }
 
-/// The name of `cfg`'s audio system as cpal reports it (the default one when none is chosen) and,
-/// where it tells clocks apart ([`knows_clock`]), the name of the input device `cfg` opens (the
-/// chosen one when present, else the default; see [`clock_input`]). `open` says whether a stream
-/// of this app is open (an output on a device, or an input). The check opens nothing, so it logs
-/// nothing either: a device it does not find is not reported as unavailable.
-pub fn clock_lookup(cfg: &AudioConfig, open: bool) -> (String, Option<String>) {
-    let host = find_host(cfg).unwrap_or_else(cpal::default_host);
-    let system = host.id().name();
-    let input = clock_input(system, open, cfg.input.as_deref(), || {
-        let chosen = cfg.input.as_deref().and_then(|name| find_device(&host, name, false));
-        chosen.or_else(|| host.default_input_device()).and_then(|d| device_name(&d))
-    });
-    (system.to_string(), input)
+/// What the clock check reads for the device choice `cfg` (see [`clock_lookup`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClockLookup {
+    /// The audio system as cpal reports it (the default one when none is chosen).
+    pub system: String,
+    /// Where the system tells clocks apart ([`knows_clock`]), the input device `cfg` opens (the
+    /// chosen one when present, else the default; see [`clock_input`]): its name and [`Clock`].
+    pub input: Option<(String, Clock)>,
+    /// On Core Audio with no output chosen, the system's default output now: cpal moves an output
+    /// opened on the default device to the new default, while the open player keeps the name and
+    /// clock it opened with. `None` elsewhere, and with an output chosen.
+    pub default_output: Option<(String, Clock)>,
 }
 
-/// The input device name the clocks are compared with: `read` lists the devices for it, and is
-/// called only under an audio system where [`same_clock`] can tell (Core Audio and ASIO);
-/// elsewhere (WASAPI, ALSA and the others) the answer would be unknown anyway, so this is `None`.
-/// On ASIO with a stream `open`, nothing is listed: the stream keeps its driver loaded, and cpal
-/// 0.18 then lists no other driver (see [`open_in_order`]), so a lookup by name would miss the
-/// chosen device. The chosen input's name is compared instead, as the input would open by it;
-/// with no input chosen the default would come from that list, so it is `None` (not judged).
-fn clock_input(system: &str, open: bool, chosen: Option<&str>, read: impl FnOnce() -> Option<String>) -> Option<String> {
+/// The audio system of `cfg` and the devices the clocks are compared with (see [`ClockLookup`]).
+/// `open` says whether a stream of this app is open (an output on a device, or an input). The
+/// check opens nothing, so it logs nothing either: a device it does not find is not reported as
+/// unavailable.
+pub fn clock_lookup(cfg: &AudioConfig, open: bool) -> ClockLookup {
+    let host = find_host(cfg).unwrap_or_else(cpal::default_host);
+    let system = host.id().name();
+    let named = |d: cpal::Device, input: bool| Some((device_name(&d)?, Clock::of(&d, input)));
+    let input = clock_input(system, open, cfg.input.as_deref(), || {
+        let chosen = cfg.input.as_deref().and_then(|name| find_device(&host, name, false));
+        chosen.or_else(|| host.default_input_device()).and_then(|d| named(d, true))
+    });
+    let default_output =
+        (system == "CoreAudio" && cfg.output.is_none()).then(|| host.default_output_device().and_then(|d| named(d, false))).flatten();
+    ClockLookup { system: system.to_string(), input, default_output }
+}
+
+/// The input device the clocks are compared with: `read` lists the devices for it, and is called
+/// only under an audio system where [`same_clock`] can tell (Core Audio and ASIO); elsewhere
+/// (WASAPI, ALSA and the others) the answer would be unknown anyway, so this is `None`. On ASIO
+/// with a stream `open`, nothing is listed: the stream keeps its driver loaded, and cpal 0.18 then
+/// lists no other driver (see [`open_in_order`]), so a lookup by name would miss the chosen
+/// device. The chosen input is compared by its name instead, which is the driver's identity on
+/// ASIO; with no input chosen the default would come from that list, so it is `None` (not judged).
+fn clock_input(system: &str, open: bool, chosen: Option<&str>, read: impl FnOnce() -> Option<(String, Clock)>) -> Option<(String, Clock)> {
     match system {
-        "ASIO" if open => chosen.map(str::to_owned),
+        "ASIO" if open => chosen.map(|name| (name.to_owned(), Clock::new(Some(name.to_owned()), 0))),
         _ if knows_clock(system) => read(),
         _ => None,
     }
@@ -467,6 +541,21 @@ mod tests {
         assert_eq!(buffer_note(Some(256), None, Some((480, 480)), None).unwrap().english(), "The device runs only at 480 samples.");
     }
 
+    /// Prints every Core Audio device's identity and clock domain (read-only; run by hand with
+    /// `--ignored --nocapture` to check what a Mac reports).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "lists this machine's devices"]
+    fn print_the_clock_of_every_device() {
+        use cpal::traits::HostTrait;
+        let host = cpal::default_host();
+        for (input, ds) in [(false, host.output_devices()), (true, host.input_devices())] {
+            for d in ds.into_iter().flatten() {
+                println!("{} {:?}: {:?}", if input { "in " } else { "out" }, device_name(&d), Clock::of(&d, input));
+            }
+        }
+    }
+
     #[test]
     fn the_clock_relation_is_known_only_on_core_audio_and_asio() {
         // (audio system, output, input, one clock? `None`: SoundCraft cannot tell)
@@ -487,9 +576,33 @@ mod tests {
             ("ALSA", "hw:UFX", "hw:PCH", None),
             ("JACK", "system", "system", None),
         ];
+        let named = |name: &str| Clock::new(Some(name.to_owned()), 0);
         for (host, output, input, one) in cases {
-            assert_eq!(same_clock(host, output, input), one, "{host}: {output} / {input}");
+            assert_eq!(same_clock(host, &named(output), &named(input)), one, "{host}: {output} / {input}");
         }
+    }
+
+    /// Two Core Audio devices share a clock when they report one non-zero clock domain (a Mac's
+    /// built-in microphone and speakers); domain 0 is unspecified, so two such devices are two
+    /// clocks. One device is one clock whatever its domain, and two devices of one name are two.
+    #[test]
+    fn two_devices_share_a_clock_only_in_one_non_zero_clock_domain() {
+        let built_in = 0x6d61_636e;
+        let mic = Clock::new(Some("BuiltInMicrophoneDevice".into()), built_in);
+        let speakers = Clock::new(Some("BuiltInSpeakerDevice".into()), built_in);
+        let ufx = Clock::new(Some("RMEUSBDevice-200-23693403".into()), 0);
+        let teams = Clock::new(Some("MSLoopbackDriverDevice_UID".into()), 0);
+        assert_eq!(same_clock("CoreAudio", &speakers, &mic), Some(true), "one clock domain");
+        assert_eq!(same_clock("CoreAudio", &ufx, &ufx), Some(true), "one device");
+        assert_eq!(same_clock("CoreAudio", &ufx, &teams), Some(false), "domain 0 on both: unspecified");
+        assert_eq!(same_clock("CoreAudio", &speakers, &ufx), Some(false));
+        // A Bluetooth headset lists its microphone and speakers under one name, two UIDs.
+        let headset_out = Clock::new(Some("A1-B2:output".into()), 0);
+        let headset_in = Clock::new(Some("A1-B2:input".into()), 0);
+        assert_eq!(same_clock("CoreAudio", &headset_out, &headset_in), Some(false));
+        // Unknown identities are not one device.
+        assert_eq!(same_clock("CoreAudio", &Clock::default(), &Clock::default()), Some(false));
+        assert_eq!(same_clock("WASAPI", &ufx, &ufx), None, "not told there");
     }
 
     #[test]
@@ -500,7 +613,7 @@ mod tests {
             let listed = std::cell::Cell::new(false);
             let input = clock_input(system, false, None, || {
                 listed.set(true);
-                Some("Microphone (Model 12)".to_owned())
+                Some(("Microphone (Model 12)".to_owned(), Clock::default()))
             });
             (input.is_some(), listed.get())
         };
@@ -522,9 +635,9 @@ mod tests {
             let listed = std::cell::Cell::new(false);
             let input = clock_input(system, open, chosen, || {
                 listed.set(true);
-                Some("listed input".to_owned())
+                Some(("listed input".to_owned(), Clock::default()))
             });
-            (input, listed.get())
+            (input.map(|(name, _)| name), listed.get())
         };
         assert_eq!(lookup("ASIO", true, Some("ASIO4ALL v2")), (Some("ASIO4ALL v2".to_owned()), false));
         // No input chosen: the default would come from the device list, which shows nothing

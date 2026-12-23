@@ -149,7 +149,11 @@ impl SoundApp {
             return;
         };
         self.lost_shown = 0;
-        crate::panels::windows::note_different_clocks(self);
+        // A MIDI-only pass uses no audio input: nothing about its clock to say, and the note is
+        // kept for the first pass that records audio.
+        if audio_tracks {
+            crate::panels::windows::note_different_clocks(self);
+        }
         self.begin_midi_take();
         if let Some(p) = &self.player {
             p.set_recording(true);

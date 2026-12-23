@@ -101,10 +101,16 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the input callback, so its monitor loop is a buffer longer (303 against 239 samples at 64 frames,
   879 against 623 at 256).
 - **Done (2026-11-25):** the Playback Engine warns when the input and output are known to run
-  on different clocks: two Core Audio devices, or two ASIO drivers. Long takes then drift and
+  on different clocks: two Core Audio devices that do not report one non-zero clock domain, or
+  two ASIO drivers. Devices are told apart by the identity the audio system keeps for them, not by
+  name, and a Mac's built-in microphone and speakers, two devices of one clock domain, are not
+  warned about. With no output chosen, the output compared on Core Audio is the system default of
+  the moment, where the open output follows. Long takes then drift and
   monitoring may click. The warning wraps at the window's width, says how to fix it (one device
   for both, or an Aggregate Device on macOS; one interface under ASIO), and also shows on the
-  status line on record-enable and on Record, once per pair of devices. On WASAPI, ALSA and the
+  status line when a track that records audio is record-enabled and on a Record that records
+  audio, once per pair of devices; instrument and MIDI tracks use no audio input and are not
+  checked. On WASAPI, ALSA and the
   other systems the device names do not say whether input and output share a clock (WASAPI
   names one interface's two endpoints differently), so the relation is unknown: no warning and
   nothing on the status line, only a one-line note in the Playback Engine. `ui.audio_device` and

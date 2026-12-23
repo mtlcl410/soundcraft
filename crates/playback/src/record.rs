@@ -188,9 +188,9 @@ pub struct Recorder {
     #[cfg(not(target_os = "freebsd"))]
     _stream: Option<cpal::Stream>,
     pub device_name: String,
-    /// The identity the audio system keeps for the device (see `devices::identity`), when it
-    /// reports one: what tells whether the system's default input is still this device.
-    device_id: Option<String>,
+    /// The device's identity and clock domain (see `devices::Clock`): what tells whether the
+    /// system's default input is still this device, and whether it runs on the output's clock.
+    pub clock: crate::devices::Clock,
     pub sample_rate: u32,
     pub channels: usize,
     /// The take writer, and what each track's take holds so far.
@@ -316,7 +316,7 @@ impl Recorder {
             None => crate::devices::device(&crate::devices::host(audio), audio.input.as_deref(), false).ok_or("no audio input device")?,
         };
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
-        let device_id = crate::devices::identity(&device);
+        let clock = crate::devices::Clock::of(&device, true);
         // At the chosen rate when the device offers it, so input and output run together: the
         // best format first, then the most channels.
         let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_input_configs().map(|configs| configs.collect()).unwrap_or_default();
@@ -367,7 +367,7 @@ impl Recorder {
             shared,
             _stream: Some(stream),
             device_name: name,
-            device_id,
+            clock,
             sample_rate: config.sample_rate,
             channels,
             writer: None,
@@ -469,7 +469,7 @@ impl Recorder {
                 return false;
             }
             let now = host.default_input_device().as_ref().and_then(crate::devices::identity);
-            crate::devices::moved(self.device_id.as_deref(), now.as_deref())
+            crate::devices::moved(self.clock.id(), now.as_deref())
         }
         #[cfg(target_os = "freebsd")]
         {
@@ -500,7 +500,7 @@ impl Recorder {
             #[cfg(not(target_os = "freebsd"))]
             _stream: None,
             device_name: "Interface".into(),
-            device_id: None,
+            clock: crate::devices::Clock::default(),
             sample_rate: 48_000,
             channels: 1,
             writer: None,
@@ -757,7 +757,7 @@ mod tests {
             #[cfg(not(target_os = "freebsd"))]
             _stream: None,
             device_name: "Mic In".into(),
-            device_id: None,
+            clock: crate::devices::Clock::default(),
             sample_rate: 48_000,
             channels: 1,
             writer: None,
