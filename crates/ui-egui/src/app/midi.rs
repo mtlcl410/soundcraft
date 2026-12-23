@@ -122,8 +122,8 @@ impl SoundApp {
         let pass = pass_with_known_stop(pass, uncollected);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
-        let (dropped, named) = dropped_inputs(&events, range, &devices);
-        (take.clips.len(), midi_take_problem(take.gaps, &dropped, named, uncollected, confirmed))
+        let dropped = dropped_inputs(&events, range, &devices);
+        (take.clips.len(), midi_take_problem(take.gaps, &dropped, uncollected, confirmed))
     }
 
     /// Open the MIDI inputs once, hand them to the audio engine, and keep following devices that
@@ -240,43 +240,65 @@ pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
 
-/// The inputs whose events were dropped within `range` ([`MidiTakeEvent::LOST`] marks), by
-/// their names in `devices`, in the order of their first mark; and how many of the marks those
-/// are. A mark of an input without a name, or of the inputs without an index, names nothing.
-fn dropped_inputs(events: &[MidiTakeEvent], range: Range, devices: &[String]) -> (Vec<String>, usize) {
-    let mut names: Vec<String> = Vec::new();
-    let mut marks = 0;
-    let lost = events.iter().filter(|e| e.status == MidiTakeEvent::LOST && e.at >= range.start && e.at < range.end);
-    for name in lost.filter_map(|e| devices.get(usize::from(e.device)).filter(|n| !n.is_empty())) {
-        marks += 1;
-        if !names.contains(name) {
-            names.push(name.clone());
+/// The inputs whose events were dropped within `range` ([`MidiTakeEvent::LOST`] marks among the
+/// events the take keeps), by their names in `devices`, in the order of their first mark.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Dropped {
+    /// The inputs named by their marks.
+    names: Vec<String>,
+    /// How many of the marks those are.
+    named: usize,
+    /// A mark for every input (the record queue was full): what every input held ends there.
+    every: bool,
+}
+
+/// The [`Dropped`] inputs of a take. A mark of an input without a name, or of no single input,
+/// names nothing; one for every input sets `every`. Only the events the take keeps count, as for
+/// its gaps.
+fn dropped_inputs(events: &[MidiTakeEvent], range: Range, devices: &[String]) -> Dropped {
+    let mut out = Dropped::default();
+    let kept = events.iter().take(soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS);
+    for e in kept.filter(|e| e.status == MidiTakeEvent::LOST && e.at >= range.start && e.at < range.end) {
+        if e.device == u8::MAX {
+            out.every = true;
+        } else if let Some(name) = devices.get(usize::from(e.device)).filter(|n| !n.is_empty()) {
+            out.named += 1;
+            if !out.names.contains(name) {
+                out.names.push(name.clone());
+            }
         }
     }
-    (names, marks)
+    out
 }
 
 /// What to tell the user about a MIDI take that is not complete: input was dropped at `gaps`
-/// places, `named` of them on the inputs in `dropped` (the notes held on such an input end there;
-/// those on the others do not), `uncollected` recorded events never reached this thread, or the
-/// audio engine did not confirm the end of the pass (`confirmed` false). `None` for a complete
-/// take.
-fn midi_take_problem(gaps: usize, dropped: &[String], named: usize, uncollected: u64, confirmed: bool) -> Option<String> {
+/// places, some of them on the `dropped` inputs (the notes held on such an input end there; those
+/// on the others do not, unless a mark was for every input), `uncollected` recorded events never
+/// reached this thread, or the audio engine did not confirm the end of the pass (`confirmed`
+/// false). `None` for a complete take.
+fn midi_take_problem(gaps: usize, dropped: &Dropped, uncollected: u64, confirmed: bool) -> Option<String> {
     let mut problems = Vec::new();
     if gaps > 0 || uncollected > 0 {
         log::warn!(
             "MIDI recording: input was dropped at {gaps} place(s) ({}); {uncollected} recorded event(s) were not collected",
-            dropped.join(", ")
+            dropped.names.join(", ")
         );
     }
-    for device in dropped {
-        problems.push(crate::localized_format!(
-            "MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there",
-            device = device
-        ));
-    }
-    if gaps > named || uncollected > 0 {
-        problems.push(crate::localization::text("Some MIDI input was lost during the take: it is incomplete").to_string());
+    if dropped.every {
+        // Every input's held notes end at such a mark, so naming inputs would say too little.
+        problems.push(
+            crate::localization::text("MIDI input was dropped during the take: it is incomplete, and notes held at that point end there").to_string(),
+        );
+    } else {
+        for device in &dropped.names {
+            problems.push(crate::localized_format!(
+                "MIDI input “{device}” was dropped during the take: it is incomplete, and only the notes held on that input end there",
+                device = device
+            ));
+        }
+        if gaps > dropped.named || uncollected > 0 {
+            problems.push(crate::localization::text("Some MIDI input was lost during the take: it is incomplete").to_string());
+        }
     }
     if !confirmed {
         log::warn!("MIDI recording: the audio engine did not confirm the end of the pass; the last notes may be missing");
@@ -291,7 +313,7 @@ fn midi_take_problem(gaps: usize, dropped: &[String], named: usize, uncollected:
 #[cfg(test)]
 mod tests {
     use super::{
-        MidiPass, MidiTakeEvent, Range, dropped_inputs, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop,
+        Dropped, MidiPass, MidiTakeEvent, Range, dropped_inputs, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop,
     };
 
     #[test]
@@ -335,26 +357,37 @@ mod tests {
 
     #[test]
     fn a_take_whose_end_was_not_confirmed_is_reported_as_incomplete() {
-        assert_eq!(midi_take_problem(0, &[], 0, 0, true), None, "a complete take has nothing to report");
+        let none = Dropped::default();
+        assert_eq!(midi_take_problem(0, &none, 0, true), None, "a complete take has nothing to report");
         // The audio engine never answered: no loss was counted, but the last notes may be missing.
-        let unconfirmed = midi_take_problem(0, &[], 0, 0, false).unwrap();
+        let unconfirmed = midi_take_problem(0, &none, 0, false).unwrap();
         assert!(unconfirmed.contains("did not answer") && unconfirmed.contains("may be missing"), "{unconfirmed}");
-        let lost = midi_take_problem(0, &[], 0, 3, true).unwrap();
+        let lost = midi_take_problem(0, &none, 3, true).unwrap();
         assert!(lost.contains("was lost") && !lost.contains("held"), "events that never arrived end no notes: {lost}");
-        let both = midi_take_problem(2, &[], 0, 0, false).unwrap();
+        let both = midi_take_problem(2, &none, 0, false).unwrap();
         assert!(both.contains("was lost") && both.contains("did not answer"), "{both}");
+    }
+
+    fn named(names: &[&str], named: usize, every: bool) -> Dropped {
+        Dropped { names: names.iter().map(|n| n.to_string()).collect(), named, every }
     }
 
     #[test]
     fn a_dropped_input_is_named_and_only_its_notes_are_said_to_end() {
-        let keys = ["KB".to_string()];
-        let dropped = midi_take_problem(1, &keys, 1, 0, true).unwrap();
+        let dropped = midi_take_problem(1, &named(&["KB"], 1, false), 0, true).unwrap();
         assert!(dropped.contains("“KB” was dropped") && dropped.contains("only the notes held on that input"), "{dropped}");
         assert!(!dropped.contains("was lost"), "every gap is KB's: {dropped}");
         // Two inputs dropped, and a loss no input is known for.
-        let two = ["KB".to_string(), "Pads".to_string()];
-        let all = midi_take_problem(3, &two, 2, 0, true).unwrap();
+        let all = midi_take_problem(3, &named(&["KB", "Pads"], 2, false), 0, true).unwrap();
         assert!(all.contains("“KB”") && all.contains("“Pads”") && all.contains("was lost"), "{all}");
+    }
+
+    #[test]
+    fn a_loss_on_every_input_says_that_every_held_note_ends() {
+        // KB dropped, and the record queue was full once: every input's held notes ended there,
+        // so the status does not say that only KB's did.
+        let every = midi_take_problem(2, &named(&["KB"], 1, true), 0, true).unwrap();
+        assert!(every.contains("notes held at that point end there") && !every.contains("only"), "{every}");
     }
 
     #[test]
@@ -366,11 +399,19 @@ mod tests {
             ev(20, 0, MidiTakeEvent::LOST),
             ev(30, 0, MidiTakeEvent::LOST),
             ev(40, 2, MidiTakeEvent::LOST),
-            ev(50, u8::MAX, MidiTakeEvent::LOST),
-            ev(500, 1, MidiTakeEvent::LOST),
+            ev(500, u8::MAX, MidiTakeEvent::LOST),
+            ev(600, 1, MidiTakeEvent::LOST),
         ];
-        // SYN's mark is after the range; device 2 has no name and u8::MAX no index.
-        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &devices), (vec!["KB".to_string()], 2));
-        assert_eq!(dropped_inputs(&events, Range::new(0, 1000), &devices), (vec!["KB".to_string(), "SYN".to_string()], 3));
+        // SYN's mark and the every-input one are after the range; device 2 has no name.
+        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &devices), named(&["KB"], 2, false));
+        assert_eq!(dropped_inputs(&events, Range::new(0, 1000), &devices), named(&["KB", "SYN"], 3, true));
+    }
+
+    #[test]
+    fn marks_past_the_events_a_take_keeps_name_nothing() {
+        let most = soundcraft_engine::io::MAX_MIDI_TAKE_EVENTS;
+        let mut events = vec![MidiTakeEvent { at: 10, device: 0, status: 0x90, data1: 60, data2: 100 }; most];
+        events.push(MidiTakeEvent { at: 20, device: 0, status: MidiTakeEvent::LOST, data1: 0, data2: 0 });
+        assert_eq!(dropped_inputs(&events, Range::new(0, 100), &["KB".to_string()]), Dropped::default(), "as the take's gaps count them");
     }
 }
