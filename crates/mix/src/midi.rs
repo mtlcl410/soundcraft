@@ -48,7 +48,7 @@ impl RoutedMidi {
         if state.stopped
             || source.inactive
             || routed_source_muted(s, source, block.pos)
-            || (block.any_solo && !soloed(s, source) && !source.mixer.solo_safe && !soloed(s, dest) && !dest.mixer.solo_safe)
+            || (block.any_solo && !soloed(s, source) && !source.mixer.solo_safe && !soloed(s, dest) && !solo_safe_dest(s, dest))
         {
             self.release(inst, state.live);
             return 0;
@@ -390,4 +390,10 @@ pub(crate) fn sync_sample(strip: &mut Strip, want: Option<&soundcraft_model::Ins
         inst.plugin.set_sample(shared);
     }
     strip.sample = audio.cloned();
+}
+
+/// Whether `dest`'s Solo Safe keeps the MIDI tracks routed to it playing under a solo: it keeps
+/// them out of another track's solo, but a solo among those tracks still silences the others.
+fn solo_safe_dest(s: &Session, dest: &Track) -> bool {
+    dest.mixer.solo_safe && !s.tracks.iter().any(|t| t.midi_destination.is_some_and(|r| r.track == dest.id) && soloed(s, t))
 }

@@ -154,6 +154,20 @@ mod tests {
         assert!(soloed.0 > 0.01 && soloed.1 > 0.01, "{soloed:?}");
     }
 
+    /// Solo Safe on the instrument keeps its parts out of another track's solo, not out of a
+    /// solo among its own parts: soloing one routed part still silences the others.
+    #[test]
+    fn a_solo_among_the_routed_parts_still_silences_the_others() {
+        let soloed = peaks(|e, shared| {
+            let drums = e.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Drums"));
+            e.execute(ID, &json!({"track": drums, "to": shared, "channel": 3})).unwrap();
+            let s = e.session_mut();
+            s.track_mut(drums).unwrap().mixer.solo = true;
+            s.track_mut(shared).unwrap().mixer.solo_safe = true;
+        });
+        assert!(soloed.0 > 0.01 && soloed.1 < 1e-4, "the instrument's own part plays, Bass is silent: {soloed:?}");
+    }
+
     /// A session with an instrument and MIDI tracks routed to it on `channels`.
     fn routed(channels: &[u8]) -> (Engine, soundcraft_model::TrackId, Vec<soundcraft_model::TrackId>) {
         let mut s = Session::default();
