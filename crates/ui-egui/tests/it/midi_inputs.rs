@@ -592,7 +592,13 @@ fn the_keyboard_send_command_plays_the_window_without_the_gui() {
     assert_eq!(last(&feed), (2, Some((0x90, 62, 30, port.clone()))));
     send(&mut app, serde_json::json!({"note": 60, "on": false})).unwrap();
     assert_eq!(last(&feed), (3, Some((0x80, 60, 0, port.clone()))), "note off");
-    for bad in [serde_json::json!({}), serde_json::json!({"note": 128}), serde_json::json!({"note": 60, "velocity": 0})] {
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"note": 128}),
+        serde_json::json!({"note": 60, "velocity": 0}),
+        serde_json::json!({"note": 60, "on": "false"}),
+        serde_json::json!({"note": 60, "on": 0}),
+    ] {
         assert!(send(&mut app, bad.clone()).is_err(), "{bad} is refused");
     }
     assert_eq!(feed.activity().0, 3, "nothing sent for a refused call");

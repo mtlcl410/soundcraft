@@ -244,9 +244,12 @@ impl MidiFeed {
 
     /// Say whether the MIDI Keyboard window is open: it sends what is played through
     /// [`Self::receive`], so the audio thread plays live MIDI while it is, with or without a
-    /// device (#1752).
+    /// device (#1752). Closing it lets go of what its port holds, as a device port that closes
+    /// does, so no note it sent keeps sounding while a device keeps live MIDI on.
     pub fn set_keyboard_open(&self, open: bool) {
-        self.keyboard.store(open, Ordering::Relaxed);
+        if self.keyboard.swap(open, Ordering::Relaxed) && !open {
+            self.port_lost(self.ports.assign(KEYBOARD_PORT));
+        }
     }
 
     /// Whether the MIDI Keyboard window is open, as [`Self::set_keyboard_open`] last said.

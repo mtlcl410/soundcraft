@@ -345,7 +345,10 @@ fn keyboard_send(app: &SoundApp, bytes: [u8; 3]) {
 /// (`window.midi_keyboard`); closing it ends the notes still held.
 pub fn midi_keyboard_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     let note = p.get("note").and_then(Value::as_u64).filter(|n| *n <= 127).ok_or("`note` must be a MIDI note number, 0 to 127")? as u8;
-    let on = p.get("on").and_then(Value::as_bool).unwrap_or(true);
+    let on = match p.get("on") {
+        None => true,
+        Some(v) => v.as_bool().ok_or("`on` must be true or false")?,
+    };
     let velocity = match p.get("velocity") {
         None => 100,
         Some(v) => v.as_u64().filter(|v| (1..=127).contains(v)).ok_or("`velocity` must be 1 to 127")? as u8,
