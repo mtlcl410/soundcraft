@@ -626,6 +626,9 @@ pub struct SoundApp {
     pending_shots: Vec<control::PendingShot>,
     /// Session identity for screenshot/request binding; changes when the open session is replaced.
     doc_epoch: u64,
+    /// The stream registry's late samples when the open session opened (`system_usage::usage`):
+    /// System Usage counts this session's only.
+    usage_misses_before: u64,
     /// Fresh viewport geometry from the host's raw input, including hidden logic-only ticks.
     host_geometry: Option<control::CaptureGeometry>,
     /// Monotonic host clock for transport simulation and frame pacing (never the UI input time).

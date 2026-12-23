@@ -115,6 +115,7 @@ impl SoundApp {
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
+            usage_misses_before: soundcraft_mix::registry_misses(),
             host_geometry: None,
             last_tick: None,
             clock_offset: std::time::Duration::ZERO,

@@ -161,7 +161,15 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
-        let u = crate::system_usage::usage(app.engine.session());
+        // While the window is shown it asks for the figures every two seconds, which also keeps
+        // the memory sampler running (it pauses when nobody asks).
+        ui.ctx().request_repaint_after_secs(2.0);
+        let u = crate::system_usage::usage(app.engine.session(), app.usage_misses_before);
+        // The sampler was paused, or has not sampled yet: its figure follows in a moment (the web
+        // build has none).
+        if cfg!(not(target_arch = "wasm32")) && u.process_bytes.is_none() {
+            ui.ctx().request_repaint_after_secs(0.25);
+        }
         use crate::system_usage::mib;
         let process =
             u.process_bytes.map_or_else(|| crate::localization::text("not reported").to_string(), |b| crate::localized_format!("{:.0} MB", mib(b)));
