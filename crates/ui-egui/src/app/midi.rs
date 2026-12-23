@@ -181,9 +181,10 @@ impl SoundApp {
             1 => said.push(crate::localized_format!("MIDI input {name} is connected again.", name = quoted(&news.back))),
             _ => said.push(crate::localized_format!("MIDI inputs {names} are connected again.", names = quoted(&news.back))),
         }
-        // An audio device problem still on the status line stays: it says what to do (Reconnect,
-        // a take kept up to a point), and an interface with MIDI ports takes them along when it
-        // goes. The MIDI news is in the log (`MidiInputs` logs every loss and return).
+        // An audio device problem still on the status line, said since the last Play, Record,
+        // Apply or Reconnect, stays: it says what to do (Reconnect, a take kept up to a point),
+        // and an interface with MIDI ports takes them along when it goes. The MIDI news is in
+        // the log (`MidiInputs` logs every loss and return).
         if !self.shows_device_problem() {
             self.ui.status = said.join(" ");
         }

@@ -55,7 +55,7 @@ impl SoundApp {
             }
             Err(e) => {
                 self.recorder_failed = true;
-                self.ui.status = crate::localized_format!("No audio input: {e}", e = e);
+                self.say_device_problem(crate::localized_format!("No audio input: {e}", e = e), false);
             }
         }
     }
@@ -83,24 +83,28 @@ impl SoundApp {
         if recording || playing {
             self.stop_play();
         }
-        self.say_device_problem(if recording {
+        let said = if recording {
             crate::localized_format!("Recording stopped: {cause} The take is kept up to there. {then}", cause = cause, then = then)
         } else if playing {
             crate::localized_format!("Playback stopped: {cause} {then}", cause = cause, then = then)
         } else {
             crate::localized_format!("Audio output: {cause} {then}", cause = cause, then = then)
-        });
+        };
+        self.say_device_problem(said, recording);
     }
 
     /// Put an audio device problem on the status line and remember it (see `device_problem`).
-    fn say_device_problem(&mut self, said: String) {
-        self.ui.status = said.clone();
-        self.device_problem = Some(said);
+    /// `stopped_take`: the line says that a recording stopped.
+    fn say_device_problem(&mut self, said: String, stopped_take: bool) {
+        let shown = self.device_problem.as_ref().filter(|(line, _)| *line == self.ui.status);
+        let (line, stopped_take) = device_problem_line(shown, said, stopped_take);
+        self.ui.status = line.clone();
+        self.device_problem = Some((line, stopped_take));
     }
 
     /// Whether the status line still shows what was said about an audio device problem.
     pub(super) fn shows_device_problem(&self) -> bool {
-        self.device_problem.as_deref() == Some(self.ui.status.as_str())
+        self.device_problem.as_ref().is_some_and(|(line, _)| *line == self.ui.status)
     }
 
     /// Stop recording, keeping the take, when the input device or the disk fails, and say as soon
@@ -119,6 +123,7 @@ impl SoundApp {
         if recording {
             self.stop_play();
         }
+        let device = matches!(trouble, Trouble::Device(_));
         let (what, then) = match trouble {
             Trouble::Device(what) => {
                 self.recorder = None;
@@ -127,11 +132,17 @@ impl SoundApp {
             }
             Trouble::Disk(what) => (what, crate::localization::text("Check the disk, then record again.")),
         };
-        self.say_device_problem(if recording {
+        let said = if recording {
             crate::localized_format!("Recording stopped: {what} The take is kept up to there. {then}", what = what, then = then)
         } else {
             crate::localized_format!("Audio input: {what} {then}", what = what, then = then)
-        });
+        };
+        if device {
+            self.say_device_problem(said, recording);
+        } else {
+            // A disk problem has nothing to do with the devices: it is said as any other line.
+            self.ui.status = said;
+        }
     }
 
     /// Reopen the audio devices, keeping a take in progress.
@@ -218,6 +229,57 @@ pub(super) fn feed_meter(d: &mut MeterDisplay, peak: [f32; 2], peaks: &[f32], gr
         }
     }
     d.gr = if gr > d.gr { gr } else { d.gr * fall };
+}
+
+/// The status line for an audio device problem `said` (with `stopped_take` when it says that a
+/// recording stopped), given the problem line still shown, if any. When the input and the output
+/// fail together, the first says that the recording stopped and the second comes when it already
+/// has: it is added to the first, so the stopped recording and the kept take are still said.
+fn device_problem_line(shown: Option<&(String, bool)>, said: String, stopped_take: bool) -> (String, bool) {
+    match shown {
+        Some((line, true)) if !stopped_take => {
+            if line.contains(&said) {
+                (line.clone(), true)
+            } else {
+                (format!("{line} {said}"), true)
+            }
+        }
+        _ => (said, stopped_take),
+    }
+}
+
+#[cfg(test)]
+mod device_problem_tests {
+    use super::device_problem_line;
+
+    const OUT_STOPPED: &str = "Recording stopped: “Interface” is unavailable The take is kept up to there. Check the audio device, then use Reconnect audio device in Setup › Playback Engine.";
+    const IN_IDLE: &str = "Audio input: “Interface” is unavailable Reconnect it, then use Reconnect audio device in Setup › Playback Engine.";
+    const IN_STOPPED: &str = "Recording stopped: “Interface” is unavailable The take is kept up to there. Reconnect it, then use Reconnect audio device in Setup › Playback Engine.";
+    const OUT_IDLE: &str =
+        "Audio output: “Interface” is unavailable Check the audio device, then use Reconnect audio device in Setup › Playback Engine.";
+
+    #[test]
+    fn the_second_device_to_fail_does_not_hide_that_the_recording_stopped() {
+        // The output first (it stops the pass), then the input; and the other way round.
+        for (first, second) in [(OUT_STOPPED, IN_IDLE), (IN_STOPPED, OUT_IDLE)] {
+            let shown = (first.to_string(), true);
+            let (line, stopped) = device_problem_line(Some(&shown), second.into(), false);
+            assert!(line.starts_with(first) && line.ends_with(second) && stopped, "{line}");
+            // Said again: not added twice.
+            let again = device_problem_line(Some(&(line.clone(), true)), second.into(), false);
+            assert_eq!(again, (line, true));
+        }
+    }
+
+    #[test]
+    fn a_new_problem_replaces_one_that_stopped_no_recording() {
+        let shown = (IN_IDLE.to_string(), false);
+        assert_eq!(device_problem_line(Some(&shown), OUT_IDLE.into(), false), (OUT_IDLE.into(), false));
+        assert_eq!(device_problem_line(None, IN_IDLE.into(), false), (IN_IDLE.into(), false));
+        // A later pass that stopped is said by itself.
+        let shown = (OUT_STOPPED.to_string(), true);
+        assert_eq!(device_problem_line(Some(&shown), IN_STOPPED.into(), true), (IN_STOPPED.into(), true));
+    }
 }
 
 #[cfg(test)]

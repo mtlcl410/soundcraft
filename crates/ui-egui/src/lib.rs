@@ -503,10 +503,11 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
-    /// What `watch_output` / `watch_input` last said about an audio device problem (a stopped
-    /// recording, a device to reconnect). While the status line still shows it, MIDI port news
-    /// goes only to the log, so it doesn't replace what the user has to act on.
-    device_problem: Option<String>,
+    /// What was last said about an audio device problem (a stopped recording, a device to
+    /// reconnect, an input that didn't open), and whether it says that a recording stopped. While
+    /// the status line still shows it, MIDI port news goes only to the log, so it doesn't replace
+    /// what the user has to act on. Cleared when the user acts: Apply, Reconnect, Play, Record.
+    device_problem: Option<(String, bool)>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

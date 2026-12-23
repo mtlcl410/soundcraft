@@ -44,6 +44,8 @@ impl SoundApp {
         // The loop as the audio engine takes it: a range too short to loop is played once.
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
+        // Playing is acting on what the status line said: MIDI news may replace it again.
+        self.device_problem = None;
         self.engine.transport.position = from;
         self.last_write_at = i64::MIN;
         // A fresh start resumes the playhead follow: clear a manual hold and
@@ -180,6 +182,9 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        // A pass started: a device problem said before it no longer holds the status line, so
+        // a MIDI device lost during this pass is said.
+        self.device_problem = None;
         self.record_heard_lag = 0;
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output

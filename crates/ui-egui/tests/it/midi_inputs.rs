@@ -235,6 +235,44 @@ fn a_pass_with_only_midi_tracks_starts_without_an_audio_input() {
     assert!(h.state().recorder.is_none());
 }
 
+/// The audio input was lost before the pass, and the pass records only MIDI: a keyboard
+/// knocked out during it is said, although the audio problem was the last thing on the line.
+#[test]
+fn a_midi_device_lost_during_a_later_pass_is_said() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+    h.run_steps(2);
+    assert!(h.state().ui.status.contains("“Interface” is unavailable"), "{}", h.state().ui.status);
+    h.get_by_label("transport.record").click();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_port_names(names(&["Drum Pad"]));
+    m.rescan();
+    h.run_steps(2);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("“Keys”") && status.contains("disconnected"), "{status:?}");
+}
+
+/// Play after the problem was said is acting on it too: MIDI news shows again.
+#[test]
+fn midi_news_shows_again_after_play() {
+    let (mut h, _, _) = recording_harness();
+    h.state_mut().recorder = Some(soundcraft_playback::record::Recorder::gone_for_test());
+    h.run_steps(2);
+    let audio = h.state().ui.status.clone();
+    h.state_mut().run("transport.play", serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.status, audio, "playing says nothing by itself");
+    let m = h.state_mut().midi_inputs.as_mut().unwrap();
+    m.set_port_names(names(&["Drum Pad"]));
+    m.rescan();
+    h.run_steps(2);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("“Keys”") && status.contains("disconnected"), "{status:?}");
+}
+
 #[test]
 fn a_mixed_pass_whose_audio_cannot_be_recorded_is_refused_with_the_reason() {
     let (mut h, synth, vox) = recording_harness();
