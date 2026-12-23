@@ -617,6 +617,92 @@ fn quantize_to_grid_keeps_the_curve_of_both_parts_of_a_clip_another_one_lands_in
     }
 }
 
+#[test]
+fn quantize_to_grid_with_the_later_clip_first_gives_the_cut_clip_the_rest_of_its_curve() {
+    // The pair from the test above, B selected first: A, cut short by B to [48.5k, 96k), snaps to
+    // 48k and hears what it heard over what is left of it; the curve outside the pair is unchanged.
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start, length) in [(ids[0], 48_500, 72_000), (ids[1], 98_900, 48_000)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = length;
+    }
+    let a_heard: Vec<(i64, f32)> = (0..47_500).step_by(1_500).chain([47_499]).map(|o| (o, value(&e, t, 48_500 + o))).collect();
+    let outside = [(47_999, value(&e, t, 47_999)), (146_900, value(&e, t, 146_900)), (180_000, value(&e, t, 180_000))];
+    let before = points(&e, t);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[1].0, ids[0].0]}));
+    let places: Vec<(i64, i64)> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| (c.1.start, c.1.end())).unwrap_or((-1, -1))).collect();
+    assert_eq!(places, [(48_000, 95_500), (96_000, 144_000)], "both clips snap onto the grid");
+    for (o, h) in &a_heard {
+        assert!(close(value(&e, t, 48_000 + o), *h), "A hears {} at offset {o}, it heard {h}", value(&e, t, 48_000 + o));
+    }
+    for (p, v) in outside {
+        assert!(close(value(&e, t, p), v), "the curve at {p} changed from {v} to {}", value(&e, t, p));
+    }
+    run(&mut e, "edit.undo", json!({}));
+    assert_eq!(points(&e, t), before, "one undo puts the curve back");
+}
+
+#[test]
+fn quantize_to_grid_leaves_the_curve_under_the_part_of_a_split_clip_that_stays() {
+    // A over [14k, 200k) and B over [50.5k, 98.5k), with B selected first. B snaps to 48k and splits
+    // A: A keeps [14k, 48k) and moves to 12k, and the rest of it, [96k, 200k), stays where it is as a
+    // clip of its own, so it keeps hearing the curve it had.
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start, length) in [(ids[0], 14_000, 186_000), (ids[1], 50_500, 48_000)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = length;
+    }
+    let rest: Vec<(i64, f32)> = (98_500..200_000).step_by(1_500).chain([199_999]).map(|p| (p, value(&e, t, p))).collect();
+    let a_heard: Vec<(i64, f32)> = (0..34_000).step_by(1_500).chain([33_999]).map(|o| (o, value(&e, t, 14_000 + o))).collect();
+    let before = points(&e, t);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[1].0, ids[0].0]}));
+    let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+    let places: Vec<(i64, i64)> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| (c.1.start, c.1.end())).unwrap_or((-1, -1))).collect();
+    assert_eq!(places, [(12_000, 46_000), (48_000, 96_000)], "both clips snap onto the grid: {all:?}");
+    assert!(all.iter().any(|c| (c.1, c.2) == (96_000, 200_000)), "the rest of A stays where it was: {all:?}");
+    for (p, v) in &rest {
+        assert!(close(value(&e, t, *p), *v), "the rest of A hears {} at {p}, it heard {v}", value(&e, t, *p));
+    }
+    for (o, h) in &a_heard {
+        assert!(close(value(&e, t, 12_000 + o), *h), "A hears {} at offset {o}, it heard {h}", value(&e, t, 12_000 + o));
+    }
+    run(&mut e, "edit.undo", json!({}));
+    assert_eq!(points(&e, t), before, "one undo puts the curve back");
+}
+
+#[test]
+fn quantize_to_grid_writes_no_curve_for_a_clip_covered_whole() {
+    // A over [102.5k, 102.8k) just before B over [102.9k, 150.9k); both snap to 102k. B covers all
+    // of A's place, before A moves (B first) or after it (A first): nothing of A is left anywhere,
+    // so B hears its own curve from its first sample.
+    for b_first in [true, false] {
+        let what = if b_first { "B selected first" } else { "A selected first" };
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        for (id, start, length) in [(ids[0], 102_500, 300), (ids[1], 102_900, 48_000)] {
+            let c = e.session_mut().find_clip_mut(id).unwrap();
+            c.start = start;
+            c.length = length;
+        }
+        let b_heard: Vec<(i64, f32)> = (0..48_000).step_by(1_500).chain([47_999]).map(|o| (o, value(&e, t, 102_900 + o))).collect();
+        let outside = [(101_999, value(&e, t, 101_999)), (160_000, value(&e, t, 160_000))];
+        let before = points(&e, t);
+        let order = if b_first { [ids[1].0, ids[0].0] } else { [ids[0].0, ids[1].0] };
+        run(&mut e, "clip.quantize_to_grid", json!({"clips": order}));
+        let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+        assert_eq!(all.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [(102_000, 150_000)], "{what}: only B is left, on the grid: {all:?}");
+        for (o, h) in &b_heard {
+            assert!(close(value(&e, t, 102_000 + o), *h), "{what}: B hears {} at offset {o}, it heard {h}", value(&e, t, 102_000 + o));
+        }
+        for (p, v) in outside {
+            assert!(close(value(&e, t, p), v), "{what}: the curve at {p} changed from {v} to {}", value(&e, t, p));
+        }
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}
+
 /// Move to Track Below keeps the clip's time, so it takes the same curve as a move by the mouse: read before any of
 /// it leaves the old track, and pinned on the new one. A locked clip on the new track hears what it did.
 #[test]
