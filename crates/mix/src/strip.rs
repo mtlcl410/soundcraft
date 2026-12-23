@@ -588,15 +588,19 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 /// A param no longer stored gets back the plugin's own value from before its first host value.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
     let mut i = 0;
+    let mut left = false;
     while let Some(&(k, own)) = slot.before.get(i) {
         if ins.params.contains_key(k) {
             i += 1;
         } else {
             slot.plugin.set_param(k, own);
             slot.before.swap_remove(i);
+            left = true;
         }
     }
-    if slot.applied.len() != ins.params.len() {
+    // A param that left can have been replaced by another between two renders (same count):
+    // `applied` follows the map's order, so it starts over then too.
+    if left || slot.applied.len() != ins.params.len() {
         // In place: the capacity covers the plugin's parameters.
         slot.applied.clear();
         slot.applied.resize(ins.params.len(), f32::NAN);
@@ -732,5 +736,100 @@ mod apply_params_tests {
         // Sent once: later blocks leave the plugin alone.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod swapped_param_tests {
+    use super::*;
+    use soundcraft_model::Insert;
+    use std::sync::Mutex;
+
+    struct Rec {
+        inner: Box<dyn Plugin>,
+        sets: Arc<Mutex<Vec<(String, f32)>>>,
+    }
+    impl Plugin for Rec {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.inner.info()
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.inner.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.inner.process(io, frames);
+        }
+        fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.sets.lock().unwrap().push((id.into(), v));
+            self.inner.set_param(id, v)
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.inner.param(id)
+        }
+    }
+
+    /// Played (A's first move reaches the plugin), stopped: Undo A and move B (nothing is rendered
+    /// while stopped with nothing monitored), played again, then Undo B. B must go back to the
+    /// plugin's value.
+    #[test]
+    fn a_key_swapped_for_another_between_two_renders_still_gets_its_value_back() {
+        let id = ["eq", "comp", "compressor", "reverb", "delay", "chorus"]
+            .into_iter()
+            .find(|id| soundcraft_dsp::plugin_info(id).is_some_and(|i| i.params.len() >= 2))
+            .expect("a built-in with two params");
+        let info = soundcraft_dsp::plugin_info(id).unwrap();
+        let (a, b) = (info.params[0].id, info.params[1].id);
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        let plugin = Box::new(Rec { inner: soundcraft_dsp::create(id).unwrap(), sets: Arc::clone(&sets) });
+        let mut slot = PluginSlot::new(id.into(), 2, plugin);
+        let own_b = slot.plugin.param(b).unwrap();
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let mut ins = Insert::new(id);
+        let pa = &info.params[0];
+        let pb = &info.params[1];
+        ins.params.insert(a.into(), pa.clamp(pa.default + (pa.max - pa.min) * 0.3));
+        apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        // Stopped: Undo A, move B. Played again.
+        ins.params.clear();
+        let moved_b = pb.clamp(pb.default + (pb.max - pb.min) * 0.3);
+        assert_ne!(moved_b, own_b);
+        ins.params.insert(b.into(), moved_b);
+        apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        assert_eq!(slot.plugin.param(b), Some(moved_b), "B's move reached the plugin");
+        // Undo B.
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        assert_eq!(slot.plugin.param(b), Some(own_b), "B's Undo reaches the plugin; sets: {:?}", sets.lock().unwrap());
+    }
+
+    /// Same swap, B's new value equal (bitwise) to A's last value: B never reaches the plugin.
+    #[test]
+    fn a_swapped_key_with_the_old_keys_value_is_sent() {
+        let id = ["eq", "comp", "compressor", "reverb", "delay", "chorus"]
+            .into_iter()
+            .find(|id| {
+                soundcraft_dsp::plugin_info(id)
+                    .is_some_and(|i| i.params.iter().filter(|p| p.min <= 0.5 && p.max >= 0.5 && p.default != 0.5).count() >= 2)
+            })
+            .expect("a built-in with two params that take 0.5");
+        let info = soundcraft_dsp::plugin_info(id).unwrap();
+        let ps: Vec<_> = info.params.iter().filter(|p| p.min <= 0.5 && p.max >= 0.5 && p.default != 0.5).collect();
+        let (a, b) = (ps[0].id, ps[1].id);
+        let mut slot = PluginSlot::new(id.into(), 2, soundcraft_dsp::create(id).unwrap());
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let mut ins = Insert::new(id);
+        ins.params.insert(a.into(), 0.5);
+        apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        ins.params.clear();
+        ins.params.insert(b.into(), 0.5);
+        apply_params(&mut slot, &ins, tr, INSTRUMENT_SLOT, 0);
+        assert_eq!(slot.plugin.param(b), Some(0.5), "{id}: B's move reaches the plugin");
     }
 }
