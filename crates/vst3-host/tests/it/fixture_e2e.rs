@@ -755,3 +755,26 @@ fn a_program_change_after_a_host_value_of_its_parameter_wins_at_the_first_sample
     p.process(&mut io, 64);
     assert!((io[0][0] - 15.0).abs() < 1e-5, "the earlier host value (program 2) won: {}", io[0][0]);
 }
+
+/// A Program Change on a listed program parameter stays after the plugin is prepared again or
+/// reactivated, which send every parameter value again.
+#[test]
+fn a_program_change_on_a_listed_parameter_survives_prepare_and_reactivate() {
+    for again in ["prepare", "reactivate"] {
+        use soundcraft_dsp::Plugin as _;
+        let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth Shown Program")).unwrap();
+        p.prepare(48_000.0, 64, 2);
+        p.midi(0, [0xC0, 5, 0]);
+        let mut io = vec![vec![0.0f32; 64]; 2];
+        p.process(&mut io, 64);
+        assert!((io[0][0] - 15.0).abs() < 1e-5, "program 5: {}", io[0][0]);
+        if again == "prepare" {
+            p.prepare(44_100.0, 64, 2);
+        } else {
+            p.reactivate().unwrap();
+        }
+        p.process(&mut io, 64);
+        assert!((io[0][0] - 15.0).abs() < 1e-5, "program after {again}: {}", io[0][0]);
+        assert_eq!(p.param("2000"), Some(5.0), "the parameter reports the program ({again})");
+    }
+}

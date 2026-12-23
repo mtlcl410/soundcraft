@@ -661,6 +661,22 @@ impl Plugin for Vst3Plugin {
                 {
                     let order = self.next_call();
                     self.controls.push((time, id, value, order));
+                    // A listed program parameter now holds this program: sending every value
+                    // again (prepare, reactivate) must not bring the earlier one back.
+                    if let Some(i) = self.ids.iter().position(|&listed| listed == id)
+                        && let Some(plain) = self.plain_from_normalized(i, value)
+                    {
+                        if let Some(v) = self.values.get_mut(i) {
+                            *v = plain;
+                        }
+                        if let Some(w) = self.written.get_mut(i) {
+                            *w = order;
+                        }
+                        // The edit controller learns it before the next save, as for a host value.
+                        if let Some(u) = self.unsynced.get(i) {
+                            u.store(value.to_bits(), Ordering::Relaxed);
+                        }
+                    }
                 }
                 return;
             }
