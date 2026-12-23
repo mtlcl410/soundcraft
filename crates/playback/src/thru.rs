@@ -88,7 +88,8 @@ fn reaches(s: &Session, names: &MidiPorts, at: i64, port: u8, channel: u8, dest:
 
 impl Thru {
     /// Send `e`, arrived from an input, to its destinations: `send(port label, bytes)`. `at` is
-    /// the play position (for mute automation).
+    /// the play position (for mute automation). A release marked as the clips' echo
+    /// ([`LiveMidi::echo`]) only ends the notes and pedals Thru holds from its port and channel.
     pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, e: &LiveMidi, send: &mut dyn FnMut(&str, &[u8])) {
         let (kind, channel) = (e.status & 0xF0, e.status & 0x0F);
         let (data1, data2) = (e.data1 & 0x7F, e.data2 & 0x7F);

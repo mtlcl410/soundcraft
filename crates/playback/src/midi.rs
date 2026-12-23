@@ -47,9 +47,12 @@
 //! plays and records every strike.
 //!
 //! - The echo of thru is dropped before it is played, sent on or recorded.
-//! - The echo of the clips is never thru'd, and is marked ([`LiveMidi::echo`]): the track whose
-//!   MIDI output is that device and channel neither plays nor records it (it is its own
-//!   playback), while another track that takes that input records it as any input.
+//! - The echo of the clips is marked ([`LiveMidi::echo`]): the track whose MIDI output is that
+//!   device and channel neither plays nor records it (it is its own playback), while another
+//!   track that takes that input records it as any input. It is not thru'd, except a release
+//!   (Note-Off, pedal up): the player may have let go right after the clips with the same bytes,
+//!   so it still ends what Thru holds from that port, and a take keeps it when it ends a key or
+//!   pedal the player holds.
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
@@ -241,8 +244,9 @@ impl ThruLink {
 pub(crate) enum SentBy {
     /// MIDI Thru: its echo is dropped altogether.
     Thru,
-    /// The clips: its echo is not thru'd and is not played or recorded on the track whose own
-    /// output it is ([`LiveMidi::echo`]).
+    /// The clips: its echo is not thru'd (a release only ends what Thru holds) and is not played
+    /// or recorded on the track whose own output it is, unless it is a release that ends what
+    /// the player holds ([`LiveMidi::echo`]).
     Clips,
 }
 
