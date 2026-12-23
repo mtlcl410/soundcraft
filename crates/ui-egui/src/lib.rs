@@ -387,6 +387,26 @@ pub struct SoundApp {
     /// The chosen device that went away, looked for until it is back (see
     /// `SoundApp::wait_for_device`).
     awaiting: Option<app::AwaitDevice>,
+    /// An input that went away, or was closed to follow the system default, looked for on its own
+    /// until it opens (see `SoundApp::input_lost`).
+    input_wait: Option<app::InputWait>,
+    /// `ensure_input` is called by the input wait itself, which may open the input it waits for.
+    input_reopening: bool,
+    /// The input the input wait last brought back, when, and the reopens it took: lost again soon
+    /// after, it keeps that backoff (see `SoundApp::input_lost`).
+    input_back_at: Option<(String, web_time::Instant, u32)>,
+    /// Whether the chosen input is listed now (`soundcraft_playback::devices::input_listed`;
+    /// tests put in their own).
+    input_listed: fn(&soundcraft_playback::AudioConfig) -> bool,
+    /// Opens the input on the open output (`Player::open_input`; tests put in their own).
+    open_input: fn(
+        &soundcraft_playback::Player,
+        &soundcraft_playback::AudioConfig,
+    ) -> Result<soundcraft_playback::record::Recorder, soundcraft_playback::record::InputOpenError>,
+    /// Follows the system default where the stream open on it does not (see
+    /// `SoundApp::watch_default`), and when it last did.
+    default_watch: app::DefaultWatch,
+    followed_at: Option<web_time::Instant>,
     /// Which of the chosen audio system and devices is missing now
     /// (`soundcraft_playback::devices::missing_choice`; tests put in their own).
     find_missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,

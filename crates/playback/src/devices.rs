@@ -302,17 +302,114 @@ fn a_missing_choice_is_the_first_chosen_thing_not_there() {
     assert_eq!(first_missing(&split, true, ufx_gone), Some("ASIO Fireface USB".into()), "a chosen input counts too");
 }
 
-/// The named output (or input) device of `host`, else its default device.
-pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<cpal::Device> {
+/// The named output (or input) device of `host`, else its default device (see
+/// [`default_to_open`] for the WASAPI default), and whether that default stream is pinned to the
+/// device that is the default now: its stream is not told when the default moves to another
+/// device (see [`pins_the_default`]).
+pub(crate) fn device(host: &cpal::Host, name: Option<&str>, output: bool) -> Option<(cpal::Device, bool)> {
     if let Some(want) = name {
         let found = if output { host.output_devices().ok() } else { host.input_devices().ok() }
             .and_then(|mut ds| ds.find(|d| device_name(d).as_deref() == Some(want)));
-        if found.is_some() {
-            return found;
+        if let Some(found) = found {
+            return Some((found, false));
         }
         log::warn!("audio device `{want}` is not available; using the default");
     }
-    if output { host.default_output_device() } else { host.default_input_device() }
+    let default = if output { host.default_output_device() } else { host.default_input_device() };
+    let system = host.id().name();
+    let (device, listed) = default_to_open(
+        system,
+        default,
+        // Reading the default configuration activates the audio client; cpal keeps it for the
+        // stream that opens next, so the check opens nothing twice.
+        |d| if output { d.default_output_config().is_ok() } else { d.default_input_config().is_ok() },
+        |d| {
+            let id = d.id().ok()?;
+            let mut listed = if output { host.output_devices().ok() } else { host.input_devices().ok() }?;
+            listed.find(|l| l.id().ok().as_ref() == Some(&id))
+        },
+    )?;
+    Some((device, pins_the_default(system, output, listed)))
+}
+
+/// The system default device to open on audio system `system`: `default`, unless it is a handle
+/// of its own that cannot open (`opens`), in which case the device listed as the current default
+/// (`listed`) opens instead, if there is one; with whether it did.
+///
+/// Only WASAPI's default is such a handle. cpal 0.18 activates it through
+/// `ActivateAudioInterfaceAsync`, which completes on a Windows worker thread, and gives its
+/// stream a default-device listener; a listed device is activated directly on the calling thread
+/// (`IMMDevice::Activate`) and has no listener. After a device a default stream followed went
+/// away, the default handle can fail for the rest of the process with `RPC_E_CHANGED_MODE`
+/// (observed on Windows with a TASCAM Model 12 unplugged); a switch of the default alone (to the
+/// Model 12) also left it failing there. The listed device still opens, so the default is opened
+/// by its identity. Such a stream is not told when the default moves: the app watches the
+/// default's name and reopens on the new one (see [`pins_the_default`]).
+///
+/// Elsewhere the default is the device itself: it is returned unchecked.
+pub(crate) fn default_to_open<D>(
+    system: &str,
+    default: Option<D>,
+    opens: impl FnOnce(&D) -> bool,
+    listed: impl FnOnce(&D) -> Option<D>,
+) -> Option<(D, bool)> {
+    let default = default?;
+    if system != "WASAPI" || opens(&default) {
+        return Some((default, false));
+    }
+    match listed(&default) {
+        Some(d) => {
+            log::warn!("the system default audio device cannot open as the default; opening the device that is the default now");
+            Some((d, true))
+        }
+        None => Some((default, false)),
+    }
+}
+
+/// Whether the system default output (or input), opened on audio system `system` (`listed`:
+/// WASAPI opened the device listed as the default, see [`default_to_open`]), is pinned to the
+/// device that was the default then: its stream is not told when the default moves, so the app
+/// watches the default's name ([`default_names`]) and reopens on the new one. Read in cpal 0.18:
+/// WASAPI's default handle has a default-device listener, a listed device none; Core Audio opens
+/// the default output as its default-output unit, which follows the default, but the default
+/// input as the device that is the default (no listener). ASIO has no system default (cpal takes
+/// the first driver), and ALSA's default is its `default` device, which stays that device; other
+/// systems were not checked and are left as they were.
+pub(crate) fn pins_the_default(system: &str, output: bool, listed: bool) -> bool {
+    match system {
+        "WASAPI" => listed,
+        "CoreAudio" => !output,
+        _ => false,
+    }
+}
+
+/// The audio system `system` (the default one for `None`), if it is available.
+fn host_named(system: Option<&str>) -> Option<cpal::Host> {
+    match system {
+        Some(want) => cpal::available_hosts().into_iter().find(|id| id.name().eq_ignore_ascii_case(want)).and_then(|id| cpal::host_from_id(id).ok()),
+        None => Some(cpal::default_host()),
+    }
+}
+
+/// The names of the system default output and input of audio system `system` (the default one
+/// for `None`), `None` where there is none. It reads the names and opens nothing (on WASAPI, the
+/// default endpoint's property store), and lists no devices, so it can be polled from a
+/// background thread while a stream pinned to the default is open (see [`pins_the_default`]).
+pub fn default_names(system: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(host) = host_named(system) else { return (None, None) };
+    (host.default_output_device().as_ref().and_then(device_name), host.default_input_device().as_ref().and_then(device_name))
+}
+
+/// Whether the input `cfg` chooses is there now: the device of that name, or, with none chosen,
+/// a system default input; its audio system missing lists none. It reads the device list and
+/// opens nothing, so it can run on a thread of its own while a lost input is waited for. On ASIO
+/// it loads drivers as [`missing_choice`] does: call it with no ASIO stream open.
+pub fn input_listed(cfg: &AudioConfig) -> bool {
+    let Some(host) = host_named(cfg.system.as_deref()) else { return false };
+    match cfg.input.as_deref() {
+        Some(want) => host.input_devices().is_ok_and(|mut ds| ds.any(|d| device_name(&d).as_deref() == Some(want))),
+        None => host.default_input_device().is_some(),
+    }
 }
 
 /// Why the device does not run at the chosen buffer size, when it does not. `running` is the
@@ -755,8 +852,39 @@ mod tests {
         assert_eq!(host(&cfg).id(), cpal::default_host().id());
         // No device with this name exists: the default (or none, on a machine without audio).
         let h = cpal::default_host();
-        let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(device_name);
+        let fallback = device(&h, Some("No Such Device 1234"), true).as_ref().and_then(|(d, _)| device_name(d));
         assert_eq!(fallback, h.default_output_device().as_ref().and_then(device_name));
+    }
+
+    #[test]
+    fn a_wasapi_default_that_cannot_open_is_opened_as_the_listed_device() {
+        // On WASAPI the default is a handle of its own; when it cannot open, the device listed
+        // as the current default opens instead, and is said to be pinned to it.
+        assert_eq!(default_to_open("WASAPI", Some("default handle"), |_| false, |_| Some("listed default")), Some(("listed default", true)));
+        // The default handle that opens is kept: it follows a later default switch itself.
+        assert_eq!(default_to_open("WASAPI", Some("default handle"), |_| true, |_| Some("listed default")), Some(("default handle", false)));
+        // Nothing listed under the default: the default handle, whose open then says why.
+        assert_eq!(default_to_open("WASAPI", Some("default handle"), |_| false, |_| None), Some(("default handle", false)));
+        assert_eq!(default_to_open("WASAPI", None::<&str>, |_| false, |_| Some("listed default")), None);
+    }
+
+    #[test]
+    fn a_default_is_only_checked_where_it_is_a_handle_of_its_own() {
+        // Elsewhere the default is the device itself: nothing is opened twice or looked up again.
+        for system in ["CoreAudio", "ALSA", "ASIO", "JACK"] {
+            let checked = std::cell::Cell::new(false);
+            let opened = default_to_open(
+                system,
+                Some("default"),
+                |_| {
+                    checked.set(true);
+                    false
+                },
+                |_| Some("listed"),
+            );
+            assert_eq!(opened, Some(("default", false)), "{system}");
+            assert!(!checked.get(), "{system}");
+        }
     }
 
     #[test]

@@ -11,12 +11,14 @@ mod audio;
 mod commands;
 mod control;
 mod files;
+mod follow;
 mod input;
 mod midi;
 mod playback;
 mod plugins;
 
 pub(crate) use audio::{AwaitDevice, InterfaceWatch, SignalWatch};
+pub(crate) use follow::{DefaultWatch, InputWait};
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -52,6 +54,13 @@ impl SoundApp {
             input_problem: None,
             signal: Default::default(),
             awaiting: None,
+            input_wait: None,
+            input_reopening: false,
+            input_back_at: None,
+            input_listed: soundcraft_playback::devices::input_listed,
+            open_input: Player::open_input,
+            default_watch: Default::default(),
+            followed_at: None,
             find_missing: soundcraft_playback::devices::missing_choice,
             open_devices: SoundApp::open_audio_devices,
             endpoints: None,
@@ -245,6 +254,12 @@ impl SoundApp {
             ctx.request_repaint_after(left);
         }
         self.watch_input();
+        // An input waited for, and a system default that moved, are acted on with the devices.
+        self.watch_input_return();
+        self.watch_default();
+        if self.input_wait.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         self.watch_signal();
         // An input not yet heard is looked at again soon, so its silence is said within a frame of
         // the second that tells it, not at the idle repaint.

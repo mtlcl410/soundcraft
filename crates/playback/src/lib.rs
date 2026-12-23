@@ -229,6 +229,10 @@ pub struct Player {
     pub device_buffer_running: Option<u32>,
     /// True when no audio device could be opened (silent clock).
     pub silent: bool,
+    /// The output opened on the system default, pinned to the device that was the default then:
+    /// its stream is not told when the default moves to another device, so the app watches the
+    /// default (see [`devices::pins_the_default`]).
+    pub pinned_default: bool,
     /// The output stream that runs is not the first one tried, or none runs: a build or start
     /// failed first. On ASIO that failed build took the buffers of an input opened first (see
     /// [`Player::with_input`]).
@@ -303,13 +307,25 @@ impl Player {
         let find = |output| devices::device(&host, if output { cfg.output.as_deref() } else { cfg.input.as_deref() }, output);
         // The rates `stream::open_device` tries: the chosen one, then the session's.
         let rates: Vec<u32> = cfg.sample_rate.into_iter().chain(Some(session.sample_rate.hz())).collect();
-        let set_rate = |d: &cpal::Device| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
+        let set_rate = |(d, _): &(cpal::Device, bool)| host.id().name() == "ASIO" && stream::set_driver_rate(d, &rates);
         let first = input_first_config(cfg, &rates);
-        let open_input = |d: &cpal::Device| {
-            record::Recorder::open_on(&first, Some(d)).inspect_err(|e| log::info!("audio input not opened with the output: {e}")).ok()
+        let open_input = |(d, pinned): &(cpal::Device, bool)| {
+            record::Recorder::open_on(&first, Some(d))
+                .map(|mut r| {
+                    r.pinned_default = *pinned;
+                    r
+                })
+                .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
+                .ok()
         };
-        let (player, input) =
-            devices::open_in_order(host.id().name(), find, devices::device_name, set_rate, open_input, |d| Player::with_device(session, cfg, d));
+        let (player, input) = devices::open_in_order(
+            host.id().name(),
+            find,
+            |(d, _)| devices::device_name(d),
+            set_rate,
+            open_input,
+            |found| Player::with_device(session, cfg, found.map(|(d, pinned)| (d, *pinned))),
+        );
         let input = input.filter(|_| {
             let kept = input_survives_output_open(host.id().name(), player.output_retried);
             if !kept {
@@ -324,7 +340,7 @@ impl Player {
     }
 
     /// [`Player::with_config`] on the output device `found` when the caller already looked it up.
-    fn with_device(session: Arc<Session>, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
+    fn with_device(session: Arc<Session>, cfg: &AudioConfig, found: Option<(&cpal::Device, bool)>) -> Player {
         let p = Player::open(Arc::clone(&session), cfg, found);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
@@ -447,7 +463,7 @@ impl Player {
     /// Open the output device for `session`, trying the requested buffer size before the device default, then build
     /// the shared player state. If no configuration starts or the device cannot open, fall back to a silent clock at
     /// the session rate.
-    fn open(session: Arc<Session>, cfg: &AudioConfig, found: Option<&cpal::Device>) -> Player {
+    fn open(session: Arc<Session>, cfg: &AudioConfig, found: Option<(&cpal::Device, bool)>) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
@@ -465,7 +481,7 @@ impl Player {
             Mutex::new(side)
         };
         match open_device(want, want_ch, cfg, found) {
-            Ok((device, config, format, name, buffer_range)) => {
+            Ok((device, config, format, name, buffer_range, pinned_default)) => {
                 // The chosen buffer size first; if the device refuses it, its default.
                 let mut attempts = vec![config];
                 if config.buffer_size != cpal::BufferSize::Default {
@@ -561,6 +577,7 @@ impl Player {
                             device_buffer_range: buffer_range,
                             device_buffer_running: running,
                             silent: false,
+                            pinned_default,
                             output_retried: config != first,
                         }
                     }
@@ -672,6 +689,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            pinned_default: false,
             output_retried: false,
         }
     }
@@ -698,6 +716,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             silent: true,
+            pinned_default: false,
             output_retried: false,
         }
     }

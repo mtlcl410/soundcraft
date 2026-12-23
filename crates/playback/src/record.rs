@@ -339,6 +339,9 @@ pub struct Recorder {
     pub device_name: String,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The input opened on the system default, pinned to the device that was the default then
+    /// (see [`crate::devices::pins_the_default`]): the app watches the default and reopens it.
+    pub pinned_default: bool,
     /// The take writer, and what each track's take holds so far.
     writer: Option<(std::thread::JoinHandle<(Takes, Vec<usize>)>, Vec<(TrackId, Arc<Mutex<LiveTake>>)>)>,
     /// The callback count last seen, and since when.
@@ -504,11 +507,13 @@ impl Recorder {
     /// (see `devices::open_in_order`).
     #[cfg(not(target_os = "freebsd"))]
     pub(crate) fn open_on(audio: &crate::AudioConfig, found: Option<&cpal::Device>) -> Result<Recorder, String> {
-        let device = match found {
-            Some(d) => d.clone(),
+        let (device, pinned_default) = match found {
+            Some(d) => (d.clone(), false),
             None => crate::devices::device(&crate::devices::host(audio), audio.input.as_deref(), false).ok_or("no audio input device")?,
         };
-        Self::open_on_device(&device, audio, None).map_err(|error| error.message)
+        let mut r = Self::open_on_device(&device, audio, None).map_err(|error| error.message)?;
+        r.pinned_default = pinned_default;
+        Ok(r)
     }
 
     /// Open capture on `device`. `shared_output` is the rate and buffer of the ASIO output already
@@ -569,6 +574,7 @@ impl Recorder {
             device_name: name,
             sample_rate: config.sample_rate,
             channels,
+            pinned_default: false,
             writer: None,
             seen,
             silent_in_take: Vec::new(),
@@ -735,6 +741,7 @@ impl Recorder {
             device_name: device_name.into(),
             sample_rate,
             channels,
+            pinned_default: false,
             writer: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
@@ -751,6 +758,20 @@ impl Recorder {
         if self.shared.armed.load(Ordering::Acquire) {
             self.shared.capture(block, &mut 0);
         }
+    }
+
+    /// Whether the input device went away (its stream reported it unavailable), as opposed to
+    /// a stall, a reset or a bug: it can be reopened once it is listed again. Like
+    /// [`Recorder::reset_requested`] it takes nothing [`Recorder::trouble`] reports.
+    pub fn gone(&self) -> bool {
+        self.shared.fault.load(Ordering::Relaxed) == GONE
+    }
+
+    /// Mark a [`Recorder::detached`] input gone, as its stream's error callback does when the
+    /// device goes away, for tests of the code that watches one.
+    #[doc(hidden)]
+    pub fn lose_for_test(&self) {
+        self.shared.fault.store(GONE, Ordering::Relaxed);
     }
 
     /// Whether the input stream asked to be rebuilt ([`Trouble::Reset`]); unlike
@@ -1089,6 +1110,7 @@ mod tests {
             device_name: "Mic In".into(),
             sample_rate: 48_000,
             channels: 1,
+            pinned_default: false,
             writer: None,
             seen: (0, Instant::now()),
             silent_in_take: Vec::new(),
@@ -1269,15 +1291,19 @@ mod tests {
         shared.guarded(|| ran = true);
         assert!(!ran);
         assert_eq!(r.trouble(), Some(Trouble::Device("the audio input hit an internal error (see the log)".into())));
+        assert!(!r.gone(), "a broken input is not one that went away");
         let gone = Arc::new(Shared::new(CaptureRing::new(64), 2));
         gone.fault.store(GONE, Ordering::Relaxed);
-        assert_eq!(recorder(&gone).trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+        let mut away = recorder(&gone);
+        assert_eq!(away.trouble(), Some(Trouble::Device("“Mic In” is unavailable".into())));
+        assert!(away.gone(), "an input that went away can be reopened once it is back");
         let reset = Arc::new(Shared::new(CaptureRing::new(64), 2));
         assert!(!recorder(&reset).reset_requested());
         reset.fault.store(RESET, Ordering::Relaxed);
         assert!(recorder(&reset).reset_requested());
         assert_eq!(recorder(&reset).trouble(), Some(Trouble::Reset("“Mic In” asked to be reopened".into())));
         assert!(!recorder(&gone).reset_requested(), "a lost device is not a reset");
+        assert!(!recorder(&reset).gone(), "a reset is not a device that went away");
     }
 
     #[test]

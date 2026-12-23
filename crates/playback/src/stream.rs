@@ -184,16 +184,17 @@ fn output_sample_preserves_packed_i24_full_scale() {
 /// rate) if possible, in the best sample format it offers (f32, else 32-, 24-, or 16-bit integers),
 /// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
 /// chosen buffer size when the device allows it. `found` is the output device when the caller
-/// already looked it up (see [`devices::open_in_order`]).
+/// already looked it up (see [`devices::open_in_order`]), and whether it is pinned to the system
+/// default (see [`devices::pins_the_default`]), which the last value returned says.
 pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
-    found: Option<&cpal::Device>,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
+    found: Option<(&cpal::Device, bool)>,
+) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, bool), String> {
     use cpal::traits::DeviceTrait;
-    let device = match found {
-        Some(d) => d.clone(),
+    let (device, pinned) = match found {
+        Some((d, pinned)) => (d.clone(), pinned),
         None => devices::device(&devices::host(cfg), cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
     };
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
@@ -227,7 +228,7 @@ pub(crate) fn open_device(
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name, range))
+    Ok((device, config, format, name, range, pinned))
 }
 
 /// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
