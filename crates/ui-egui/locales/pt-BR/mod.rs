@@ -1383,6 +1383,12 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock." => {
             "{done}, mas o áudio está em silêncio: “{name}” forneceu apenas zeros exatos em {rate} Hz. Verifique a taxa e o clock da interface."
         }
+        "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. {first} Then check the interface's rate and clock." => {
+            "{done}, mas o áudio está em silêncio: “{name}” forneceu apenas zeros exatos em {rate} Hz. {first} Depois verifique a taxa e o clock da interface."
+        }
+        "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone)." => {
+            "Verifique se o microfone não está silenciado e se o SoundCraft tem permissão para usá-lo (Ajustes do Sistema › Privacidade e Segurança › Microfone)."
+        }
         "SoundCraft reopened it." => "O SoundCraft o reabriu.",
         "SoundCraft reopens it in a moment." => "O SoundCraft o reabrirá em instantes.",
         "is available again" => "está disponível novamente",
