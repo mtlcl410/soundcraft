@@ -123,11 +123,25 @@ impl SoundApp {
     pub(crate) fn stop_play_unasked(&mut self) {
         let cuts = self.audition_cuts();
         self.stop_play();
+        self.after_unasked_cut(cuts);
+    }
+
+    /// A transport change that is no transport request sent the player a Play, Stop or Locate
+    /// since it had `cuts`: the notes it cut go dark, as in [`Self::stop_play_unasked`].
+    fn after_unasked_cut(&mut self, cuts: Option<u64>) {
         if self.audition_cuts() != cuts {
             let waiting = std::mem::take(&mut self.engine.transport_requests);
             crate::panels::midi_editor::audition_cancelled(self, &waiting);
             self.engine.transport_requests = waiting;
         }
+    }
+
+    /// Start a pass that waited for its input to be armed, outside the frame's transport requests:
+    /// a Play it sends from stop cuts the auditions like a Stop no request asked for.
+    pub(crate) fn start_armed_pass(&mut self, takes: Vec<soundcraft_engine::io::Take>, at: Samples) {
+        let cuts = self.audition_cuts();
+        self.start_pass(takes, Some(at));
+        self.after_unasked_cut(cuts);
     }
 
     pub(crate) fn stop_play(&mut self) {
@@ -256,7 +270,7 @@ impl SoundApp {
             return;
         };
         match r.retry_arm(&|| player.map_or(still, soundcraft_playback::Player::position)) {
-            Ok(soundcraft_playback::record::Armed::At(at)) => self.start_pass(takes, Some(at)),
+            Ok(soundcraft_playback::record::Armed::At(at)) => self.start_armed_pass(takes, at),
             Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(takes),
             Err(err) => self.ui.status = crate::localized_format!("Cannot record: {err}", err = err),
         }
