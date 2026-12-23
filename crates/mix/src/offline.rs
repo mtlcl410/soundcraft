@@ -218,7 +218,16 @@ pub fn render_clips(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> 
     out
 }
 
-/// Render one track through its inserts (pre-fader) — Commit / Freeze.
+/// Whether `t` is an active MIDI track that plays its clips on the instrument of `track`.
+pub fn plays_instrument_of(t: &soundcraft_model::Track, track: TrackId) -> bool {
+    t.kind == soundcraft_model::TrackKind::Midi
+        && !t.inactive
+        && t.midi_destination.is_some_and(|r| r.track == track && (1..=16).contains(&r.channel))
+}
+
+/// Render one track through its inserts (pre-fader) — Commit / Freeze. An instrument track
+/// renders what its instrument plays: its own clips and those of the MIDI tracks routed to it
+/// (as they are muted, but whatever is soloed).
 pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<Vec<f32>> {
     let mut solo = s.clone();
     // Multichannel tracks render into a main mix of their own format (straight through).
@@ -237,6 +246,8 @@ pub fn render_track_pre_fader(s: &Session, track: TrackId, range: Range) -> Vec<
             t.automation.retain(|l| matches!(l.param, AutoParam::Plugin { .. }));
             t.mixer.sends.iter_mut().for_each(|x| *x = None);
             t.mixer.surround = None;
+        } else if plays_instrument_of(t, track) {
+            t.mixer.solo = false;
         } else {
             t.inactive = true;
         }

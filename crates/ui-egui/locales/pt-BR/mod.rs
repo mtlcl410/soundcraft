@@ -309,6 +309,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Tempo" => "Andamento",
         "Destination has no active instrument" => "O destino não tem um instrumento ativo",
         "MIDI Destination" => "Destino MIDI",
+        "No MIDI destination for {names}: every channel of the instrument is taken." => {
+            "Sem destino MIDI para {names}: todos os canais do instrumento estão ocupados."
+        }
         "MIDI EDITOR" => "EDITOR MIDI",
         "Velocity" => "Velocidade",
         "movie missing from session" => "vídeo ausente da sessão",

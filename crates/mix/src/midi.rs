@@ -48,7 +48,7 @@ impl RoutedMidi {
         if state.stopped
             || source.inactive
             || routed_source_muted(s, source, block.pos)
-            || (block.any_solo && !soloed(s, source) && !source.mixer.solo_safe && !soloed(s, dest))
+            || (block.any_solo && !soloed(s, source) && !source.mixer.solo_safe && !soloed(s, dest) && !dest.mixer.solo_safe)
         {
             self.release(inst, state.live);
             return 0;

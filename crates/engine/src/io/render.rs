@@ -84,7 +84,10 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
         return Ok(None);
     }
-    let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
+    // An instrument also plays the clips of the MIDI tracks routed to it.
+    let plays = tr.kind == TrackKind::Instrument && tr.instrument.is_some();
+    let routed = s.tracks.iter().filter(|o| plays && soundcraft_mix::plays_instrument_of(o, t)).flat_map(|o| o.clips());
+    let end = tr.clips().iter().chain(routed).map(Clip::end).max().unwrap_or(0);
     if end <= 0 {
         return Ok(None);
     }

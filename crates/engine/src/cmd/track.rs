@@ -5,7 +5,9 @@ use super::{
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
+use soundcraft_model::{
+    ChannelFormat, ClipContent, Group, GroupId, MidiDestination, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind,
+};
 
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
@@ -415,12 +417,20 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let s = e.session_mut();
-    let mut out = Vec::new();
+    let (mut out, mut unrouted) = (Vec::new(), Vec::new());
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
         nt.id = soundcraft_model::TrackId(s.alloc());
         nt.name = s.unique_track_name(&format!("{}.dup", nt.name));
+        // Two MIDI tracks never share an instrument's channel: the copy plays the same
+        // instrument on the next free channel, or nothing when all 16 are taken.
+        if let Some(route) = nt.midi_destination {
+            nt.midi_destination = next_free_channel(s, route);
+            if nt.midi_destination.is_none() {
+                unrouted.push(nt.id);
+            }
+        }
         if !pl {
             for p in &mut nt.playlists {
                 p.clips.clear();
@@ -445,7 +455,15 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
     s.edit.selected_tracks = out.clone();
-    Ok(json!({"tracks": out}))
+    Ok(json!({"tracks": out, "unrouted": unrouted}))
+}
+
+/// The first channel of `route`'s instrument after `route.channel` (16 goes on at 1) that no
+/// MIDI track plays on.
+fn next_free_channel(s: &Session, route: MidiDestination) -> Option<MidiDestination> {
+    (1..16u8)
+        .map(|step| MidiDestination { track: route.track, channel: (route.channel.saturating_sub(1) + step) % 16 + 1 })
+        .find(|free| !s.tracks.iter().any(|t| t.kind == TrackKind::Midi && t.midi_destination == Some(*free)))
 }
 
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {

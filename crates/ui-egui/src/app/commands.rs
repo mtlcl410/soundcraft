@@ -34,6 +34,20 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                if id == "track.duplicate" {
+                    let names: Vec<String> = v["unrouted"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| self.engine.session().track(soundcraft_model::TrackId(t.as_u64()?)).map(|t| t.name.clone()))
+                        .collect();
+                    if !names.is_empty() {
+                        self.ui.status = crate::localized_format!(
+                            "No MIDI destination for {names}: every channel of the instrument is taken.",
+                            names = names.join(", ")
+                        );
+                    }
+                }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
