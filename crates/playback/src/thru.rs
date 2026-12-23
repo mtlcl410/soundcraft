@@ -97,6 +97,15 @@ impl Thru {
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
             return;
         }
+        if e.echo {
+            // An echo of the clips comes here only as a release (`MidiFeed::receive`): it may be
+            // the player's own, so it lifts the pedals this port and channel put down, and goes
+            // nowhere else.
+            if kind == 0xB0 && data1 == 64 && data2 < 64 {
+                self.lift_where(|p| p.port == e.port && p.channel == channel, send);
+            }
+            return;
+        }
         let mut targets = std::mem::take(&mut self.targets);
         destinations(s, names, at, e.port, channel, &mut targets);
         for (dest, out) in &targets {

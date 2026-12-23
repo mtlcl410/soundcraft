@@ -3,7 +3,7 @@
 use super::{Clip, Engine, Range, Samples, Session, TrackId, TrackKind};
 use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
 use soundcraft_model::{ClipId, MidiInput, MidiOutput, Route};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A MIDI message played during a record pass, at its timeline position; or, with the status
 /// [`MidiTakeEvent::LOST`], the point where the input queues dropped events; or, with
@@ -128,6 +128,8 @@ fn recorded_sequence(s: &Session, from: &TakeSource<'_>, range: Range, pass: Mid
     // samples apart may share a tick, and a press in the last samples of the range starts its
     // note a tick earlier so that it plays.
     let mut down: HashMap<(u8, u8, u8), (i64, u8, u32, Samples)> = HashMap::new();
+    // The sustain pedals recorded down and not yet up, by device and channel.
+    let mut pedals: HashSet<(u8, u8)> = HashSet::new();
     let close = |seq: &mut Sequence,
                  (_, channel, pitch): (u8, u8, u8),
                  (start, velocity, since, pressed): (i64, u8, u32, Samples),
@@ -170,11 +172,24 @@ fn recorded_sequence(s: &Session, from: &TakeSource<'_>, range: Range, pass: Mid
         }
         // Loss and wrap markers belong to the pass regardless of channel or filter. The track's
         // own echo is left out before and in the range alike: kept before it, an echoed press
-        // would hold a note whose echoed release is then left out.
+        // would hold a note whose echoed release is then left out. A release marked as an echo
+        // that ends a key or pedal the player holds is the player's own: the clips' release and
+        // theirs have the same bytes, and the clips' echoes never get into `down` or `pedals`.
         let channel = e.status & 0x0F;
         let device = devices.get(usize::from(e.device)).map(String::as_str);
+        let own_release = || {
+            let (d1, d2) = (e.data1 & 0x7F, e.data2 & 0x7F);
+            match e.status & 0xF0 {
+                0x80 => down.contains_key(&(e.device, channel, d1)),
+                0x90 => d2 == 0 && down.contains_key(&(e.device, channel, d1)),
+                0xB0 => d1 == 64 && d2 < 64 && pedals.contains(&(e.device, channel)),
+                _ => false,
+            }
+        };
         if e.status != MidiTakeEvent::LOST
-            && (filter[usize::from(e.status >> 4)] || !input.accepts(device, channel) || (e.echo && soundcraft_mix::own_echo(own, device, channel)))
+            && (filter[usize::from(e.status >> 4)]
+                || !input.accepts(device, channel)
+                || (e.echo && soundcraft_mix::own_echo(own, device, channel) && !own_release()))
         {
             continue;
         }
@@ -217,7 +232,16 @@ fn recorded_sequence(s: &Session, from: &TakeSource<'_>, range: Range, pass: Mid
                 }
             }
             0xA0 => seq.ctrls.push(ctrl(CtrlKind::PolyPressure(d1), i32::from(d2))),
-            0xB0 => seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2))),
+            0xB0 => {
+                if d1 == 64 {
+                    if d2 >= 64 {
+                        pedals.insert((e.device, channel));
+                    } else {
+                        pedals.remove(&(e.device, channel));
+                    }
+                }
+                seq.ctrls.push(ctrl(CtrlKind::Cc(d1), i32::from(d2)));
+            }
             0xC0 => seq.ctrls.push(ctrl(CtrlKind::Program, i32::from(d1))),
             0xD0 => seq.ctrls.push(ctrl(CtrlKind::ChannelPressure, i32::from(d1))),
             0xE0 => seq.ctrls.push(ctrl(CtrlKind::PitchBend, (i32::from(d2) << 7 | i32::from(d1)) - 8192)),
@@ -1012,5 +1036,47 @@ mod tests {
         let take = add_midi_recording(&mut e, range, &events, &[], false);
         assert_eq!((take.clips.len(), take.gaps), (1, 1), "the cut is reported");
         assert_eq!(notes_of(&sequence(&e, t, range)).iter().map(|n| n.1).collect::<Vec<_>>(), [60]);
+    }
+
+    /// The track plays its clips to a keyboard with sounds of its own and records from it. A key let
+    /// go just after the clips' own Note-Off for it is marked as an echo. It still ends the note.
+    #[test]
+    fn a_release_marked_as_an_echo_ends_the_note_that_was_played() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:1:Keys"})).unwrap();
+        let range = Range::new(0, 96_000);
+        let events = [ev(12_000, 0, 0x90, 60, 100), MidiTakeEvent { echo: true, ..ev(24_000, 0, 0x80, 60, 0) }];
+        add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+        let notes: Vec<_> = sequence(&e, keys, range).notes.iter().map(|n| (n.start, n.length)).collect();
+        assert_eq!(notes, [(480, 480)]);
+    }
+
+    /// The track's own playback comes back across the punch-in: none of it is recorded.
+    #[test]
+    fn a_note_marked_as_an_echo_across_the_punch_in_is_not_recorded() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:1:Keys"})).unwrap();
+        let echo = |at, status, data2| MidiTakeEvent { echo: true, ..ev(at, 0, status, 60, data2) };
+        let range = Range::new(12_000, 48_000);
+        add_midi_recording(&mut e, range, &[echo(6_000, 0x90, 100), echo(18_000, 0x80, 0)], &["Keys".to_string()], false);
+        let notes: Vec<_> = e.session().track(keys).unwrap().clips().iter().map(|c| sequence(&e, keys, c.range()).notes).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The same for the sustain pedal: the player's pedal up, marked as the clips' echo, still
+    /// lifts the pedal they put down, and the clips' own pedal down and up stay out.
+    #[test]
+    fn a_pedal_up_marked_as_an_echo_lifts_the_pedal_that_was_played() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:1:Keys"})).unwrap();
+        let echo = |at, data2| MidiTakeEvent { echo: true, ..ev(at, 0, 0xB0, 64, data2) };
+        let range = Range::new(0, 96_000);
+        let events = [echo(6_000, 127), echo(9_000, 0), ev(12_000, 0, 0xB0, 64, 127), echo(24_000, 0), echo(30_000, 0)];
+        add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+        let pedal: Vec<_> = sequence(&e, keys, range).ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(pedal, [(480, 127), (960, 0)]);
     }
 }

@@ -448,9 +448,12 @@ impl MidiFeed {
                 self.port_lost_at(port, now);
                 *owed |= midi_port_bit(port);
             }
-            // An echo of the clips is never thru'd: the device already got it, and sending it on
-            // could make it loop.
-            if !clip_echo && self.thru.attached.load(Ordering::Acquire) {
+            // An echo of the clips is not thru'd: the device already got it, and sending it on
+            // could make it loop. A release is queued all the same: the player may have let go
+            // of a key or the pedal right after the clips' own release, with the same bytes, and
+            // `Thru::route` lets it end only what Thru holds from this port.
+            let release = matches!((status & 0xF0, data(1), data(2)), (0x80, _, _) | (0x90, _, 0) | (0xB0, 64, 0..=63));
+            if (!clip_echo || release) && self.thru.attached.load(Ordering::Acquire) {
                 if self.thru.events.push(now, e) {
                     thru = true;
                 } else {
@@ -1790,5 +1793,37 @@ mod tests {
         f.take_recorded(&mut out);
         f.take_recorded(&mut out);
         assert_eq!(out, [RecordedMidi { at: 48_000, port: 2, status: 0x91, data1: 64, data2: 90, echo: false }]);
+    }
+
+    /// The clips play a keyboard with sounds of its own ("Keys"), and the player plays another synth
+    /// from it through MIDI Thru. A key or the pedal let go just after the clips' own Note-Off or
+    /// pedal up on "Keys" has the same bytes and counts as their echo. It still ends what Thru holds.
+    #[test]
+    fn a_release_taken_for_the_clips_echo_still_ends_what_thru_holds() {
+        use soundcraft_model::{ChannelFormat, MidiOutput, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+        s.track_mut(t).unwrap().mixer.record_arm = true;
+        MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "Synth", channel: 4 }));
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.receive(keys, &[0x90, 60, 100]);
+        feed.receive(keys, &[0xB0, 64, 127]);
+        // A second later the clips end their own note and pedal on "Keys", and 10 ms after that the
+        // player lets go of theirs.
+        feed.set_clock(2_000_000);
+        feed.sent("Keys", &[0x80, 60, 0], SentBy::Clips);
+        feed.sent("Keys", &[0xB0, 64, 0], SentBy::Clips);
+        feed.set_clock(2_010_000);
+        feed.receive(keys, &[0x80, 60, 0]);
+        feed.receive(keys, &[0xB0, 64, 0]);
+        let (mut thru, mut wire) = (crate::thru::Thru::default(), Vec::new());
+        while let Some((_, e)) = feed.next_thru() {
+            thru.route(&s, feed.ports(), 0, &e, &mut |_, m| wire.push(m.to_vec()));
+        }
+        assert_eq!(wire, [vec![0x94, 60, 100], vec![0xB4, 64, 127], vec![0x84, 60, 0], vec![0xB4, 64, 0]]);
+        assert!(!thru.holds(), "nothing hangs on the synth");
     }
 }
