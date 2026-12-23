@@ -450,7 +450,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         if follow && let Some(lanes) = from.get(i) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
                 if s.track(*t).is_some_and(|tr| super::not_automatable(tr, &l.param).is_some()) {
-                    skipped_lanes += 1;
+                    // Left out only when the copied range has a point of it; a curve alone holds just the edge values.
+                    if cb.automation.get(i).is_some_and(|copied| copied.iter().any(|c| c.param == l.param && !c.points.is_empty())) {
+                        skipped_lanes += 1;
+                    }
                     continue;
                 }
                 if !curve {

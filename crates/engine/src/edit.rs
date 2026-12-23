@@ -1370,19 +1370,27 @@ fn move_clips_with(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tra
     let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
     left.dedup();
     // What the other track can't take stays on this one; on its own track a clip keeps every curve.
-    let mut left_out = LeftOut::new();
+    let mut kept = LeftOut::new();
+    // Only a lane with a point under a moved clip counts as left out: the clips had nothing of the others.
+    let mut left_out = 0;
     for t in left {
         let to = lands(dest, t);
         let stay = if to != t { refused_lanes(s, (t, to)) } else { HashSet::new() };
-        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect(), &HashSet::new(), &stay);
-        left_out.extend(stay.into_iter().map(|param| (t, param)));
+        let spans: Vec<(Samples, Samples)> = curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect();
+        let under = |param: &AutoParam| {
+            let points = s.track(t).and_then(|tr| tr.lane(param)).map(|l| l.points.as_slice()).unwrap_or_default();
+            points.iter().any(|p| spans.iter().any(|(start, end)| p.at >= *start && p.at < *end))
+        };
+        left_out += stay.iter().filter(|param| under(param)).count();
+        flatten_spans(s, t, spans, &HashSet::new(), &stay);
+        kept.extend(stay.into_iter().map(|param| (t, param)));
     }
     for (t, start, end, lanes) in &curves {
-        for (param, curve) in lanes.iter().filter(|(param, _)| !left_out.contains(&(*t, param.clone()))) {
+        for (param, curve) in lanes.iter().filter(|(param, _)| !kept.contains(&(*t, param.clone()))) {
             write_curve_unlocked(s, lands(dest, *t), param, start.saturating_add(delta), end.saturating_sub(*start), curve, &HashSet::new());
         }
     }
-    (n, left_out.len())
+    (n, left_out)
 }
 
 /// The movable clips of `ids` (see [`first_movable`]), each with the track its copy goes to.
