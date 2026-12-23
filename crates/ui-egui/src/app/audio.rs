@@ -3242,10 +3242,12 @@ mod signal_tests {
 
     const DEV: &str = "ASIO4ALL v2";
 
-    /// An app on ASIO, as `DEV` is.
+    /// An app on ASIO, as `DEV` is, with the driver listed and no endpoint list to watch.
     fn app() -> super::SoundApp {
         let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
         app.ui.audio.system = Some("ASIO".into());
+        app.find_missing = |_| None;
+        app.watch_endpoints = || None;
         app
     }
 
@@ -3335,6 +3337,9 @@ mod signal_tests {
     #[test]
     fn an_input_of_exact_zeros_is_said_until_its_signal_comes() {
         let mut app = app();
+        // The Model 12 is known to be behind the driver, so the rate, not a missing interface, is
+        // the likely cause (see `input_silent`).
+        app.ui.audio_interface = Some(crate::AudioInterface { device: DEV.into(), interfaces: vec!["Model 12".into()] });
         let session = app.engine.session().sample_rate.hz();
         let dead = if session == 44_100 { 48_000 } else { 44_100 };
         app.recorder = Some(zeros(dead, 0.9));
