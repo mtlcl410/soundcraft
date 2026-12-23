@@ -106,6 +106,7 @@ where
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
+    let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
@@ -158,7 +159,9 @@ where
             // route (with no stream-clock time where that used the former device's latency, see
             // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
             // losing the stream.
-            gone.note_stream_error(&e);
+            if gone.note_stream_error(&e) {
+                xruns.note_xrun();
+            }
             if devices::stream_lost(&e) {
                 lost.output_latency.lose();
             }
@@ -175,13 +178,14 @@ where
 /// rate) if possible, in the best sample format it offers (f32, else 32- or 16-bit integers),
 /// with as many channels as it offers up to `want_ch` (at least stereo when available), and the
 /// chosen buffer size when the device allows it. `found` is the output device when the caller
-/// already looked it up (see [`devices::open_in_order`]).
+/// already looked it up (see [`devices::open_in_order`]). The audio system's name (cpal's) comes
+/// with it, from the host the device was found on, which does not depend on the device's own id.
 pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
     found: Option<&cpal::Device>,
-) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>), String> {
+) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
     use cpal::traits::DeviceTrait;
     let device = match found {
         Some(d) => d.clone(),
@@ -194,7 +198,7 @@ pub(crate) fn open_device(
     let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
     let (config, format, range) = match pick_output_config(&configs, &rates, want_ch) {
         Some((mut c, buffers, format)) => {
-            c.buffer_size = devices::buffer_size(cfg.buffer_size, &buffers);
+            c.buffer_size = devices::buffer_size(devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate), &buffers);
             (c, format, devices::buffer_range(&buffers))
         }
         None => {
@@ -214,11 +218,12 @@ pub(crate) fn open_device(
                     .ok_or_else(|| format!("unsupported device sample format {format:?}"))?
             };
             let mut stream_config = c.config();
-            stream_config.buffer_size = devices::buffer_size(cfg.buffer_size, c.buffer_size());
+            let want = devices::runnable_buffer(&device, cfg.buffer_size, c.sample_rate());
+            stream_config.buffer_size = devices::buffer_size(want, c.buffer_size());
             (stream_config, c.sample_format(), devices::buffer_range(c.buffer_size()))
         }
     };
-    Ok((device, config, format, name, range))
+    Ok((device, config, format, name, range, host.id().name()))
 }
 
 /// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
