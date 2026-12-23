@@ -110,7 +110,9 @@ note that device is holding, so nothing is left sounding. Press the keys again t
 same happens when a device is unplugged with keys down. Whenever a device in use is unplugged,
 the status line names it and says the notes held on it were released; when it is plugged in
 again, the status line says it is connected again. Switching a device off in Setup › Playback
-Engine says nothing.
+Engine says nothing. While the status line still shows a problem with the audio device (a
+recording that stopped, a device to reconnect), that line stays and the MIDI news goes only to
+the log, so unplugging an interface with MIDI ports doesn't hide what to do about its audio.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
