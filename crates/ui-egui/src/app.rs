@@ -205,13 +205,13 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. } | Gesture::Pan { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
+            // Keep an automation pass merged while it writes, and a learned knob's step while it
+            // turns. A pass that has written nothing doesn't keep separate drags together.
             if !self.wants_keyboard
                 && self.touched.is_empty()
                 && self.touched_sends.is_empty()
                 && self.touched_pans.is_empty()
-                && (self.midi_moves.is_empty() || self.engine.merge_key() != Some(midi_learn::GESTURE_KEY))
-                && self.engine.merge_key() != Some("automation_pass")
+                && (self.midi_moves.is_empty() || !matches!(self.engine.merge_key(), Some(midi_learn::GESTURE_KEY | "automation_pass")))
             {
                 self.engine.end_merge();
             }

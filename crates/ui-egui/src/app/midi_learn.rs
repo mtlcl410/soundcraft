@@ -265,13 +265,16 @@ impl SoundApp {
                 }
                 continue;
             }
-            // While the pointer drags a mixer control, join that gesture's undo step.
+            // While the pointer drags a control (a mixer control or a plug-in parameter slider),
+            // join that gesture's undo step.
             let key = self
                 .engine
                 .merge_key()
                 .filter(|key| {
                     self.pointer_down
-                        && key.split_once(':').is_some_and(|(kind, _)| matches!(kind, "fader" | "pan" | "span" | "trim" | "send" | "send-pan"))
+                        && key.split_once(':').is_some_and(|(kind, _)| {
+                            matches!(kind, "fader" | "pan" | "span" | "trim" | "send" | "send-pan" | "param" | "instrument_param")
+                        })
                 })
                 .unwrap_or(GESTURE_KEY)
                 .to_owned();
@@ -951,5 +954,67 @@ mod tests {
         frame(&mut app, 10);
         assert_eq!(last(&app), Some(pan(110)), "Stop writes the pan's final value");
         assert!(app.touched_pans.is_empty());
+    }
+
+    /// Two faders dragged one after the other while an untouched track is in Touch.
+    #[test]
+    fn separate_mouse_drags_during_playback_stay_separate_undo_steps() {
+        let (mut app, _feed, kick, _port) = controller();
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        let lead = app.engine.session().track_by_name("Lead").unwrap().id;
+        app.run("mix.automation_mode", json!({"tracks":[kick],"mode":"touch"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SoundApp| {
+            app.advance_test_clock(std::time::Duration::from_millis(30));
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        };
+        frame(&mut app);
+        assert!(app.is_playing());
+        let before = app.engine.undo_history().len();
+        for track in [keys, lead] {
+            // What the Mix window's fader does while it is dragged.
+            app.pointer_down = true;
+            for db in [-20.0, -21.0, -22.0] {
+                app.gesture = Some(crate::Gesture::Fader { track, start_db: 0.0 });
+                app.engine.execute_merged("mix.volume", &json!({"track": track.0, "db": db}), &format!("fader:{}", track.0)).unwrap();
+                frame(&mut app);
+            }
+            // Released.
+            app.pointer_down = false;
+            for _ in 0..5 {
+                frame(&mut app);
+            }
+        }
+        assert!(app.touched.is_empty(), "the pass wrote nothing");
+        assert_eq!(app.engine.undo_history().len(), before + 2, "each drag is its own undo step");
+        assert!(app.engine.undo());
+        assert_eq!(app.engine.session().track(keys).unwrap().mixer.volume_db, -22.0, "the first drag stays");
+    }
+
+    /// A learned fader knob turned while the mouse drags a plug-in parameter's slider.
+    #[test]
+    fn midi_learn_knob_and_overlapping_plugin_slider_drag_preserve_undo() {
+        let (mut app, feed, id, port) = controller();
+        app.run("mix.insert", json!({"track":id,"slot":0,"plugin":"gain"})).unwrap();
+        let before = app.engine.undo_history().len();
+        let ctx = egui::Context::default();
+        for v in 10..30u8 {
+            feed.receive(port, &[0xb0, 71, v]);
+            app.advance_test_clock(std::time::Duration::from_millis(16));
+            app.pointer_down = true;
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+            app.pointer_down = true;
+            // What the plug-in window's slider sends while it is dragged (panels/plugins.rs).
+            app.engine
+                .execute_merged(
+                    "mix.insert_param",
+                    &json!({"track": id.0, "slot": 0, "param": "gain", "value": -f32::from(v) / 10.0}),
+                    &format!("param:{}:0:gain", id.0),
+                )
+                .unwrap();
+        }
+        let steps = app.engine.undo_history().len() - before;
+        assert!((1..=2).contains(&steps), "{steps} undo steps");
     }
 }
