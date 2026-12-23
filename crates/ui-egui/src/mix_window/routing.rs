@@ -1,5 +1,5 @@
 use super::plugin_menu::{MenuSearch, styled_menu_row};
-use super::{Route, SoundApp, Track, TrackId, Ui, json};
+use super::{Route, SoundApp, Track, TrackId, TrackKind, Ui, json};
 use std::collections::HashSet;
 
 pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
@@ -116,6 +116,12 @@ pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Opt
     picked
 }
 
+/// Whether `id`'s output can be routed into a track: a Master fader or a VCA has no output
+/// `track.route_to_track` takes, so its Output menu offers no Track entries.
+fn output_routes_to_tracks(app: &SoundApp, id: TrackId) -> bool {
+    app.engine.session().track(id).is_some_and(|t| !matches!(t.kind, TrackKind::Master | TrackKind::Vca))
+}
+
 /// The tracks `source` can be routed into through a bus, with their names, in track order.
 fn track_destinations(s: &soundcraft_model::Session, source: TrackId) -> Vec<(TrackId, String)> {
     soundcraft_engine::cmd::route_to_track_destinations(s, source).into_iter().filter_map(|d| s.track(d).map(|t| (d, t.name.clone()))).collect()
@@ -189,7 +195,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         let visible: Vec<(&String, &String, bool)> =
             fixed.chain(busses.iter().map(|b| (b, b, used_busses.contains(b)))).filter(|(l, ..)| search.matches(l)).collect();
         // The tracks the output can go into through a bus, found by name like the rest.
-        let tracks: Vec<(TrackId, String)> = if input {
+        let tracks: Vec<(TrackId, String)> = if input || !output_routes_to_tracks(app, id) {
             Vec::new()
         } else {
             track_destinations(app.engine.session(), id).into_iter().filter(|(_, name)| search.matches(name)).collect()
@@ -251,7 +257,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         ui.close();
         return;
     }
-    if !input && let Some(destination) = track_submenu(app, ui, id) {
+    if !input
+        && output_routes_to_tracks(app, id)
+        && let Some(destination) = track_submenu(app, ui, id)
+    {
         let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
         ui.close();
     }
