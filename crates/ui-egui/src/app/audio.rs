@@ -660,6 +660,10 @@ impl SoundApp {
             )
             .to_string(),
         };
+        let then = match microphone_advice(here.system.as_deref()) {
+            Some(first) => format!("{first} {then}"),
+            None => then,
+        };
         let status = if recording {
             crate::localized_format!("Recording: {what}. {then}", what = what, then = then)
         } else {
@@ -673,12 +677,21 @@ impl SoundApp {
     /// input `name` delivered only exact zeros at `rate` since it opened.
     pub(super) fn say_silent_take(&mut self, name: &str, rate: u32) {
         log::warn!("recording: the audio take is silent: “{name}” delivered only exact zeros at {rate} Hz");
-        self.ui.status = crate::localized_format!(
-            "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.",
-            done = self.ui.status,
-            name = name,
-            rate = rate
-        );
+        self.ui.status = match microphone_advice(self.ui.audio.system.as_deref()) {
+            Some(first) => crate::localized_format!(
+                "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. {first} Then check the interface's rate and clock.",
+                done = self.ui.status,
+                name = name,
+                rate = rate,
+                first = first
+            ),
+            None => crate::localized_format!(
+                "{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.",
+                done = self.ui.status,
+                name = name,
+                rate = rate
+            ),
+        };
         self.signal.take_note = Some(self.ui.status.clone());
     }
 
@@ -688,6 +701,18 @@ impl SoundApp {
         let r = self.recorder.as_ref()?;
         (r.signal() == soundcraft_playback::record::InputSignal::Silent).then(|| (r.device_name.clone(), r.sample_rate))
     }
+}
+
+/// What to check first when an input of the audio `system` (cpal's host name; `None`: the
+/// platform's default) delivers only exact zeros, if the rate and clock are not the likely cause.
+/// On macOS that is a muted microphone or a refused microphone permission, where Core Audio
+/// delivers silence; an ASIO or WASAPI device is left to the rate and clock advice.
+fn microphone_advice(system: Option<&str>) -> Option<&'static str> {
+    system.map_or(cfg!(target_os = "macos"), |s| s == "CoreAudio").then(|| {
+        crate::localization::text(
+            "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).",
+        )
+    })
 }
 
 /// The inputs (device channels) that recorded only exact zeros into what the take keeps: those
@@ -1496,8 +1521,11 @@ mod signal_tests {
 
     const DEV: &str = "ASIO4ALL v2";
 
+    /// An app on ASIO, as `DEV` is.
     fn app() -> super::SoundApp {
-        super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default())
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.system = Some("ASIO".into());
+        app
     }
 
     /// A stream-less input at `rate` that delivered `seconds` of exact zeros on 12 channels.
@@ -1594,6 +1622,31 @@ mod signal_tests {
         app.recorder = Some(r);
         app.watch_signal();
         assert_eq!(app.ui.status, "");
+    }
+
+    /// On Core Audio exact zeros are most often a muted microphone or a refused microphone
+    /// permission: the advice names those first, then the rate. ASIO and WASAPI keep the rate and
+    /// clock advice alone.
+    #[test]
+    fn silence_on_core_audio_names_the_microphone_first() {
+        const MIC: &str = "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).";
+        for (system, names) in [("CoreAudio", true), ("ASIO", false), ("WASAPI", false)] {
+            let mut app = app();
+            app.ui.audio.system = Some(system.into());
+            app.recorder = Some(zeros(48_000, 1.0));
+            app.watch_signal();
+            let opened = app.ui.status.clone();
+            app.ui.status = "Recorded 1 clip(s)".into();
+            app.say_silent_take(DEV, 48_000);
+            let take = app.ui.status.clone();
+            if let Some(p) = app.player.take() {
+                p.stop();
+            }
+            assert!(opened.contains("delivers only silence"), "{system}: {opened}");
+            assert_eq!(opened.contains(&format!("zero). {MIC} The interface may be running")), names, "{system}: {opened}");
+            assert_eq!(take.contains(&format!("{MIC} Then check the interface's rate and clock.")), names, "{system}: {take}");
+            assert_eq!(take.ends_with("zeros at 48000 Hz. Check the interface's rate and clock."), !names, "{system}: {take}");
+        }
     }
 
     /// "…but the audio is silent…" tells about the take just recorded from a silent input: once
