@@ -1436,6 +1436,8 @@ automation	trim	微调
 	The interface may be running at another rate or clock: check its rate and clock source, or choose another rate in Setup › Playback Engine.	音频接口可能以其他采样率或时钟运行：请检查它的采样率和时钟源，或在“设置 › 播放引擎”中选择其他采样率。
 	Recording: {what}. {then}	正在录音：{what}。{then}
 	{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. Check the interface's rate and clock.	{done}，但音频是静音：“{name}”在 {rate} Hz 下只传来恰好为零的采样。请检查音频接口的采样率和时钟。
+	Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).	请确认麦克风没有静音，并已在“系统设置”中允许 SoundCraft 使用麦克风。
+	{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. {first} Then check the interface's rate and clock.	{done}，但音频是静音：“{name}”在 {rate} Hz 下只传来恰好为零的采样。{first}然后请检查音频接口的采样率和时钟。
 	Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	{done}, but {inputs} recorded only silence (every sample exactly zero). Check the cable or the interface.	{done}，但 {inputs} 只录到了静音（每个采样都恰好为零）。请检查线缆或音频接口。
