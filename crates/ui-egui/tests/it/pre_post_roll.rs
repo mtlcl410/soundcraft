@@ -502,3 +502,34 @@ fn arrow_keys_with_a_modifier_leave_a_focused_flag_alone() {
     h.run_steps(2);
     assert_eq!(roll(&h), (2 * SEC, 2 * SEC + SEC / 2));
 }
+
+/// Key repeat can bring two presses in one frame: both move a focused flag.
+#[test]
+fn two_presses_in_one_frame_move_a_focused_flag_two_steps() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 0.5}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Post-roll flag").focus();
+    h.run_steps(2);
+    let k = |pressed, repeat| Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([k(true, false), k(true, true)]);
+    h.step();
+    h.input_mut().events.push(k(false, false));
+    h.run_steps(2);
+    assert_eq!(roll(&h), (2 * SEC, 3 * SEC));
+}
+
+/// A focused flag just out of view keeps the focus but takes no press over the header column.
+#[test]
+fn a_focused_flag_out_of_view_takes_no_press_beside_the_timeline() {
+    let mut h = harness("min_secs");
+    h.get_by_label("Pre-roll flag").focus();
+    h.run_steps(2);
+    // The pre-roll flag is at 2 s; scrolled so it sits 3 points left of the timeline.
+    h.state_mut().run("view.scroll", json!({"to": 2 * SEC + 3 * 400})).unwrap();
+    h.run_steps(3);
+    let tl0 = h.state().edit_layout.timeline[0];
+    let y = h.get_by_label("Pre-roll flag").rect().center().y;
+    drag(&mut h, Pos2::new(tl0 - 6.0, y), Pos2::new(tl0 + 100.0, y), Modifiers::NONE);
+    assert_eq!(roll(&h).0, 2 * SEC, "a press over the header column does not grab the flag");
+}
