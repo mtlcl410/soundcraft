@@ -355,6 +355,9 @@ pub struct SoundApp {
     /// the driver answering that open (see `follows_own_open`).
     opened_at: Option<web_time::Instant>,
     reset_since_open: bool,
+    /// A device reset stopped a recording: the status line keeps saying so through the automatic
+    /// reopens that follow (see `SoundApp::reopen_after_reset`), until the user opens the devices.
+    reset_stopped_take: bool,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
