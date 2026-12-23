@@ -56,6 +56,11 @@ impl SoundApp {
     fn explain_locked_separate(&mut self, result: &Value) {
         let count = result["skipped_locked"].as_u64().unwrap_or(0);
         if count == 0 {
+            // A later Separate that left nothing whole takes back the message an earlier one left.
+            if self.separate_status.take().is_some_and(|status| status == self.ui.status) {
+                self.ui.status.clear();
+                self.document_command_status = None;
+            }
             return;
         }
         self.ui.status = if count == 1 {
@@ -65,6 +70,7 @@ impl SoundApp {
         };
         // It describes this session's clips, so a session switch clears it like an edit command's error.
         self.document_command_status = Some(self.ui.status.clone());
+        self.separate_status = Some(self.ui.status.clone());
         self.ui.announce_status();
     }
 

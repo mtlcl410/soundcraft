@@ -102,6 +102,20 @@ fn separate_says_how_many_locked_clips_it_left_whole() {
     let mut app = session(&[(false, false)]);
     app.run("edit.separate", json!({})).unwrap();
     assert!(app.ui.status.is_empty(), "no locked clip, no message: {}", app.ui.status);
+    // Unlocked and separated again, the clip is cut and the old message goes.
+    let mut app = session(&[(true, false)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    let clip = app.engine.session().tracks[0].clips()[0].id;
+    app.run("clip.time_lock", json!({"clips": [clip.0]})).unwrap();
+    assert_eq!(app.run("edit.separate", json!({})).unwrap()["separated"], 1);
+    assert!(app.ui.status.is_empty(), "the message no longer holds: {}", app.ui.status);
+    // A session switch clears it too.
+    let mut app = session(&[(false, true)]);
+    app.run("edit.separate", json!({})).unwrap();
+    assert_eq!(app.ui.status, one);
+    app.run("session.new", json!({"name": "Next", "sample_rate": 48_000})).unwrap();
+    assert_ne!(app.ui.status, one, "a new session drops the old session's message");
 }
 
 #[test]

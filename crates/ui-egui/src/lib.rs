@@ -568,6 +568,9 @@ pub struct SoundApp {
     /// a session replacement should clear. A later command error, an explicit status or a
     /// replacement resets it.
     document_command_status: Option<String>,
+    /// The status text of the last Separate that left locked clips whole, so a later Separate that
+    /// leaves none can take it back while it is still shown.
+    separate_status: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

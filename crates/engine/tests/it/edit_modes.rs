@@ -1050,9 +1050,10 @@ fn separate_reports_the_locked_clips_it_leaves_whole() {
     for lock in ["clip.time_lock", "clip.edit_lock"] {
         let (mut e, t, ids) = long("slip", &spans);
         run(&mut e, lock, json!({"clips": [ids[1].0]}));
-        let (before, undo_len) = (e.session().clone(), e.undo_history().len());
+        let (before, undo_len, dirty, redo) = (e.session().clone(), e.undo_history().len(), e.is_dirty(), e.redo_label().map(str::to_owned));
         assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 3 * s})), (0, Some(1)), "{lock}: a point inside");
         assert_eq!((e.session(), e.undo_history().len()), (&before, undo_len), "{lock}: cutting nothing is no edit");
+        assert_eq!((e.is_dirty(), e.redo_label().map(str::to_owned)), (dirty, redo), "{lock}: nor marks the session or drops Redo");
         let both_ends = json!({"start": 2 * s + 100, "end": 4 * s - 100});
         assert_eq!(separate(&mut e, "edit.separate", &[t], both_ends), (0, Some(1)), "{lock}: both ends inside count once");
         assert_eq!(separate(&mut e, "edit.separate", &[t], json!({"at": 2 * s})), (0, Some(0)), "{lock}: on its edge");
