@@ -262,6 +262,15 @@ impl SoundApp {
     /// input callback it waits for has ended, and start the pass from where the playhead stands
     /// then. Called every frame.
     fn poll_arming(&mut self) {
+        if self.record_arming.is_none() {
+            return;
+        }
+        // Playback ran to its end before the input was armed for a punch on the fly: that ends
+        // the pass waiting for it, as a Stop would. Started now it would end at once, empty.
+        if self.engine.transport.playing && self.player.as_ref().is_some_and(|p| !p.is_playing()) {
+            self.cancel_arming();
+            return;
+        }
         let Some(takes) = self.record_arming.take() else { return };
         let still = self.position();
         let player = self.player.as_ref();
