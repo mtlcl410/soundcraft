@@ -294,6 +294,29 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A new stereo track, armed with the input it gets by itself, records a one-channel microphone
+    /// (a laptop's, many USB ones) on both its channels.
+    #[test]
+    fn a_stereo_track_records_a_one_channel_microphone() {
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let dir = std::env::temp_dir().join("soundcraft-one-channel");
+        let plan = plan_takes(&e, &dir, 1).unwrap();
+        assert_eq!(plan[0].1, vec![0, 0]);
+        // Only the first channel counts as that microphone: In 2 or In 3-4 still names a channel it lacks.
+        let id = TrackId(id);
+        for input in ["In 2", "In 3-4"] {
+            e.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            assert!(plan_takes(&e, &dir, 1).is_err(), "{input} on a one-channel input");
+        }
+        // A mono track on In 1 records it once; on a two-channel input In 1-2 is both channels.
+        e.execute("track.input", &json!({"tracks": [id.0], "input": "In 1-2"})).unwrap();
+        assert_eq!(plan_takes(&e, &dir, 2).unwrap()[0].1, vec![0, 1]);
+        let vox = armed(&mut e, "Mono", "mono", "In 1");
+        assert_eq!(plan_takes(&e, &dir, 1).unwrap().into_iter().find(|p| p.0 == vox).unwrap().1, vec![0]);
+    }
+
     #[test]
     fn a_loop_take_becomes_one_clip_per_pass_and_autosaves_in_place() {
         let dir = std::env::temp_dir().join(format!("soundcraft-loop-take-{}", std::process::id()));

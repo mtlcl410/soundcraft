@@ -1110,7 +1110,9 @@ pub struct MissingInput {
 /// route names, "In 3" → 2; with no input, [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL),
 /// which records silence) and a new take file `<track>_<NN>.wav` in the `Audio Files` of the
 /// session's folder (`unsaved_dir` until it is saved). A track whose input names a channel beyond
-/// the open input's `input_channels` is refused, never recorded from another channel.
+/// the open input's `input_channels` is refused, never recorded from another channel. The one
+/// exception is an input with a single channel: a track on its first channel records that channel
+/// on each of its own channels (a stereo track on "In 1-2" with a one-channel microphone).
 pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std::result::Result<Vec<(TrackId, Vec<usize>, PathBuf)>, MissingInput> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
@@ -1127,6 +1129,10 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std:
             };
             let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
                 vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+            } else if input_channels == 1 && first == 0 {
+                // A one-channel microphone goes to every channel of the track, as monitoring does:
+                // no other input can be meant.
+                vec![0; t.channels()]
             } else {
                 (0..t.channels()).map(|k| first.saturating_add(k)).collect()
             };
