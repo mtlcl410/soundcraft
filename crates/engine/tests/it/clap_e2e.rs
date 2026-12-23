@@ -141,3 +141,31 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
 }
+
+/// The value a hosted instrument plays goes back with Undo, also after the first host move.
+#[test]
+fn undoing_the_first_move_of_a_hosted_instrument_parameter_reaches_the_plugin() {
+    install_fixture();
+    let plugin = "clap:org.soundcraft.test.synth";
+    let default = soundcraft_clap_host::plugin_info(plugin).unwrap().param("7").unwrap().default;
+    // What the live plugin holds after the move, and after the move and an Undo.
+    let live_value = |undo: bool| {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        let track = e.session().tracks[0].id;
+        e.execute("mix.instrument", &json!({"track": track.0, "plugin": plugin})).unwrap();
+        let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        mix.render(e.session(), 0, 512, &mut out);
+        e.execute("mix.instrument_param", &json!({"track": track.0, "param": "7", "value": 0.5})).unwrap();
+        mix.render(e.session(), 512, 512, &mut out);
+        if undo {
+            assert!(e.undo());
+            mix.render(e.session(), 1024, 512, &mut out);
+        }
+        let live = mix.drain_plugins().into_iter().find(|p| p.info().id == plugin).unwrap();
+        live.param("7")
+    };
+    assert_eq!(live_value(false), Some(0.5), "the move reaches the plugin");
+    assert_eq!(live_value(true), Some(default), "so does its Undo");
+}

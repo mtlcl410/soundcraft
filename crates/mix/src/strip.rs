@@ -23,8 +23,12 @@ pub(crate) struct PluginSlot {
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
-    /// Last values pushed to the plugin, in the insert's parameter-map order.
+    /// Last values pushed to the plugin, in the insert's parameter-map order. Sized for all of the
+    /// plugin's parameters when the slot is made, so a parameter's first move doesn't allocate.
     applied: Vec<f32>,
+    /// The plugin's own value of each parameter from before the host first sent one. It goes back
+    /// to the plugin once the parameter leaves the insert's map (the Undo of that first move).
+    before: Vec<(&'static str, f32)>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -203,7 +207,14 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false })
+        Some(PluginSlot::new(ins.plugin.clone(), ch, plugin))
+    }
+}
+
+impl PluginSlot {
+    pub(crate) fn new(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
+        let n = plugin.info().params.len();
+        PluginSlot { id, ch, plugin, applied: Vec::with_capacity(n), before: Vec::with_capacity(n), lanes: Vec::new(), failed: false }
     }
 }
 
@@ -574,13 +585,32 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 }
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
+/// A param no longer stored gets back the plugin's own value from before its first host value.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
+    let mut i = 0;
+    while let Some(&(k, own)) = slot.before.get(i) {
+        if ins.params.contains_key(k) {
+            i += 1;
+        } else {
+            slot.plugin.set_param(k, own);
+            slot.before.swap_remove(i);
+        }
+    }
     if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
+        // In place: the capacity covers the plugin's parameters.
+        slot.applied.clear();
+        slot.applied.resize(ins.params.len(), f32::NAN);
     }
     for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
         let val = value(k, *v);
         if val.to_bits() != last.to_bits() {
+            if last.is_nan()
+                && !slot.before.iter().any(|&(b, _)| b == k)
+                && let Some(pi) = slot.plugin.info().param(k)
+                && let Some(own) = slot.plugin.param(k)
+            {
+                slot.before.push((pi.id, own));
+            }
             slot.plugin.set_param(k, val);
             *last = val;
         }
@@ -624,7 +654,7 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false }, sets)
+        (PluginSlot::new("gain".into(), 2, plugin), sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
@@ -680,5 +710,27 @@ mod apply_params_tests {
         let got = sets.lock().unwrap();
         assert_eq!(got.len(), n);
         assert!(got.iter().all(|(k, v)| k == &format!("p{:06}", *v as usize)));
+    }
+
+    #[test]
+    fn a_param_that_leaves_the_map_gets_the_plugins_own_value_back() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let (mut slot, sets) = recorder();
+        let own = slot.plugin.param("gain").unwrap();
+        let mut ins = Insert::new("gain");
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        let room = slot.applied.as_ptr();
+        // The first host value of the parameter, then its Undo.
+        ins.params.insert("gain".into(), own - 6.0);
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(slot.applied.as_ptr(), room, "the first move reuses the slot's room");
+        ins.params.clear();
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(*sets.lock().unwrap(), vec![("gain".to_string(), own - 6.0), ("gain".to_string(), own)]);
+        // Sent once: later blocks leave the plugin alone.
+        apply_params(&mut slot, &ins, tr, 0, 0);
+        assert_eq!(sets.lock().unwrap().len(), 2);
     }
 }
