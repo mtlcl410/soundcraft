@@ -1,4 +1,4 @@
-use super::input::snap;
+use super::input::{snap, snapping};
 use super::layout::{COLUMN_TITLES_H, COLUMNS, Column, RULER_H, edit_columns, sample_at, track_header_width, x_of};
 use super::{
     Align2, Color32, GridValue, NoteValue, Range, Rect, Samples, Sense, Session, Shape, SoundApp, Stroke, TimeFormat, Tokens, Ui, bold,
@@ -233,7 +233,10 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         if let Some(mid) = between {
             if outward < 0.0 { right = right.min(mid) } else { left = left.max(mid) }
         }
-        let hit = Rect::from_x_y_ranges(left..=right, row.y_range());
+        // Kept within the timeline: a focused flag out of view keeps its focus but takes no
+        // pointer over the header column.
+        let (left, right) = (left.max(tl.min.x), right.min(tl.max.x));
+        let hit = Rect::from_x_y_ranges(left..=right.max(left), row.y_range());
         let resp = ui.interact(hit, id, Sense::drag());
         // The node says whether Pre/Post-Roll is on, as the flag's colour shows it.
         resp.widget_info(|| {
@@ -248,11 +251,23 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         // spend on moving the focus.
         if resp.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            // Only the plain keys, each press counted (key repeat can bring two in one frame).
             let dir = ui.input_mut(|i| {
-                i64::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
-                    - i64::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+                let mut dir = 0i64;
+                i.events.retain(|e| match e {
+                    egui::Event::Key { key: k @ (egui::Key::ArrowLeft | egui::Key::ArrowRight), pressed: true, modifiers, .. }
+                        if modifiers.is_none() =>
+                    {
+                        dir += if *k == egui::Key::ArrowRight { 1 } else { -1 };
+                        false
+                    }
+                    _ => true,
+                });
+                dir
             });
-            if dir != 0 {
+            // A pre-roll flag at zero (its length may reach past it) cannot go further left, so
+            // Left keeps the length instead of reading it from where the flag is drawn.
+            if dir != 0 && !(outward < 0.0 && at == 0 && dir < 0) {
                 let step = s.edit.nudge.step_samples(at, s.sample_rate, &s.tempo, s.frame_rate);
                 let to = at.saturating_add(step.saturating_mul(dir));
                 let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
@@ -263,12 +278,14 @@ fn roll_flags(app: &mut SoundApp, ui: &mut Ui, s: &Session, tl: Rect, row: Rect)
         if (resp.dragged() || resp.drag_stopped())
             && let Some(p) = resp.interact_pointer_pos()
         {
-            // On (or within its grab width of) the selection edge, a flag lands on the edge, also
-            // off the grid in Grid mode: dragging it to the In or Out point sets zero. Elsewhere it snaps to
-            // the grid in Grid mode. Playback never starts before zero, so a pre-roll flag dragged
-            // past it stops there.
+            // While snapping to the grid, a flag dropped on (or within its grab width of) the
+            // selection edge lands on the edge even when the edge is off the grid: dragging it to
+            // the selection start or end sets zero. Elsewhere it snaps to the grid; without the
+            // grid it goes where it is dropped. Playback never starts before zero, so a pre-roll
+            // flag dragged past it stops there.
             let edge = if outward < 0.0 { sel.start } else { sel.end };
-            let to = if (p.x - x_of(s, tl, edge)).abs() <= 5.0 { edge } else { snap(s, sample_at(s, tl, p.x)) };
+            let raw = sample_at(s, tl, p.x);
+            let to = if snapping(s) && (p.x - x_of(s, tl, edge)).abs() <= 5.0 { edge } else { snap(s, raw) };
             let length = if outward < 0.0 { sel.start - to.max(0) } else { to - sel.end }.max(0);
             // An Alt-drag: Alt held now, or at the press that started the drag (kept for the rest
             // of it). A gesture injected through the control port carries its modifiers on its

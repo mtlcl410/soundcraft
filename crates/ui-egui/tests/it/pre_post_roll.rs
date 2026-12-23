@@ -441,3 +441,64 @@ fn arrow_keys_move_a_focused_flag_by_the_nudge_value() {
     h.run_steps(2);
     assert_eq!(roll(&h), (0, 2 * SEC + SEC / 2));
 }
+
+/// A pre-roll flag drawn at zero, its length reaching past it, does not move further left: Left
+/// keeps the length rather than reading it from where the flag is drawn. Right still moves it.
+#[test]
+fn left_on_a_pre_roll_flag_at_zero_keeps_the_pre_roll() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 0.5}})).unwrap();
+    // A 2 s pre-roll before a selection at 1 s reaches past zero; the flag is drawn at zero.
+    h.state_mut().run("edit.select", json!({"start": SEC, "end": 3 * SEC})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Pre-roll flag").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowLeft);
+    h.run_steps(2);
+    assert_eq!(roll(&h), (2 * SEC, 2 * SEC), "Left at zero keeps the pre-roll");
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(roll(&h), (SEC / 2, 2 * SEC), "Right moves the flag from where it is drawn");
+    // The insertion point at zero, as in a new session.
+    h.state_mut().run("edit.select", json!({"start": 0, "end": 0})).unwrap();
+    h.state_mut().run("options.pre_roll", json!({"length": 2 * SEC})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Pre-roll flag").focus();
+    h.run_steps(2);
+    h.key_press(Key::ArrowLeft);
+    h.run_steps(2);
+    assert_eq!(roll(&h).0, 2 * SEC);
+}
+
+/// Without the grid, a flag goes where it is dropped, also a few points from the selection edge:
+/// only snapping to the grid pulls it onto the edge.
+#[test]
+fn without_the_grid_a_flag_dropped_near_the_edge_keeps_a_short_length() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("edit.mode", json!({"mode": "slip"})).unwrap();
+    h.run_steps(2);
+    let post = h.get_by_label("Post-roll flag").rect().center();
+    let to = Pos2::new(x_at(&h, 6 * SEC) + 4.0, post.y);
+    drag(&mut h, post, to, Modifiers::NONE);
+    let length = roll(&h).1;
+    // 4 points at 400 samples a point.
+    assert!((1_000..=2_200).contains(&length), "post-roll {length}");
+}
+
+/// Only the plain arrow keys move a focused flag: with Shift, Alt or Command held they do not.
+#[test]
+fn arrow_keys_with_a_modifier_leave_a_focused_flag_alone() {
+    let mut h = harness("min_secs");
+    h.state_mut().run("view.nudge", json!({"value": {"seconds": 0.5}})).unwrap();
+    h.run_steps(2);
+    h.get_by_label("Post-roll flag").focus();
+    h.run_steps(2);
+    for m in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::COMMAND] {
+        h.key_press_modifiers(m, Key::ArrowRight);
+        h.run_steps(2);
+        assert_eq!(roll(&h), (2 * SEC, 2 * SEC), "{m:?}");
+    }
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert_eq!(roll(&h), (2 * SEC, 2 * SEC + SEC / 2));
+}
