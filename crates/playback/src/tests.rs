@@ -2171,6 +2171,7 @@ fn the_output_trims_a_monitor_backlog_to_one_buffer() {
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
             heard: Default::default(),
+            audition: Default::default(),
         });
         let (tx, rx) = channel();
         let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
