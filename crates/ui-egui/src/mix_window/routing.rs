@@ -171,7 +171,9 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     if input {
         let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
         let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
-        fixed.extend((width..=channels).map(|last| {
+        // A device narrower than the track still offers the first block: a one-input device
+        // records that input on every channel of a stereo track on In 1-2.
+        fixed.extend((width..=channels.max(width)).map(|last| {
             let first = last + 1 - width;
             if width == 1 {
                 (crate::localized_format!("In {}", first), format!("In {first}"))
@@ -179,9 +181,13 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
                 (crate::localized_format!("In {}-{}", first, last), format!("In {first}-{last}"))
             }
         }));
+        // An older session's "In 3" on a stereo track records In 3-4: the row that starts there is it.
+        let starts_at = |value: &str, name: &str| {
+            !name.contains('-') && value.split_once('-').is_some_and(|(start, _)| start.trim().eq_ignore_ascii_case(name.trim()))
+        };
         if let Some(track) = app.engine.session().track(id)
             && let Route::Hardware(name) = &track.mixer.input
-            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name))
+            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name) || starts_at(value, name))
         {
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
@@ -294,6 +300,44 @@ mod tests {
         let session = h.state().engine.session();
         assert_eq!(session.tracks[0].mixer.output, soundcraft_model::Route::Hardware("Out 9-10".into()));
         assert!(session.busses.is_empty());
+    }
+
+    /// On a device with one input a stereo track still offers In 1-2, which records that input on
+    /// both sides; an older session's "In 3" on a stereo track is the In 3-4 row, not unavailable.
+    #[test]
+    fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut wrong = Vec::new();
+        for (input, channels, take, offered) in
+            [("In 1-2", 1, Some([0, 0]), "In 1-2"), ("none", 1, None, "In 1-2"), ("In 3", 8, Some([2, 3]), "In 3-4")]
+        {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": "stereo"})).unwrap();
+            let id = engine.session().tracks[0].id;
+            engine.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            engine.execute("mix.record_arm", &json!({"tracks": [id.0], "value": true})).unwrap();
+            if let Some(take) = take {
+                let plan = soundcraft_engine::io::plan_takes(&engine, std::path::Path::new("unused"), channels).unwrap();
+                assert_eq!(plan[0].1, take, "{input} records on {channels} inputs");
+            }
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            let unavailable = h.query_by_label(&format!("{input} (Unavailable)")).is_some();
+            let listed = h.query_by_label(offered).is_some();
+            if unavailable || !listed {
+                wrong.push(format!("{input} on {channels}: {offered} listed {listed}, (Unavailable) {unavailable}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
