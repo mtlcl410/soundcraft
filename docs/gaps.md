@@ -85,7 +85,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   256 and 1024 frames (it was a buffer more): at launch, after three identical Applies in a row,
   after buffer changes (256, 64, 1024), back at 48 kHz after 44.1 kHz, after Reconnect, over 10
   minutes of monitoring, and with 16 tracks of reverbs playing plus a busy CPU (a rate change
-  drops the input until Reconnect, the same as before this change).
+  with a track armed or monitored drops the input until Reconnect, the same as before this change;
+  an input nobody uses yet is closed without a word and opens again on the next record or monitor).
+  With no input chosen, the first record or monitor reopens the input when the system default
+  input is another device than the one opened at launch.
   Because the input runs while the output is still opening, input piles up in the monitor buffer
   (about 0.5 s on an Apply); the output drops it down to one buffer when it starts reading, and
   later drops a backlog that stays more than half a buffer above that for 100 ms (an input faster

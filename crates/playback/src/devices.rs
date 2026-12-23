@@ -89,6 +89,13 @@ pub(crate) fn identity<D: Identified>(d: &D) -> Option<String> {
     d.uid()
 }
 
+/// Whether a device opened as the default (identity `open`) is no longer the default (`now`), by
+/// [`identity`]. Unknown on either side is not a move.
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) fn moved(open: Option<&str>, now: Option<&str>) -> bool {
+    open.zip(now).is_some_and(|(open, now)| open != now)
+}
+
 /// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
 /// read. Only formats the playback path can convert are considered.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
@@ -342,6 +349,16 @@ mod tests {
         fn uid(&self) -> Option<String> {
             Some((*self).to_owned())
         }
+    }
+
+    /// The default input moved only when both identities are known and differ.
+    #[cfg(not(target_os = "freebsd"))]
+    #[test]
+    fn the_default_input_moved_only_to_another_known_device() {
+        assert!(moved(Some("BuiltInMicrophoneDevice"), Some("RMEUSBDevice-200-23693403")));
+        assert!(!moved(Some("RMEUSBDevice-200-23693403"), Some("RMEUSBDevice-200-23693403")), "still the default");
+        assert!(!moved(None, Some("BuiltInMicrophoneDevice")), "the open input's identity is unknown");
+        assert!(!moved(Some("BuiltInMicrophoneDevice"), None), "no default input now: the open one stays");
     }
 
     /// A buffer the driver does not take is said, not silently replaced (#1757).
