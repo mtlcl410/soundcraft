@@ -591,12 +591,14 @@ fn take_automation(
     out
 }
 
-/// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation
-/// goes with them and replaces what the destination had there, except under a locked clip: that clip
-/// stays, so its automation does too, on the track it leaves as well as the one it lands on. A lane that the
-/// destination can't take (see `leave_out`) stays on the track the clip leaves, and the destination keeps what it has
-/// of that lane. What stays behind like that also stays where another moving clip lands on it, unless that clip brings
-/// points for the same lane. Returns how many clips moved, and how many automation lanes didn't come along.
+/// [`move_clips`] to other tracks at the same time; with Automation Follows Edit the clips' automation goes with them
+/// and replaces what the destination had there, except under a locked clip: that clip stays, so its automation does
+/// too, on the track it leaves as well as the one it lands on. Outside Shuffle that is [`move_clips`]' rule: only lanes
+/// with points on the track a clip leaves carry a curve, so a destination lane the source has no points on keeps its
+/// own curve under the clip. A lane that the destination can't take (see `leave_out`) stays on the track the clip
+/// leaves, and the destination keeps what it has of that lane. What stays behind like that also stays where another
+/// moving clip lands on it, unless that clip brings points for the same lane. Returns how many clips moved, and how
+/// many automation lanes didn't come along.
 pub fn move_clips_across(s: &mut Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> (usize, usize) {
     // Outside Shuffle `move_clips` carries the curves itself, and has to read them before they change.
     if follows_moves(s) {
