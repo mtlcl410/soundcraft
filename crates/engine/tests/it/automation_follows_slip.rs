@@ -630,3 +630,32 @@ fn quantize_to_grid_of_an_overlapping_pair_with_the_later_clip_selected_first_ke
     run(&mut e, "edit.undo", json!({}));
     assert_eq!(points(&e, t), before, "one undo puts the curve back");
 }
+
+#[test]
+fn quantize_to_grid_leaves_the_curve_under_the_part_of_a_split_clip_that_stays() {
+    // A over [14k, 200k) and B over [50.5k, 98.5k), with B selected first. B snaps to 48k and splits
+    // A: A keeps [14k, 48k) and moves to 12k, and the rest of it, [96k, 200k), stays where it is as a
+    // clip of its own, so it keeps hearing the curve it had.
+    let (mut e, t, ids) = setup_pair([0, 1]);
+    for (id, start, length) in [(ids[0], 14_000, 186_000), (ids[1], 50_500, 48_000)] {
+        let c = e.session_mut().find_clip_mut(id).unwrap();
+        c.start = start;
+        c.length = length;
+    }
+    let rest: Vec<(i64, f32)> = (98_500..200_000).step_by(1_500).chain([199_999]).map(|p| (p, value(&e, t, p))).collect();
+    let a_heard: Vec<(i64, f32)> = (0..34_000).step_by(1_500).chain([33_999]).map(|o| (o, value(&e, t, 14_000 + o))).collect();
+    let before = points(&e, t);
+    run(&mut e, "clip.quantize_to_grid", json!({"clips": [ids[1].0, ids[0].0]}));
+    let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+    let places: Vec<(i64, i64)> = ids.iter().map(|id| e.session().find_clip(*id).map(|c| (c.1.start, c.1.end())).unwrap_or((-1, -1))).collect();
+    assert_eq!(places, [(12_000, 46_000), (48_000, 96_000)], "both clips snap onto the grid: {all:?}");
+    assert!(all.iter().any(|c| (c.1, c.2) == (96_000, 200_000)), "the rest of A stays where it was: {all:?}");
+    for (p, v) in &rest {
+        assert!(close(value(&e, t, *p), *v), "the rest of A hears {} at {p}, it heard {v}", value(&e, t, *p));
+    }
+    for (o, h) in &a_heard {
+        assert!(close(value(&e, t, 12_000 + o), *h), "A hears {} at offset {o}, it heard {h}", value(&e, t, 12_000 + o));
+    }
+    run(&mut e, "edit.undo", json!({}));
+    assert_eq!(points(&e, t), before, "one undo puts the curve back");
+}
