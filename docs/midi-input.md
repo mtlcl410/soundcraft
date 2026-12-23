@@ -78,6 +78,13 @@ runs is recorded from the next pass, and one taken out of record keeps what it r
 that received nothing gets no clip. The clip covers the pass, the punch range, or the loop.
 One **Undo** removes the take.
 
+A clip keeps the MIDI channel of each note and controller, and a hosted instrument receives them
+on that channel, so a multi-part instrument plays each channel's part. Live input plays the
+instrument's first channel. A VST3 instrument that maps controllers on channel 1 only gets the
+controllers of the other channels through that mapping. A session saved by an older version plays
+the same way: a clip on channel 5 now plays part 5 of a multi-part instrument, not part 1, so set
+that part up in the instrument. No command moves existing notes to another channel yet.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
 recordings.
 

@@ -43,7 +43,7 @@ fn channel_ten_notes_and_controllers_reach_their_vst3_channel() {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -451,4 +451,19 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+}
+
+/// An instrument that maps controllers on channel 1 only (as the VST3 documentation's example
+/// does) still gets controllers sent on other channels, through channel 1's mapping.
+#[test]
+fn a_controller_on_channel_two_reaches_an_instrument_that_maps_channel_one_only() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Synth Ch1")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.midi(0, [0xB0, 7, 100]);
+    p.process(&mut io, 64);
+    assert!((io[0][0] - 100.0 / 127.0).abs() < 1e-6, "CC 7 on channel 1 works: {}", io[0][0]);
+    p.midi(20, [0xB1, 7, 64]);
+    p.process(&mut io, 64);
+    assert!((io[0][20] - 64.0 / 127.0).abs() < 1e-6, "CC 7 on channel 2 was dropped: {}", io[0][20]);
 }

@@ -219,10 +219,13 @@ impl Instance {
     }
 
     /// The parameter each MIDI controller drives (`IMidiMapping`), indexed by channel then VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
+    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. A channel the plugin
+    /// maps nothing on uses channel 1's row: many instruments answer for channel 1 only (as the
+    /// VST3 documentation's example does) and still take controllers sent on other channels.
+    /// Main thread only.
     pub fn midi_mapping(&self) -> Vec<Option<u32>> {
         let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..16i16)
+        let mut map: Vec<Option<u32>> = (0..16i16)
             .flat_map(|channel| (0..=PITCH_BEND).map(move |n| (channel, n)))
             .map(|(channel, n)| {
                 let mut id: sv::ParamID = 0;
@@ -230,7 +233,9 @@ impl Instance {
                 // SAFETY: valid mapping interface on the main thread; `id` is a local.
                 ok(unsafe { m.getMidiControllerAssignment(0, channel, n, &mut id) }).then_some(id)
             })
-            .collect()
+            .collect();
+        fill_unmapped_channels(&mut map);
+        map
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
@@ -537,4 +542,39 @@ pub(super) fn split_state(data: &[u8]) -> Option<(&[u8], &[u8])> {
     let (c, d) = take(rest)?;
     let ctrl = rest.get(c..d)?;
     (d == rest.len()).then_some((comp, ctrl))
+}
+
+/// Gives each channel row of a [`Instance::midi_mapping`] table that maps nothing channel 1's row.
+fn fill_unmapped_channels(map: &mut [Option<u32>]) {
+    let row = PITCH_BEND + 1;
+    let Some((first, rest)) = map.split_at_mut_checked(row) else { return };
+    for channel in rest.chunks_exact_mut(row) {
+        if channel.iter().all(Option::is_none) {
+            channel.copy_from_slice(first);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_channel_with_no_mappings_uses_channel_ones_row() {
+        let row = PITCH_BEND + 1;
+        let mut map = vec![None; 16 * row];
+        map[7] = Some(1);
+        map[PITCH_BEND] = Some(2);
+        // Channel 10 has its own part.
+        map[9 * row + 7] = Some(10);
+        fill_unmapped_channels(&mut map);
+        for channel in (0..16).filter(|&c| c != 9) {
+            assert_eq!(map[channel * row + 7], Some(1), "channel {}", channel + 1);
+            assert_eq!(map[channel * row + PITCH_BEND], Some(2), "channel {}", channel + 1);
+        }
+        assert_eq!(map[9 * row + 7], Some(10));
+        assert_eq!(map[9 * row + PITCH_BEND], None, "a mapped channel keeps its own row");
+        // No mapping interface: nothing to fill.
+        fill_unmapped_channels(&mut []);
+    }
 }
