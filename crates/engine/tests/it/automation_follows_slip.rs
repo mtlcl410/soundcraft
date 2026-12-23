@@ -660,3 +660,34 @@ fn quantize_to_grid_leaves_the_curve_under_the_part_of_a_split_clip_that_stays()
     run(&mut e, "edit.undo", json!({}));
     assert_eq!(points(&e, t), before, "one undo puts the curve back");
 }
+
+#[test]
+fn quantize_to_grid_writes_no_curve_for_a_clip_covered_whole() {
+    // A over [102.5k, 102.8k) just before B over [102.9k, 150.9k); both snap to 102k. B covers all
+    // of A's place, before A moves (B first) or after it (A first): nothing of A is left anywhere,
+    // so B hears its own curve from its first sample.
+    for b_first in [true, false] {
+        let what = if b_first { "B selected first" } else { "A selected first" };
+        let (mut e, t, ids) = setup_pair([0, 1]);
+        for (id, start, length) in [(ids[0], 102_500, 300), (ids[1], 102_900, 48_000)] {
+            let c = e.session_mut().find_clip_mut(id).unwrap();
+            c.start = start;
+            c.length = length;
+        }
+        let b_heard: Vec<(i64, f32)> = (0..48_000).step_by(1_500).chain([47_999]).map(|o| (o, value(&e, t, 102_900 + o))).collect();
+        let outside = [(101_999, value(&e, t, 101_999)), (160_000, value(&e, t, 160_000))];
+        let before = points(&e, t);
+        let order = if b_first { [ids[1].0, ids[0].0] } else { [ids[0].0, ids[1].0] };
+        run(&mut e, "clip.quantize_to_grid", json!({"clips": order}));
+        let all: Vec<_> = e.session().track(t).unwrap().clips().iter().map(|c| (c.id.0, c.start, c.end())).collect();
+        assert_eq!(all.iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), [(102_000, 150_000)], "{what}: only B is left, on the grid: {all:?}");
+        for (o, h) in &b_heard {
+            assert!(close(value(&e, t, 102_000 + o), *h), "{what}: B hears {} at offset {o}, it heard {h}", value(&e, t, 102_000 + o));
+        }
+        for (p, v) in outside {
+            assert!(close(value(&e, t, p), v), "{what}: the curve at {p} changed from {v} to {}", value(&e, t, p));
+        }
+        run(&mut e, "edit.undo", json!({}));
+        assert_eq!(points(&e, t), before, "{what}: one undo puts the curve back");
+    }
+}
