@@ -765,7 +765,8 @@ fn retire<C>(open: &mut Vec<(String, String, Gate, C)>, listed: &[(String, Strin
 ///
 /// The ports closed here are opened again by the same scan, under the same names, so they keep
 /// their places in the feed: the keys held through them stay held, and their new connections
-/// release them. Plugging in one device does not cut off a chord held on another. A port that
+/// release them. Plugging in one device does not cut off a chord held on another, as long as the
+/// reopen is quick ([`release_after_slow_reopen`]). A port that
 /// does not open again loses its input then ([`MidiInputs::rescan`] releases what it holds).
 /// What the old connections deliver until they are closed goes on as usual: dropping a WinMM
 /// connection waits for a message being passed on, and the new ones are opened only after.
@@ -782,6 +783,26 @@ fn close_all_for_new<C>(
     }
     // Every connection is dropped (closed): none is open when the new port is opened.
     open.clear();
+    true
+}
+
+/// How long closing every input and opening them again ([`close_all_for_new`]) may take while
+/// the notes held through them are kept. A key released in that time is not heard, because no
+/// connection to its port is open, so beyond it what they hold is released instead.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+const REOPEN_KEEPS_NOTES: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// After every input was closed and opened again in `took`: when that was longer than
+/// [`REOPEN_KEEPS_NOTES`], release what the inputs `names` hold (a release sent meanwhile was
+/// lost), and say so. A port that did not open again is released by the rescan as well.
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn release_after_slow_reopen(feed: &MidiFeed, names: &[String], took: std::time::Duration) -> bool {
+    if took <= REOPEN_KEEPS_NOTES {
+        return false;
+    }
+    for name in names {
+        feed.port_lost(feed.ports().assign(name));
+    }
     true
 }
 
@@ -905,10 +926,13 @@ mod backend {
             // the old connection closes it before the port is opened again (on Windows that
             // matters: a new handle to a port hears nothing while an old one is open).
             super::retire(&mut self.open, &listed, disabled, feed);
+            let mut reopened = None;
             if sys::REOPEN_ALL_FOR_NEW {
                 let wanted = |i: usize| names.get(i).is_some_and(|n| !disabled.contains(n)) && found.get(i).is_some_and(|p| !sys::is_stuck(p));
+                let (began, closing) = (std::time::Instant::now(), self.open.iter().map(|(_, name, ..)| name.clone()).collect::<Vec<_>>());
                 if super::close_all_for_new(&mut self.open, &self.seen, &listed, wanted) {
                     log::info!("MIDI input: a port was added; every input is opened again so that it is heard");
+                    reopened = Some((began, closing));
                 }
             }
             self.seen = super::settled(&self.seen, &listed, &self.open);
@@ -934,6 +958,11 @@ mod backend {
                     }
                 }
                 out.push(MidiPort { name, enabled, open });
+            }
+            if let Some((began, closing)) = reopened
+                && super::release_after_slow_reopen(feed, &closing, began.elapsed())
+            {
+                log::info!("MIDI input: opening every input again took {:?}; the notes held on them are released", began.elapsed());
             }
             Ok(out)
         }
@@ -1269,6 +1298,20 @@ mod tests {
         // Nothing open: nothing to close (the first scan).
         let mut none: Vec<(String, String, Gate, ())> = Vec::new();
         assert!(!close_all_for_new(&mut none, &[], &listed, |_| true));
+    }
+
+    #[test]
+    fn a_slow_reopen_releases_what_the_reopened_inputs_hold() {
+        let feed = MidiFeed::default();
+        let (syn, kb) = (feed.ports().assign("SYN"), feed.ports().assign("KB"));
+        let names = ["SYN".to_string(), "KB".to_string()];
+        // Quick: a key released meanwhile is very unlikely, so the held notes are kept.
+        assert!(!release_after_slow_reopen(&feed, &names, REOPEN_KEEPS_NOTES));
+        assert_eq!(feed.take_lost(), 0);
+        // Slow (a close that waited for buffers): a release sent meanwhile was lost, so what
+        // they hold is released rather than left sounding.
+        assert!(release_after_slow_reopen(&feed, &names, REOPEN_KEEPS_NOTES + std::time::Duration::from_millis(1)));
+        assert_eq!(feed.take_lost(), midi_port_bit(syn) | midi_port_bit(kb));
     }
 
     #[test]

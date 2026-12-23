@@ -40,6 +40,10 @@ const HEADER_SIZE: u32 = size_of::<MIDIHDR>() as u32;
 /// The ports whose handle could not be closed, by [`Port::key`].
 static STUCK: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The generations of the names of ports without an interface path ([`crate::list::stand_in_ids`]),
+/// kept from one listing to the next.
+static GENERATIONS: Mutex<crate::list::Generations> = Mutex::new(crate::list::Generations::new());
+
 /// A MIDI input port the system lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
@@ -47,10 +51,10 @@ pub struct Port {
     pub name: String,
     /// The device interface path: the same for the same device while it is there, and what
     /// tells two ports with one name apart. A port whose driver gives no interface path (an
-    /// older, non-Plug and Play driver) has `#1/2`, `#2/2`, … instead: its place among the ports
-    /// of its name that have none, in the system's order, and how many those are. When one of them
-    /// goes away, the others change identity: which one went cannot be told, so none takes over
-    /// the identity of another.
+    /// older, non-Plug and Play driver) has `#1@0`, `#2@0`, … instead: its place among the ports
+    /// of its name that have none, in the system's order, and a generation that goes up when one
+    /// of them goes away. Then the others change identity: which one went cannot be told, so none
+    /// takes over the identity of another. One more coming keeps the others' identities.
     pub id: String,
     /// The interface path as WinMM gives it, without its terminating zero; empty when there is
     /// none.
@@ -82,7 +86,7 @@ impl Port {
 pub fn ports() -> Vec<Port> {
     let listed: Vec<(String, Vec<u16>)> = (0..device_count()).filter_map(port_at).collect();
     let places = crate::list::places(&listed);
-    let stand_ins = crate::list::stand_in_ids(&listed);
+    let stand_ins = crate::list::stand_in_ids(&listed, &mut GENERATIONS.lock().unwrap_or_else(PoisonError::into_inner));
     listed
         .into_iter()
         .zip(places)
@@ -419,8 +423,11 @@ impl Drop for Input {
         }
         // No buffer is queued from here on: a queueing under way ends before the handle is reset.
         ctx.requeue.stop();
-        if let Some(thread) = requeue {
-            let _ = thread.join();
+        if let Some(thread) = requeue
+            && thread.join().is_err()
+        {
+            // It stopped early: SysEx buffers that came back since were not queued again.
+            log::warn!("MIDI input {}: the thread that queues SysEx buffers again had stopped", self.port.name);
         }
         let outcome = close::close(&mut Open { handle: self.handle, ctx, prepared: self.prepared }, self.prepared, &LIMITS);
         match outcome {
