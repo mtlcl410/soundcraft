@@ -652,6 +652,8 @@ impl Recorder {
             channels,
             writer: None,
             seen: (0, Instant::now()),
+            arming: None,
+            stalled: None,
         }
     }
 
