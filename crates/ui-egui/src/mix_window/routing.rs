@@ -227,6 +227,12 @@ fn path_row(ui: &mut Ui, label: &str, used: bool, draw: impl FnOnce(&mut Ui, egu
     row.clicked()
 }
 
+/// The first input (1-based) a numbered hardware input name records from, read as recording reads
+/// it: "In " exactly, then the number before any "-" or space.
+fn recorded_input_start(name: &str) -> Option<usize> {
+    name.strip_prefix("In ")?.split(['-', ' ']).next()?.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
 /// Input or output menu: no route and buses on both, plus the hardware inputs, or the output paths in I/O Setup and
 /// the Track submenu. `channels` is the device's input count (0 when unknown). Its search field takes typing at once
 /// and finds any of them, not just the buses: the tracks an output can go into show as "Track: name" rows.
@@ -242,9 +248,11 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
     if input {
         let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
-        // A device narrower than the track still offers the first block: a one-input device
-        // records that input on every channel of a stereo track on In 1-2.
-        fixed.extend((width..=channels.max(width)).map(|last| {
+        // A one-input device still offers a wider track its first block: that input is recorded on
+        // every channel of a stereo track on In 1-2. A device with more inputs but fewer than the
+        // track's width offers none (a 5.1 track on two inputs).
+        let top = if channels == 1 { width } else { channels };
+        fixed.extend((width..=top).map(|last| {
             let first = last + 1 - width;
             if width == 1 {
                 (crate::localized_format!("In {}", first), format!("In {first}"))
@@ -253,12 +261,13 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
             }
         }));
         // An older session's "In 3" on a stereo track records In 3-4: the row that starts there is it.
+        // Names are read the way recording reads them ("in 3" records In 1-2, so it isn't In 3-4).
         let starts_at = |value: &str, name: &str| {
-            !name.contains('-') && value.split_once('-').is_some_and(|(start, _)| start.trim().eq_ignore_ascii_case(name.trim()))
+            !name.contains('-') && recorded_input_start(name).is_some_and(|start| recorded_input_start(value) == Some(start))
         };
         if let Some(track) = app.engine.session().track(id)
             && let Route::Hardware(name) = &track.mixer.input
-            && !fixed.iter().any(|(_, value)| value.eq_ignore_ascii_case(name) || starts_at(value, name))
+            && !fixed.iter().any(|(_, value)| value == name || starts_at(value, name))
         {
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
@@ -492,6 +501,44 @@ mod tests {
             assert!(described(taken), "{taken}");
             assert!(!described(free), "{free}");
         }
+    }
+
+    /// Rows a track wider than the device gets, and names that only look like a row: a 5.1 track on
+    /// two inputs gets no "In 1-6" (only a one-input device feeds every channel), "in 3" records
+    /// In 1-2 so it isn't the In 3-4 row, and a mono "In 3" on two inputs is unavailable.
+    #[test]
+    fn the_input_menu_lists_only_inputs_that_record_what_they_say() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut wrong = Vec::new();
+        for (format, input, channels, label, listed) in [
+            ("5.1", "none", 2, "In 1-6", false),
+            ("stereo", "none", 1, "In 1-2", true),
+            ("stereo", "in 3", 8, "in 3 (Unavailable)", true),
+            ("mono", "In 3", 2, "In 3 (Unavailable)", true),
+            ("stereo", "In 1", 16, "In 1 (Unavailable)", false),
+        ] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": format})).unwrap();
+            let id = engine.session().tracks[0].id;
+            engine.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            if h.query_by_label(label).is_some() != listed {
+                wrong.push(format!("{format} on {input}, {channels} inputs: {label} listed should be {listed}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(super::recorded_input_start("In 10-11"), Some(10), "In 1 is not In 10-11");
+        assert_eq!(super::recorded_input_start("in 3"), None);
     }
 
     /// On a device with one input a stereo track still offers In 1-2, which records that input on
