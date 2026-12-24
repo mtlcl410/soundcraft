@@ -194,22 +194,53 @@ fn the_record_buttons_say_record_ready_to_assistive_technology_while_they_flash(
     }
 }
 
+/// Play Edit with `h`'s selection, by the command or Alt+[.
+fn play_edit(h: &mut Harness<'_, SoundApp>, start: &str) {
+    if start == "key" {
+        key(h, Key::OpenBracket, Modifiers::ALT);
+    } else {
+        h.state_mut().run("transport.play_selection", json!({})).unwrap();
+        h.run_steps(2);
+    }
+}
+
+/// Run frames until the transport stops by itself, for at most about two seconds (the simulated
+/// transport moves with real time).
+fn run_until_stopped(h: &mut Harness<'_, SoundApp>) {
+    for _ in 0..400 {
+        if !h.state().is_playing() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run_steps(1);
+    }
+}
+
 #[test]
-fn play_edit_in_record_ready_starts_the_pass_at_the_selection() {
+fn play_edit_in_record_ready_turns_it_off_and_plays_the_selection_without_recording() {
+    // A short selection, so the simulated transport reaches its end soon.
+    const END: i64 = 2 * RATE + RATE / 20;
     for start in ["command", "key"] {
         let mut h = armed();
-        h.state_mut().run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
+        h.state_mut().run("edit.select", json!({"start": 2 * RATE, "end": END})).unwrap();
         h.run_steps(2);
+        let undo = h.state().engine.undo_label().map(str::to_owned);
         click(&mut h, "transport.record_ready");
-        if start == "key" {
-            key(&mut h, Key::OpenBracket, Modifiers::ALT);
-        } else {
-            h.state_mut().run("transport.play_selection", json!({})).unwrap();
-            h.run_steps(2);
-        }
-        assert_eq!(state(&mut h), (false, true, true), "{start}: Play Edit records as Play does: {}", h.state().ui.status);
+        play_edit(&mut h, start);
+        assert_eq!(state(&mut h), (false, true, false), "{start}: Record Ready goes and the selection only plays");
         let at = h.state().position();
-        assert!((2 * RATE..2 * RATE + RATE / 2).contains(&at), "{start}: the pass starts at the punch-in: {at}");
+        assert!((2 * RATE..END).contains(&at), "{start}: it plays from the selection start: {at}");
+        let status = h.state().ui.status.clone();
+        assert!(status.starts_with("Record Ready off: ") && status.contains("Play Edit"), "{start}: {status}");
+        run_until_stopped(&mut h);
+        assert_eq!(state(&mut h), (false, false, false), "{start}: it stops by itself at the selection end");
+        let app = h.state();
+        let sel = app.engine.session().edit.selection;
+        assert_eq!((sel.start, sel.end), (2 * RATE, END), "{start}: the selection is kept");
+        assert_eq!(app.position(), 2 * RATE, "{start}: back at the selection start");
+        assert!(app.engine.session().tracks[0].mixer.record_arm, "{start}: the track stays record-enabled");
+        assert!(app.engine.session().tracks[0].clips().is_empty(), "{start}: nothing recorded");
+        assert_eq!(app.engine.undo_label().map(str::to_owned), undo, "{start}: no undo step");
     }
 }
 
@@ -235,27 +266,41 @@ fn half_speed_in_record_ready_keeps_it_and_says_half_speed_recording_is_not_avai
 }
 
 #[test]
-fn play_edit_in_record_ready_records_as_play_does_with_pre_roll_or_an_insertion_point() {
-    // With pre-roll on, the pass starts before the punch-in, as from Play.
-    let mut h = armed();
-    let app = h.state_mut();
-    app.run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
-    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
-    app.run("options.pre_roll", json!({"length": RATE / 2})).unwrap();
-    h.run_steps(2);
-    click(&mut h, "transport.record_ready");
-    h.state_mut().run("transport.play_selection", json!({})).unwrap();
-    h.run_steps(2);
-    assert_eq!(state(&mut h), (false, true, true));
-    let at = h.state().position();
-    assert!((3 * RATE / 2..2 * RATE).contains(&at), "the pass starts with the pre-roll: {at}");
-    // With only an insertion point, the pass records on from it, as from Play.
+fn play_edit_in_record_ready_plays_on_from_an_insertion_point_without_recording() {
     let mut h = armed();
     h.state_mut().run("transport.locate", json!({"at": RATE})).unwrap();
     h.run_steps(2);
     click(&mut h, "transport.record_ready");
-    h.state_mut().run("transport.play_selection", json!({})).unwrap();
+    play_edit(&mut h, "command");
     h.run_steps(20);
-    assert_eq!(state(&mut h), (false, true, true), "it keeps recording past the insertion point");
+    assert_eq!(state(&mut h), (false, true, false), "it plays on past the insertion point, recording nothing");
     assert!(h.state().position() > RATE, "{}", h.state().position());
+    click(&mut h, "transport.stop");
+    let app = h.state();
+    assert_eq!(app.position(), RATE, "Stop returns to the insertion point");
+    assert!(app.engine.session().tracks[0].mixer.record_arm && app.engine.session().tracks[0].clips().is_empty());
+}
+
+/// Armed or not, Play Edit starts at the same place with pre-roll or Loop Playback on: in Record
+/// Ready it is the same Play Edit, with Record Ready turned off.
+#[test]
+fn play_edit_in_record_ready_plays_as_it_does_unarmed_with_pre_roll_or_loop_playback() {
+    for option in ["options.pre_post_roll", "options.loop_playback"] {
+        let mut starts = Vec::new();
+        for arm in [false, true] {
+            let mut h = armed();
+            let app = h.state_mut();
+            app.run("edit.select", json!({"start": 2 * RATE, "end": 3 * RATE})).unwrap();
+            app.run("options.pre_roll", json!({"length": RATE / 2})).unwrap();
+            app.run(option, json!({"value": true})).unwrap();
+            h.run_steps(2);
+            if arm {
+                click(&mut h, "transport.record_ready");
+            }
+            play_edit(&mut h, "command");
+            assert_eq!(state(&mut h), (false, true, false), "{option}, armed {arm}");
+            starts.push(h.state().position() / (RATE / 4));
+        }
+        assert_eq!(starts[0], starts[1], "{option}: armed Play Edit starts where unarmed Play Edit does");
+    }
 }

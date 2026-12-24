@@ -186,7 +186,7 @@ impl SoundApp {
         }
     }
 
-    /// Record again or Stop in Record Ready: leave it and say so (`why` is the status line).
+    /// Record again, Stop or Play Edit in Record Ready: leave it and say so (`why` is the status line).
     #[track_caller]
     fn disarm_record_ready(&mut self, why: &'static str) {
         if self.record_ready() {
@@ -928,10 +928,11 @@ impl SoundApp {
                         self.locate(at);
                     }
                 }
-                // In Record Ready, Play Edit starts the pass as Play does.
-                TransportRequest::PlaySelection if self.record_ready() => self.start_recording(None),
                 TransportRequest::PlaySelection => {
                     self.cancel_counted_pass(RESTARTED);
+                    // In Record Ready, Play Edit only plays: Record Ready goes (and says so), the
+                    // record-enabled tracks stay as they are, and nothing is recorded.
+                    self.disarm_record_ready("Record Ready off: Play Edit was pressed.");
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.
                     let sel = self.engine.session().edit.selection;
@@ -1782,19 +1783,35 @@ mod tests {
         }
     }
 
-    /// Record again and Stop end Record Ready with a message, never an empty status line.
+    /// Record again, Stop and Play Edit end Record Ready with a message, never an empty status
+    /// line; none of them records.
     #[test]
     fn leaving_record_ready_by_a_gesture_says_so() {
-        for (cmd, says) in [("transport.record_ready", "Record was pressed again"), ("transport.stop", "Stop was pressed")] {
+        for (cmd, says) in [
+            ("transport.record_ready", "Record was pressed again"),
+            ("transport.stop", "Stop was pressed"),
+            ("transport.play_selection", "Play Edit was pressed"),
+        ] {
             let mut app = armed("audio");
             app.run("transport.record_ready", json!({})).unwrap();
             app.handle_transport(1.0 / 60.0);
             assert!(app.record_ready());
             app.run(cmd, json!({})).unwrap();
             app.handle_transport(1.0 / 60.0);
-            assert!(!app.record_ready());
+            assert!(!app.record_ready() && !app.engine.transport.recording, "{cmd}");
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
         }
+    }
+
+    /// Record Ready and Play Edit queued in one batch, with an audio track armed: Play Edit
+    /// still only plays, and the track stays record-enabled.
+    #[test]
+    fn play_edit_queued_with_record_ready_in_one_batch_only_plays() {
+        let mut app = armed("audio");
+        app.engine.transport_requests.extend([TransportRequest::RecordReady, TransportRequest::PlaySelection]);
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.record_ready() && app.is_playing() && !app.engine.transport.recording);
+        assert!(app.engine.session().tracks.iter().any(|t| t.mixer.record_arm));
     }
 
     /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left
