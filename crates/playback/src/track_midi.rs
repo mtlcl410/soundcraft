@@ -550,6 +550,15 @@ impl SyncEncoder for TrackMidi {
     fn holds_pedal(&self, channel: u8) -> bool {
         self.pedal & (1 << (channel & 0x0f)) != 0
     }
+
+    /// As All MIDI Notes Off, and stopped: a new block restarts from its position with the chase.
+    fn output_lost(&mut self, send: &mut dyn FnMut(&[u8])) {
+        self.release_all(send);
+        panic_messages(send);
+        self.used = 0;
+        self.cursor = None;
+        self.playing = false;
+    }
 }
 
 #[cfg(test)]
