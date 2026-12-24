@@ -385,6 +385,12 @@ impl SoundApp {
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
         }
+        // A click or a key can start an edit that goes to the engine without a command (a drag, a
+        // panel's control): with a punch still in its tail, its take is placed first, as before a
+        // command that edits (`settle_take_tail_for`).
+        if self.take_tail.is_some() && ctx.input(|i| playback::reaches_the_session(&i.events)) {
+            self.settle_take_tail();
+        }
         self.watch_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
