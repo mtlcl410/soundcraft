@@ -190,15 +190,7 @@ impl SoundApp {
         };
         let (recording, playing) = (self.engine.transport.recording, self.engine.transport.playing);
         // Reported once per event (`Player::trouble`), so this is no spam.
-        log::warn!(
-            "audio output trouble: {trouble:?} on “{name}” at {rate} Hz while {}: {cause}{}",
-            doing(recording, playing),
-            if trouble == OutputTrouble::ClockTooSlow {
-                " (under half the device rate's frames in 2 s; the input closes until Reconnect)"
-            } else {
-                ""
-            }
-        );
+        log::warn!("{}", output_trouble_warning(trouble, &name, rate, recording, playing));
         if recording || playing {
             self.stop_play();
         }
@@ -1003,6 +995,14 @@ fn doing(recording: bool, playing: bool) -> &'static str {
     }
 }
 
+/// The WARN for `trouble` on the output `name` at `rate` (see `SoundApp::watch_output`). It
+/// names the trouble, not the status text, which is in the app's language.
+fn output_trouble_warning(trouble: OutputTrouble, name: &str, rate: u32, recording: bool, playing: bool) -> String {
+    let more =
+        if trouble == OutputTrouble::ClockTooSlow { " (under half the device rate's frames in 2 s; the input closes until Reconnect)" } else { "" };
+    format!("audio output trouble: {trouble:?} on “{name}” at {rate} Hz while {}{more}", doing(recording, playing))
+}
+
 /// The WARN for an output that is away while the transport runs (see `SoundApp::watch_output`).
 /// `rate` is the configured one: the device does not run at it now.
 fn unavailable_warning(name: &str, rate: u32, recording: bool, playing: bool) -> String {
@@ -1210,6 +1210,22 @@ mod reset_tests {
             assert_ne!(at, line("USB Mic", 44_100, false, false), "{kind}: playing or stopped");
             assert_ne!(at, line("USB Mic", 44_100, true, true), "{kind}: recording comes first");
         }
+    }
+
+    /// The output WARN is in English whatever the app's language: it names the trouble itself,
+    /// not the translated status text.
+    #[test]
+    fn the_output_trouble_warning_leaves_out_the_status_text() {
+        use soundcraft_playback::OutputTrouble;
+        assert_eq!(
+            super::output_trouble_warning(OutputTrouble::Gone, "USB Mic", 44_100, false, true),
+            "audio output trouble: Gone on “USB Mic” at 44100 Hz while playing"
+        );
+        assert_eq!(
+            super::output_trouble_warning(OutputTrouble::ClockTooSlow, "USB Mic", 44_100, true, true),
+            "audio output trouble: ClockTooSlow on “USB Mic” at 44100 Hz while recording \
+             (under half the device rate's frames in 2 s; the input closes until Reconnect)"
+        );
     }
 
     /// Each kind of input trouble is logged once, as one WARN, when it is reported.
