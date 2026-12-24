@@ -213,11 +213,11 @@ impl SoundApp {
         } else if input && !input_open {
             self.show_device_problem(status, Side::Input);
         } else if stopped_take {
-            // That the recording stopped stays until something else is said: the reopen does not
-            // start the transport again.
+            // That the recording stopped stays until the user acts on it (`retire_stop_notice`):
+            // the reopen does not start the transport again.
             self.device_problem = None;
             self.recovered_notice = None;
-            self.ui.status = status;
+            self.show_stop_notice(status);
         } else {
             self.device_problem = None;
             self.show_recovered(status);
@@ -231,8 +231,29 @@ impl SoundApp {
     /// does (`start_recording`).
     pub(super) fn reopen_before_start(&mut self, reqs: &[soundcraft_engine::TransportRequest]) {
         use soundcraft_engine::TransportRequest::{HalfSpeed, Play, PlayFrom, PlaySelection, Record, TogglePlay};
-        if self.reopen_pending.is_some() && reqs.iter().any(|r| matches!(r, Play | PlayFrom(_) | TogglePlay | PlaySelection | HalfSpeed | Record)) {
+        let starts = reqs.iter().any(|r| matches!(r, Play | PlayFrom(_) | TogglePlay | PlaySelection | HalfSpeed | Record));
+        if self.reopen_pending.is_some() && starts {
             self.reopen_if_pending();
+        }
+        // The user goes on: what a reset stopped before is old news.
+        if starts && self.reopen_pending.is_none() {
+            self.reset_stopped_take = false;
+            self.retire_stop_notice();
+        }
+    }
+
+    /// Show that a device reset stopped the recording and the device was reopened (`status`): it
+    /// stays until the user acts (`retire_stop_notice`) or something else is said.
+    fn show_stop_notice(&mut self, status: String) {
+        self.stop_notice = Some(status.clone());
+        self.ui.status = status;
+    }
+
+    /// The user acted (Apply, Reconnect, Play, Record): the line that a reset stopped the
+    /// recording goes, if the status line still shows it. Anything shown since stays.
+    fn retire_stop_notice(&mut self) {
+        if self.stop_notice.take().is_some_and(|shown| shown == self.ui.status) {
+            self.ui.status.clear();
         }
     }
 
@@ -302,7 +323,8 @@ impl SoundApp {
         self.reset_since_open = true;
         // A recording this reset stops is still told after the reopens that follow, including
         // the reset the driver sends in answer to our own reopen (Core Audio, after a rate
-        // change). A reset of the device's own later, with nothing recording, no longer tells it.
+        // change). A reset of the device's own later with nothing recording, or one during
+        // playback (the user started the transport since), no longer tells it.
         if self.engine.transport.recording {
             self.reset_stopped_take = true;
         } else if !after_own_open || self.is_playing() {
@@ -456,7 +478,9 @@ impl SoundApp {
         self.recorder_failed = false;
         self.signal_measured_anew();
         // An open of the user's (Apply, Reconnect) is acted on: what a reset stopped is old news.
+        // (The automatic reopen after a reset keeps it: `reopen_if_pending`.)
         self.reset_stopped_take = false;
+        self.retire_stop_notice();
         let (player, input) = Self::open_audio_devices(self.engine.session_arc(), &self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
@@ -1176,6 +1200,44 @@ mod reset_tests {
         let after_reconnect = app.ui.status.clone();
         close(&mut app);
         assert!(after_reconnect.starts_with("Audio output:"), "{after_reconnect}");
+    }
+
+    /// The line that a reset stopped the recording is the user's to act on: once they reconnect,
+    /// apply a configuration or start the transport, it goes. Anything shown since stays.
+    #[test]
+    fn the_line_that_a_reset_stopped_the_recording_goes_when_the_user_acts() {
+        let stopped_and_reopened = || {
+            let mut app = frozen_app();
+            app.engine.transport.recording = true;
+            app.output_reset(CAUSE, true, true, false);
+            app.watch_output();
+            app
+        };
+        let mut app = stopped_and_reopened();
+        let silent = app.player.as_ref().is_none_or(|p| p.silent);
+        assert!(silent || app.ui.status.starts_with("Recording stopped:"), "{}", app.ui.status);
+        app.reconnect_audio();
+        app.advance_test_clock(Duration::from_secs(60));
+        app.watch_output();
+        let after_reconnect = app.ui.status.clone();
+        close(&mut app);
+        let mut app = stopped_and_reopened();
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        let after_apply = app.ui.status.clone();
+        close(&mut app);
+        let mut app = stopped_and_reopened();
+        app.reopen_before_start(&[soundcraft_engine::TransportRequest::Play]);
+        let after_play = app.ui.status.clone();
+        close(&mut app);
+        let mut app = stopped_and_reopened();
+        app.ui.status = "Saved".into();
+        app.reconnect_audio();
+        let other = app.ui.status.clone();
+        close(&mut app);
+        for (when, status) in [("Reconnect", &after_reconnect), ("Apply", &after_apply), ("Play", &after_play)] {
+            assert!(!status.starts_with("Recording stopped:"), "after {when}: {status}");
+        }
+        assert_eq!(other, "Saved", "a status shown since stays");
     }
 
     #[test]
