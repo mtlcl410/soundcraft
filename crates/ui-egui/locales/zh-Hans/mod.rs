@@ -210,7 +210,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Channel format" => "声道格式",
         "Check for Updates" => "检查更新",
         "Check for Updates…" => "检查更新…",
-        "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone)." => "请确认麦克风没有静音，并已在“系统设置”中允许 SoundCraft 使用麦克风。",
+        "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone)." => "请确认麦克风没有静音，并已允许 SoundCraft 使用麦克风（System Settings › Privacy & Security › Microphone）。",
         "Check the audio device, then use Reconnect audio device in Setup › Playback Engine." => "请检查音频设备，然后在 Setup › Playback Engine 中使用 Reconnect audio device。",
         "Check the disk, then record again." => "请检查磁盘，然后重新录音。",
         "Checks loaded media only, not files on disk, signal levels, plugins or routing." => "仅检查已加载的媒体，不检查磁盘上的文件、信号电平、插件或路由。",

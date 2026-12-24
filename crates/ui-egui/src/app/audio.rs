@@ -726,12 +726,26 @@ impl SoundApp {
     }
 }
 
+/// Whether the audio `system` chosen (cpal's host name, in any case; `None`: the platform's
+/// default) is `host`. It is the name chosen, not the system a build falls back to when the chosen
+/// one is missing (`devices::host`): the Playback Engine offers only the systems the build has.
+fn system_is(system: Option<&str>, host: &str) -> bool {
+    let default = if cfg!(target_os = "macos") {
+        "CoreAudio"
+    } else if cfg!(windows) {
+        "WASAPI"
+    } else {
+        "ALSA"
+    };
+    system.unwrap_or(default).eq_ignore_ascii_case(host)
+}
+
 /// What to check first when an input of the audio `system` (cpal's host name; `None`: the
 /// platform's default) delivers only exact zeros, if the rate and clock are not the likely cause.
 /// On macOS that is a muted microphone or a refused microphone permission, where Core Audio
 /// delivers silence; an ASIO or WASAPI device is left to the rate and clock advice.
 fn microphone_advice(system: Option<&str>) -> Option<&'static str> {
-    system.map_or(cfg!(target_os = "macos"), |s| s == "CoreAudio").then(|| {
+    system_is(system, "CoreAudio").then(|| {
         crate::localization::text(
             "Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).",
         )
@@ -1717,6 +1731,18 @@ mod signal_tests {
         app.recorder = Some(r);
         app.watch_signal();
         assert_eq!(app.ui.status, "");
+    }
+
+    /// The audio system is compared by cpal's host name in any case, and no choice is the
+    /// platform's default, the same everywhere the system decides what is said or done.
+    #[test]
+    fn the_audio_system_is_told_by_name_in_any_case() {
+        assert!(super::system_is(Some("asio"), "ASIO") && super::system_is(Some("ASIO"), "ASIO"));
+        assert!(super::microphone_advice(Some("coreaudio")).is_some());
+        assert!(super::microphone_advice(Some("WASAPI")).is_none());
+        assert_eq!(super::system_is(None, "CoreAudio"), cfg!(target_os = "macos"));
+        assert_eq!(super::system_is(None, "WASAPI"), cfg!(windows));
+        assert!(!super::system_is(None, "ASIO"), "never the default");
     }
 
     /// On Core Audio exact zeros are most often a muted microphone or a refused microphone
