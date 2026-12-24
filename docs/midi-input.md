@@ -70,10 +70,11 @@ the track's instrument, with the transport stopped or running.
 
 Record-enable one or more MIDI or instrument tracks and record as usual: **Record** arms the
 transport (Record Ready: the button flashes and nothing moves), then **Play** or Space starts the
-pass (Play Edit starts it the same way); Record again or Stop disarms. Half-Speed is refused in
-Record Ready, since a pass cannot record at half speed yet: Record Ready stays on and the status
-line says so. F12 or Cmd+Space (Ctrl+Space on Windows and Linux) record at
-once. No audio input is needed for a pass that records MIDI only.
+pass; Record again or Stop disarms. Play Edit in Record Ready turns Record Ready off and only
+plays, as it does unarmed (the selection, or on from the insertion point); the tracks stay
+record-enabled and nothing is recorded. Half-Speed is refused in Record Ready, since a pass cannot
+record at half speed yet: Record Ready stays on and the status line says so. F12 or Cmd+Space
+(Ctrl+Space on Windows and Linux) record at once. No audio input is needed for a pass that records MIDI only.
 
 When the pass stops, each track that was record-enabled and active when it started gets a MIDI
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
