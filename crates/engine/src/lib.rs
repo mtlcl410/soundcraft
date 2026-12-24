@@ -188,6 +188,14 @@ pub enum TransportRequest {
     },
 }
 
+impl TransportRequest {
+    /// Whether this moves the transport to another place: a locate, Rewind or Fast Forward, Go to
+    /// End, Return to Zero, or a cue from a marker or Tab.
+    pub fn moves_transport(&self) -> bool {
+        matches!(self, Self::Locate(_) | Self::Step(_) | Self::GoToEnd(_) | Self::Cue(_) | Self::ReturnToZero)
+    }
+}
+
 /// Snapshot of the transport reported back by the host (playback position etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
 pub struct TransportStatus {
@@ -1428,18 +1436,7 @@ impl Engine {
         // step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| {
-                new.iter().any(|r| {
-                    matches!(
-                        r,
-                        TransportRequest::Locate(_)
-                            | TransportRequest::Step(_)
-                            | TransportRequest::GoToEnd(_)
-                            | TransportRequest::Cue(_)
-                            | TransportRequest::ReturnToZero
-                    )
-                })
-            });
+            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| new.iter().any(TransportRequest::moves_transport));
         if !Arc::ptr_eq(&before, &self.doc) && !locates {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;

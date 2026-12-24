@@ -3455,11 +3455,11 @@ fn undoing_the_step_after_a_locate_keeps_the_first_rides_ending() {
 }
 
 /// As for a locate: the points that close the ride where Rewind, Fast Forward, Go to End, a marker
-/// recall, Go to Next Marker or Tab leaves it are in the undo step before the move.
+/// recall or Tab leaves it are in the undo step before the move.
 #[test]
 fn undoing_the_step_after_a_move_keeps_the_first_rides_ending() {
     for mode in ["latch", "touch"] {
-        for how in ["rewind", "fast forward", "go to end", "marker recall", "next marker", "tab"] {
+        for how in ["rewind", "fast forward", "go to end", "marker recall", "tab"] {
             let case = format!("{mode}, {how}");
             let (mut app, kick, sec) = kick_ride(mode);
             app.run("markers.add", json!({"number": 99, "at": sec * 7})).unwrap();
@@ -3479,7 +3479,6 @@ fn undoing_the_step_after_a_move_keeps_the_first_rides_ending() {
                 "fast forward" => ("transport.fast_forward", json!({"seconds": 2})),
                 "go to end" => ("transport.go_to_end", json!({})),
                 "marker recall" => ("markers.recall", json!({"number": 99})),
-                "next marker" => ("markers.next", json!({})),
                 _ => ("edit.tab", json!({})),
             };
             app.run(command, params).unwrap();

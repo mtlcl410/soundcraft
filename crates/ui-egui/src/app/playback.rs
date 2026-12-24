@@ -1156,14 +1156,7 @@ impl SoundApp {
             // A command queued after this one in the same batch already set the selection.
             let cue_after = reqs.as_slice().iter().any(|q| matches!(q, TransportRequest::Cue(_)));
             let cuts = self.audition_cuts();
-            let moved_stopped = matches!(
-                r,
-                TransportRequest::Locate(_)
-                    | TransportRequest::Step(_)
-                    | TransportRequest::GoToEnd(_)
-                    | TransportRequest::Cue(_)
-                    | TransportRequest::ReturnToZero
-            ) && !self.is_playing();
+            let moved_stopped = r.moves_transport() && !self.is_playing();
             match r {
                 TransportRequest::ResetSession => {
                     if let Some(p) = &self.player {
@@ -1961,19 +1954,20 @@ mod tests {
 
     /// An audio take of a Loop Record pass ended by a locate is laid out as Stop at the press lays
     /// it out (the loop pass's own rules decide which rounds are kept and which is on the track),
-    /// and the transport plays on in a line.
+    /// and the transport plays on in a line. The pass ends a third or two thirds into its second
+    /// round: before and past the halfway point that decides whether that round is kept.
     #[test]
     fn an_audio_loop_take_ended_by_a_locate_is_laid_out_as_at_stop() {
-        let layout = |locate: bool| {
+        let layout = |locate: bool, frames: usize| {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
-            // One round of the loop and a third of the next.
-            let take = std::env::temp_dir().join(format!("soundcraft-loop-locate-take-{}-{locate}.wav", std::process::id()));
+            // One round of the loop and part of the next.
+            let take = std::env::temp_dir().join(format!("soundcraft-loop-locate-take-{}-{locate}-{frames}.wav", std::process::id()));
             let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
             std::fs::write(
                 &take,
-                craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 256_000]] }, &opts).unwrap(),
+                craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]] }, &opts).unwrap(),
             )
             .unwrap();
             let looped = Range::new(192_000, 384_000);
@@ -2001,9 +1995,15 @@ mod tests {
             let clips = s.track(track).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
             (clips, s.tracks.len())
         };
-        let at_stop = layout(false);
-        assert!(!at_stop.0.is_empty(), "Stop keeps the take");
-        assert_eq!(layout(true), at_stop);
+        for frames in [256_000, 320_000] {
+            let at_stop = layout(false, frames);
+            assert!(!at_stop.0.is_empty(), "{frames}: Stop keeps the take");
+            assert_eq!(layout(true, frames), at_stop, "{frames}");
+        }
+        // Cut before halfway, the second round is dropped: the track has what a pass of one whole
+        // round leaves.
+        assert_eq!(layout(true, 256_000), layout(false, 192_000));
+        assert_ne!(layout(true, 320_000), layout(false, 192_000), "past halfway, the second round is kept");
     }
 
     /// A selection dragged during a pass that is punched out on the fly belongs to that pass:
