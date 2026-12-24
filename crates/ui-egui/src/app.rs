@@ -66,7 +66,6 @@ impl SoundApp {
             take_plan: None,
             take_inputs: Vec::new(),
             take_tail: None,
-            tail_input: std::sync::Arc::default(),
             ui: UiState::default(),
             document_command_status: None,
             audio_health_report: None,
@@ -394,14 +393,6 @@ impl SoundApp {
         // idle or hidden window would finish the take only at the next idle tick, up to a second on.
         if let Some(left) = self.poll_take_tail() {
             ctx.request_repaint_after(left);
-        }
-        // While a punch is in its tail, clicks, keys and wheel turns in every window wait for its
-        // take (see `tail_input`); once it is placed, each window with held input gets a frame.
-        self.tail_input.set_holding(self.take_tail.is_some());
-        if self.take_tail.is_none() {
-            for id in self.tail_input.waiting() {
-                ctx.request_repaint_of(id);
-            }
         }
         // A state given again unchanged moves only the generations, which the player must have too.
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
