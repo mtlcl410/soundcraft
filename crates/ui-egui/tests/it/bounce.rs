@@ -272,6 +272,27 @@ fn bounce_does_not_publish_when_recording_is_queued_in_the_same_frame() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn bounce_does_not_publish_when_recording_is_queued_before_return_to_zero_in_the_same_frame() {
+    let dir = scratch("bounce-record-rtz-race");
+    let path = dir.join("Mix.wav");
+    let mut h = harness();
+    let app = h.state_mut();
+    soundcraft_ui_egui::bounce::start(app, &json!({"path": path, "start": 0, "end": 1024}));
+    assert!(app.bounce.is_some());
+    // A Record enqueued before the bounce's command gate, then Return to Zero in the same batch,
+    // which turns it into a Record that keeps the selection it was asked with.
+    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::Record);
+    app.run("transport.rtz", json!({})).unwrap();
+    assert!(app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::RecordInto(_))));
+    soundcraft_ui_egui::bounce::step(app, &egui::Context::default());
+    assert!(app.bounce.is_none());
+    assert!(!path.exists());
+    assert!(app.ui.status.contains("before recording"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn quit_during_publication_reissues_close_without_approving_unsaved_changes() {
     let dir = scratch("bounce-publish-quit");
     let path = dir.join("Mix.wav");
