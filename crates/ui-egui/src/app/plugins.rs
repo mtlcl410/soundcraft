@@ -351,6 +351,12 @@ impl SoundApp {
             return;
         };
         reports.extend(p.idle());
+        // A plugin window's edit while a punch is in its tail comes after the take, as an edit
+        // made in the app does (`settle_take_tail_for`).
+        if !reports.is_empty() && self.take_tail.is_some() {
+            self.settle_take_tail();
+        }
+        let Some(p) = &self.player else { return };
         let (edits, states, missed) =
             editor_changes(&mut self.editor_states, reports, p.changed_states(), |(t, slot)| !p.editor_open(t, slot), |due| p.capture_states_of(due));
         self.finish_editor_capture(edits, states, &missed);
