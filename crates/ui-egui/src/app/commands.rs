@@ -41,12 +41,31 @@ impl SoundApp {
     /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
     /// an export, which then hold it, and before the document is replaced (`replacing`; the
     /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
-    /// new one. Stop's take is a step of its own, so it is placed before an edit, Undo, Redo or
-    /// Copy too: they find it, and an edit that took its track away would otherwise lose the take
-    /// and its file. Such a command waits for the rest of the tail, as a save does.
+    /// new one. Stop's take is a step of its own, so it is placed before an edit, Undo, Redo or a
+    /// copy of what the session holds (Copy, the MIDI copies, a score, a track preset) too: they
+    /// find it, and an edit that took its track away would otherwise lose the take and its file.
+    /// Such a command waits for the rest of the tail, as a save does. A gesture that edits the
+    /// engine straight (a gain-line drag, a fader or knob, a note dragged in the MIDI Editor) and
+    /// is made within the tail sorts before the take in the undo history: nothing is lost.
     fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
         let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
-        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy", "window.import_aaf"].iter().any(|p| id.starts_with(p)) {
+        if replacing
+            || edits
+            || [
+                "session.save",
+                "file.bounce",
+                "file.export",
+                "edit.copy",
+                "midi.range_copy",
+                "midi.notes_copy",
+                "file.print_score",
+                "file.send_to_sibelius",
+                "track.save_preset",
+                "window.import_aaf",
+            ]
+            .iter()
+            .any(|p| id.starts_with(p))
+        {
             self.settle_take_tail();
         }
     }
