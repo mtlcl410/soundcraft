@@ -2922,7 +2922,7 @@ mod tests {
                 app.run("edit.select", json!({"start": 48_000, "end": 96_000})).unwrap();
                 app.ui.record_offset = -142;
                 let track = app.engine.session().tracks[0].id;
-                app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1 }]);
+                app.begin_recording(vec![soundcraft_engine::io::Take { track, path: file.clone(), channels: 1, input_offset: 0 }]);
                 // The playhead is folded into the loop: just past its start.
                 app.engine.transport.position = 48_000 + into_round as i64;
                 app.stop_play();
