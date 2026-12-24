@@ -96,6 +96,15 @@ pub(crate) fn moved(open: Option<&str>, now: Option<&str>) -> bool {
     open.zip(now).is_some_and(|(open, now)| open != now)
 }
 
+/// Whether an input opened as the system default under audio system `system` is compared with the
+/// default of the moment (see [`moved`]): only with no input `chosen`, and only on Core Audio, where
+/// the input opens at launch and the system default input can change; ASIO has no system default,
+/// and cpal's ASIO host lists no other driver while one is loaded.
+#[cfg(not(target_os = "freebsd"))]
+pub(crate) fn checks_default_input(system: &str, chosen: bool) -> bool {
+    system == "CoreAudio" && !chosen
+}
+
 /// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
 /// read. Only formats the playback path can convert are considered.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
@@ -505,6 +514,10 @@ mod tests {
     #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn the_default_input_moved_only_to_another_known_device() {
+        assert!(checks_default_input("CoreAudio", false));
+        assert!(!checks_default_input("CoreAudio", true), "an input chosen by name is not the default");
+        assert!(!checks_default_input("ASIO", false), "ASIO has no system default input");
+        assert!(!checks_default_input("WASAPI", false), "the input does not open at launch there");
         assert!(moved(Some("BuiltInMicrophoneDevice"), Some("RMEUSBDevice-200-23693403")));
         assert!(!moved(Some("RMEUSBDevice-200-23693403"), Some("RMEUSBDevice-200-23693403")), "still the default");
         assert!(!moved(None, Some("BuiltInMicrophoneDevice")), "the open input's identity is unknown");
