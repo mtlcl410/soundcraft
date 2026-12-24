@@ -23,6 +23,7 @@ pub mod inspect;
 pub mod io;
 #[cfg(test)]
 mod live;
+mod reserved_step;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
@@ -599,6 +600,9 @@ pub struct Engine {
     /// The document the tap series' undo step restores and the one its last change left: later taps join that step
     /// while it is the last one and the document hasn't changed since, apart from navigation.
     tap_step: Option<(Arc<Session>, Arc<Session>)>,
+    /// The snapshot of the "Record" step reserved for a take still in its punch tail (see
+    /// [`Engine::reserve_record_step`]).
+    reserved_record: Option<Arc<Session>>,
     /// The tick of the tempo change the current tap series sets; a tap that lands on another one starts a new series.
     tap_event: Option<i64>,
     /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
@@ -812,6 +816,7 @@ impl Engine {
             merge_backup: None,
             tap_times: Vec::new(),
             tap_step: None,
+            reserved_record: None,
             tap_event: None,
             undo_name: None,
             merge_start: None,
@@ -1058,6 +1063,7 @@ impl Engine {
         self.clear_auditions();
         self.inserts_retaken += 1;
         self.undo.clear();
+        self.reserved_record = None;
         self.redo.clear();
         self.renew_state_generations();
         self.merge_key = None;
@@ -1267,6 +1273,9 @@ impl Engine {
 
     /// Restore the previous document while retaining current edit mode, tool, view, Options settings and live input flags.
     pub fn undo(&mut self) -> bool {
+        if self.reserved_on_top() {
+            return false;
+        }
         let Some(h) = self.undo.pop() else { return false };
         // The newest step is now another edit's: the gesture's next tick starts a step of its own.
         self.merge_key = None;
@@ -1474,9 +1483,14 @@ impl Engine {
     /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
     /// tracks, such as the previous take, goes on.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        if !self.transport.recording {
-            return false;
-        }
+        self.transport.recording && self.waits_for_take(id)
+    }
+
+    /// The commands [`Self::blocked_while_recording`] holds back. They wait for a take still in its
+    /// punch tail as well (a "Record" step reserved, [`Self::reserve_record_step`]) when they
+    /// come straight to the engine: the app places the take before any command it runs, but an
+    /// edit made on the engine directly could otherwise take the take's track away first.
+    fn waits_for_take(&self, id: &str) -> bool {
         match id {
             "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" => true,
             "track.new" | "track.duplicate" | "track.delete" => true,
@@ -1499,6 +1513,9 @@ impl Engine {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         if self.blocked_while_recording(id) {
             return Err(EngineError::Disabled(id.to_string(), "stop recording first".into()));
+        }
+        if self.reserved_record.is_some() && self.waits_for_take(id) {
+            return Err(EngineError::Disabled(id.to_string(), "the take is still being placed".into()));
         }
         if let Err(reason) = (spec.enabled)(self) {
             // A call that names its targets (tracks, clips, a range) does not need a selection;
