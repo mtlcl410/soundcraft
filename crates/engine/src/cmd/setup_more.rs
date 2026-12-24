@@ -311,7 +311,13 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if action == "default_inputs" {
         let channels = usize::try_from(i64_or(p, "channels", 0).clamp(0, soundcraft_mix::MAX_HARDWARE_CHANNELS as i64)).unwrap_or(0);
-        default_inputs(e.session_mut(), channels);
+        // A Default that changes nothing adds no undo step: try it on a copy first.
+        let mut probe = e.session().clone();
+        default_inputs(&mut probe, channels);
+        let routes = |s: &Session| s.tracks.iter().map(|t| t.mixer.input.clone()).collect::<Vec<_>>();
+        if probe.inputs != e.session().inputs || routes(&probe) != routes(e.session()) {
+            default_inputs(e.session_mut(), channels);
+        }
         return Ok(io_state(e.session()));
     }
     if action == "default_outputs" {
@@ -489,7 +495,8 @@ fn input_channel(p: &Value, default: u16, format: ChannelFormat) -> Result<u16> 
 /// that numbered input, on the same channels, and the path goes. A path in use with no default
 /// name (a pair off the defaults, or a wider path) stays, and so does one beyond the device's
 /// `channels` inputs (0 when unknown, which keeps every path in use): a numbered input there would
-/// record other channels of a smaller device, while the path's take is refused.
+/// record other channels of a smaller device, while the path's take is refused. A track whose
+/// format differs from its path's (an older or imported session) stays on the path, which stays.
 fn default_inputs(s: &mut Session, channels: usize) {
     for path in std::mem::take(&mut s.inputs) {
         let uses = |route: &Route| matches!(route, Route::Input(name) if name.eq_ignore_ascii_case(&path.name));
@@ -510,8 +517,12 @@ fn default_inputs(s: &mut Session, channels: usize) {
             s.inputs.push(path);
             continue;
         };
-        for t in s.tracks.iter_mut().filter(|t| uses(&t.mixer.input)) {
+        // A track of another width than the path (an older or imported session) stays on it.
+        for t in s.tracks.iter_mut().filter(|t| uses(&t.mixer.input) && t.format == path.format) {
             t.mixer.input = Route::Hardware(default.clone());
+        }
+        if s.tracks.iter().any(|t| uses(&t.mixer.input)) {
+            s.inputs.push(path);
         }
     }
 }

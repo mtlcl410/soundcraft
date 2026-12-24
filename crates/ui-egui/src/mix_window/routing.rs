@@ -142,10 +142,10 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
     });
 }
 
-/// The first and last input (1-based) of a numbered input route: "In 7" or "In 7-8", in any case.
+/// The first and last input (1-based) of a numbered input route: "In 7" or "In 7-8", spelled as
+/// recording reads it ("in 7" is not a numbered input there).
 fn numbered_input(name: &str) -> Option<(usize, usize)> {
-    let rest = name.get(..3).filter(|prefix| prefix.eq_ignore_ascii_case("in "))?;
-    let range = &name[rest.len()..];
+    let range = name.strip_prefix("In ")?;
     let (first, last) = range.split_once('-').unwrap_or((range, range));
     let (first, last) = (first.trim().parse::<usize>().ok()?, last.trim().parse::<usize>().ok()?);
     (first >= 1 && last >= first).then_some((first, last))
@@ -196,14 +196,19 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         // The default input paths: every input for a mono track, the pairs In 1-2, In 3-4 … for a
         // stereo one (blocks of its width for a wider one). A range off those that a track already
         // uses (an older session's In 2-3) stays listed, so the sessions that use it keep working
-        // and can share it. A device narrower than the track still offers the first block: a
-        // one-input device records that input on both sides of a stereo track.
-        let mut firsts: Vec<usize> = (0..(channels / width).max(1)).map(|block| block * width + 1).collect();
-        firsts.extend(app.engine.session().tracks.iter().filter(|t| t.channels().max(1) == width).filter_map(|t| match &t.mixer.input {
-            Route::Hardware(name) => {
-                numbered_input(name).filter(|&(first, last)| last + 1 - first == width && last <= channels).map(|(first, _)| first)
+        // and can share it, and so does the block a single stored input starts (an older session's
+        // "In 2" on a stereo track records In 2-3). A one-input device still offers a wider track
+        // its first block: that input is recorded on every channel of a stereo track on In 1-2. A
+        // device with more inputs but fewer than the track's width offers none.
+        let blocks = if channels >= width { channels / width } else { usize::from(channels == 1) };
+        let mut firsts: Vec<usize> = (0..blocks).map(|block| block * width + 1).collect();
+        firsts.extend(app.engine.session().tracks.iter().filter(|t| t.channels().max(1) == width).filter_map(|t| {
+            match &t.mixer.input {
+                Route::Hardware(name) => numbered_input(name)
+                    .filter(|&(first, last)| (last + 1 - first == width || first == last) && first + width - 1 <= channels)
+                    .map(|(first, _)| first),
+                _ => None,
             }
-            _ => None,
         }));
         firsts.sort_unstable();
         firsts.dedup();
@@ -223,9 +228,11 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         };
         if let Some(track) = app.engine.session().track(id)
             && let Route::Hardware(name) | Route::Input(name) = &track.mixer.input
-            && !fixed
-                .iter()
-                .any(|(_, value)| value.eq_ignore_ascii_case(name) || (matches!(track.mixer.input, Route::Hardware(_)) && starts_at(value, name)))
+            && !fixed.iter().any(|(_, value)| match &track.mixer.input {
+                // Recording reads numbered inputs case-sensitively, named paths in any case.
+                Route::Hardware(_) => value == name || starts_at(value, name),
+                _ => value.eq_ignore_ascii_case(name),
+            })
         {
             fixed.push((format!("{name} ({})", crate::localization::text("Unavailable")), name.clone()));
         }
@@ -391,6 +398,44 @@ mod tests {
     /// On a device with one input a stereo track still offers In 1-2, which records that input on
     /// both sides; an older session's "In 3" on a stereo track is the In 3-4 row, not unavailable;
     /// a named path beyond the device is shown as unavailable rather than left out.
+    /// Rows a track wider than the device gets, and stored names read as recording reads them: a
+    /// 5.1 track on two inputs gets no "In 1-6", an older session's stereo "In 2" on eight inputs
+    /// records In 2-3 and is that row, "in 3" records In 1-2 so it is unavailable, and so is a mono
+    /// "In 3" on two inputs.
+    #[test]
+    fn the_input_menu_lists_only_inputs_that_record_what_they_say() {
+        let _palette = crate::theme::lock_test_palette();
+        let mut wrong = Vec::new();
+        for (format, input, channels, label, listed) in [
+            ("5.1", "none", 2, "In 1-6", false),
+            ("stereo", "none", 1, "In 1-2", true),
+            ("stereo", "In 2", 8, "In 2-3", true),
+            ("stereo", "In 2", 8, "In 2 (Unavailable)", false),
+            ("stereo", "in 3", 8, "in 3 (Unavailable)", true),
+            ("mono", "In 3", 2, "In 3 (Unavailable)", true),
+        ] {
+            let mut engine = soundcraft_engine::Engine::default();
+            engine.execute("track.new", &json!({"format": format})).unwrap();
+            let id = engine.session().tracks[0].id;
+            engine.execute("track.input", &json!({"tracks": [id.0], "input": input})).unwrap();
+            let app = SoundApp::new(engine, None, Services::default());
+            let mut h = Harness::builder().with_size(egui::vec2(360.0, 900.0)).with_max_steps(32).build_ui_state(
+                move |ui, app: &mut SoundApp| {
+                    let button = ui.button("Choose input");
+                    egui::Popup::menu(&button).show(|ui| route_menu(app, ui, id, true, channels));
+                },
+                app,
+            );
+            h.run();
+            h.get_by_label("Choose input").click();
+            h.run();
+            if h.query_by_label(label).is_some() != listed {
+                wrong.push(format!("{format} on {input}, {channels} inputs: {label} listed should be {listed}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn a_stereo_tracks_input_menu_offers_the_input_it_records() {
         let _palette = crate::theme::lock_test_palette();

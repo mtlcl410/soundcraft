@@ -310,6 +310,27 @@ mod record_tests {
         assert_eq!(plan_takes(&e, dir, 8).unwrap()[0].1, [6, 7]);
     }
 
+    /// Default keeps a track whose format differs from its path's (an older or imported session) on
+    /// that path, and a Default that changes nothing adds no undo step.
+    #[test]
+    fn default_inputs_keeps_a_track_of_another_format_and_adds_no_empty_undo_step() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "stereo", "In 1-2");
+        let mono = armed(&mut e, "Mono", "mono", "In 1");
+        e.execute("setup.io", &json!({"action": "create_input", "name": "Pair", "format": "stereo", "first_channel": 2})).unwrap();
+        e.execute("track.input", &json!({"track": keys.0, "input": "Pair"})).unwrap();
+        // `track.input` refuses a path of another format; an older session can still hold one.
+        e.session_mut().tracks.iter_mut().find(|t| t.id == mono).unwrap().mixer.input = soundcraft_model::Route::Input("Pair".into());
+        e.execute("setup.io", &json!({"action": "default_inputs", "channels": 8})).unwrap();
+        let input = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.input.clone();
+        assert_eq!(input(&e, keys), soundcraft_model::Route::Hardware("In 3-4".into()));
+        assert_eq!(input(&e, mono), soundcraft_model::Route::Input("Pair".into()), "a mono track on a stereo path stays");
+        assert!(e.session().inputs.iter().any(|p| p.name == "Pair"), "the path it uses stays");
+        let steps = e.undo.len();
+        e.execute("setup.io", &json!({"action": "default_inputs", "channels": 8})).unwrap();
+        assert_eq!(e.undo.len(), steps, "nothing changed, no undo step");
+    }
+
     #[test]
     fn armed_tracks_get_new_take_files_used_in_place() {
         let dir = std::env::temp_dir().join(format!("soundcraft-takes-{}", std::process::id()));
