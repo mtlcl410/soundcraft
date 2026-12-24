@@ -405,7 +405,8 @@ impl SoundApp {
     }
 
     /// Ends the record pass where the transport is now, as a locate ends it: the audio takes of a
-    /// pass in a line are trimmed there too, so nothing the input took in after that point is kept.
+    /// pass in a line at full speed are trimmed there too, so nothing the input took in after that
+    /// point is kept.
     fn finish_recording_at_locate(&mut self, midi_pass: Option<u64>) {
         self.end_record_pass(midi_pass, true);
     }
@@ -445,8 +446,10 @@ impl SoundApp {
         });
         // A pass in a line that a locate ended keeps the record start to the press, inside the
         // punch range when there is one. An empty span keeps nothing: the pass ended before its
-        // punch range began. A pass that went round a loop is laid out as Stop lays it out.
-        let cut_punch = (cut && plan.pass.is_none() && self.play_loop.is_none()).then(|| {
+        // punch range began. A pass that went round a loop is laid out as Stop lays it out, and so
+        // is one recorded below full speed: the input took in more than the playhead moved.
+        let full_speed = self.player.as_ref().is_none_or(|p| p.speed() >= 1.0);
+        let cut_punch = (cut && full_speed && plan.pass.is_none() && self.play_loop.is_none()).then(|| {
             let kept = Range::new(plan.start, stopped_at.max(plan.start));
             plan.punch.map_or(kept, |p| p.intersect(&kept).unwrap_or(Range::point(kept.start)))
         });
@@ -1917,6 +1920,51 @@ mod tests {
             let clips = app.engine.session().track(track).unwrap().clips();
             assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(96_000, pressed)], "{command}: the take to the press");
             assert!(kept, "{command}: its file stays");
+        }
+    }
+
+    /// At half speed the input takes in two samples for each one the playhead moves. A jump keeps
+    /// all of them, as Stop does.
+    #[test]
+    fn a_take_recorded_at_half_speed_is_kept_whole_at_a_jump() {
+        let jumps = [
+            ("transport.stop", json!({})),
+            ("transport.locate", json!({"at": 960_000})),
+            ("transport.rewind", json!({})),
+            ("transport.play_selection", json!({})),
+            ("transport.half_speed", json!({})),
+            ("transport.play", json!({"from": 0})),
+        ];
+        let half_second = std::time::Duration::from_millis(500);
+        for (command, params) in jumps {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            // The silent clock, which runs until the device answers.
+            let (_answer, answered) = std::sync::mpsc::channel();
+            app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+            app.run("transport.half_speed", json!({})).unwrap();
+            app.handle_transport(0.0);
+            std::thread::sleep(half_second);
+            app.handle_transport(0.0);
+            // Record pressed here; half a second of playing is 24 000 samples of input.
+            let start = app.engine.transport.position;
+            let take = std::env::temp_dir().join(format!("soundcraft-half-speed-take-{}.wav", std::process::id()));
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 24_000]] };
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            std::fs::write(&take, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            let takes = vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }];
+            app.take_plan = Some(soundcraft_engine::io::Recording { start, pass: None, punch: None, rate: 48_000, takes });
+            app.engine.transport.recording = true;
+            std::thread::sleep(half_second);
+            app.handle_transport(0.0);
+            app.run(command, params).unwrap();
+            app.handle_transport(0.0);
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(0.0);
+            let _ = std::fs::remove_file(&take);
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| c.end() - c.start).collect();
+            assert_eq!(clips, [24_000], "{command}");
         }
     }
 
