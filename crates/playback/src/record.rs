@@ -471,7 +471,7 @@ impl Recorder {
         {
             use cpal::traits::HostTrait;
             let host = crate::devices::host(audio);
-            if audio.input.is_some() || host.id().name() != "CoreAudio" {
+            if !crate::devices::checks_default_input(host.id().name(), audio.input.is_some()) {
                 return false;
             }
             let now = host.default_input_device().as_ref().and_then(crate::devices::identity);
@@ -482,6 +482,18 @@ impl Recorder {
             let _ = audio;
             false
         }
+    }
+
+    /// Whether a take is being written from this input (armed, through a punch's tail): what
+    /// tells that the input is in use, rather than the transport, which records a MIDI-only pass
+    /// without it.
+    pub fn holds_take(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Whether the input stopped on an internal error (its callback panicked), not a lost device.
+    pub fn broke(&self) -> bool {
+        self.shared.fault.load(Ordering::Relaxed) == BROKEN
     }
 
     pub fn finish(&mut self) -> Takes {
@@ -513,6 +525,21 @@ impl Recorder {
             seen: (0, Instant::now()),
         }
     }
+}
+
+/// Whether the audio input `audio` chooses (none: the default) is listed now. A chosen input that
+/// is not listed would open the default in its place (`devices::device`), which an input lost
+/// while unused must not do without a word.
+#[cfg(not(target_os = "freebsd"))]
+pub fn input_listed(audio: &crate::AudioConfig) -> bool {
+    use cpal::traits::HostTrait;
+    let Some(want) = audio.input.as_deref() else { return true };
+    crate::devices::host(audio).input_devices().is_ok_and(|mut ds| ds.any(|d| crate::devices::device_name(&d).as_deref() == Some(want)))
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn input_listed(audio: &crate::AudioConfig) -> bool {
+    audio.input.is_none()
 }
 
 impl Drop for Recorder {

@@ -96,9 +96,11 @@ impl SoundApp {
     /// opens the default as it is now. An input opened by a record or monitor is the default of
     /// that moment and is not checked again, as before this input opened at launch.
     fn recheck_default_input(&mut self) {
-        if !std::mem::take(&mut self.default_input_unchecked) || self.engine.transport.recording || self.take_tail.is_some() {
+        // An input writing a take stays; the check waits for the next record or monitor.
+        if !self.default_input_unchecked || self.recorder.as_ref().is_some_and(|r| r.holds_take()) || self.take_tail.is_some() {
             return;
         }
+        self.default_input_unchecked = false;
         if let Some(r) = self.recorder.as_ref().filter(|r| r.default_input_moved(&self.ui.audio)) {
             log::info!("the system default input is no longer “{}”; opening the default input now", r.device_name);
             self.recorder = None;
@@ -174,16 +176,29 @@ impl SoundApp {
             }
             return;
         };
-        // An input nobody uses (opened with the output at launch, nothing armed or monitored, no
-        // take finishing its tail) that goes away is closed without a word: nothing was lost, and
-        // the next record or monitor opens an input again, as when none opened at launch. Apply at
-        // another rate, another app changing the device's rate, or an unplug can end it so.
-        if matches!(trouble, Trouble::Device(_)) && !recording && self.take_tail.is_none() && !wants_audio_input(self.engine.session()) {
-            log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
+        // An input nobody uses (opened with the output at launch, writing no take, nothing armed
+        // or monitored) that goes away is closed without a word: nothing was lost, and the next
+        // record or monitor opens an input again, as when none opened at launch. Apply at another
+        // rate or another app changing the device's rate can end it so. The transport is no guide:
+        // a MIDI-only pass records without the input. A chosen input that is no longer listed
+        // (unplugged) is said as before: the next open would take the default in its place.
+        let taking = r.holds_take();
+        if matches!(trouble, Trouble::Device(_))
+            && closes_quietly(taking, self.take_tail.is_some(), wants_audio_input(self.engine.session()), || {
+                soundcraft_playback::record::input_listed(&self.ui.audio)
+            })
+        {
+            if r.broke() {
+                log::warn!("audio input “{}” stopped on an internal error while unused; it opens again on the next record or monitor", r.device_name);
+            } else {
+                log::info!("audio input “{}” went away while unused; it opens again on the next record or monitor", r.device_name);
+            }
             self.recorder = None;
             self.default_input_unchecked = false;
             return;
         }
+        // Only a take written from this input stops; a MIDI-only pass goes on.
+        let recording = recording && taking;
         if recording {
             self.stop_play();
         }
@@ -353,6 +368,13 @@ mod tests {
     }
 }
 
+/// Whether an audio input that went away is closed without a word: it writes no take (`taking`)
+/// and finishes none (`tail`), no track needs it (`wanted`), and the input the configuration
+/// chooses is still `listed` (asked last: it lists the devices).
+fn closes_quietly(taking: bool, tail: bool, wanted: bool, listed: impl FnOnce() -> bool) -> bool {
+    !taking && !tail && !wanted && listed()
+}
+
 /// Whether a track needs the audio input opened: an audio track (or an aux) that is
 /// record-enabled or input-monitored. A MIDI or instrument track listens to MIDI devices, so
 /// arming one does not open an audio device or complain that there is none.
@@ -362,7 +384,7 @@ pub(super) fn wants_audio_input(s: &soundcraft_model::Session) -> bool {
 
 #[cfg(test)]
 mod audio_input_tests {
-    use super::wants_audio_input;
+    use super::{closes_quietly, wants_audio_input};
     use soundcraft_model::{ChannelFormat, Session, TrackKind};
 
     /// Measured on Windows 11 (RME native ASIO): back at 48 kHz from a rate the input had not
@@ -386,10 +408,11 @@ mod audio_input_tests {
     }
 
     /// The input opened with the output at launch goes away (Apply at another rate, another app
-    /// changing the rate, an unplug) while no track is armed or monitored: nobody used it, so the
-    /// next record or monitor opens an input again instead of being refused until Reconnect.
+    /// changing the rate) while no track is armed or monitored: nobody used it, so it is closed
+    /// without a word and nothing blocks the next record or monitor from opening an input (the
+    /// open itself needs a player, which this test has none of).
     #[test]
-    fn an_idle_input_that_goes_away_opens_again_on_the_next_record() {
+    fn an_idle_input_that_goes_away_is_closed_and_does_not_block_the_next_arm() {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
         app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
         app.watch_input();
@@ -398,15 +421,74 @@ mod audio_input_tests {
         assert_eq!(app.ui.status, "", "nothing to act on: the next record opens an input");
     }
 
-    /// The input opened with the output is checked against the system default input once, at
-    /// the first record or monitor; one whose device identity is unknown stays open.
+    /// A MIDI-only pass records without the audio input: losing the input opened at launch does
+    /// not stop it.
     #[test]
-    fn the_input_opened_at_launch_is_checked_against_the_default_once() {
+    fn a_midi_only_pass_goes_on_when_the_unused_input_goes_away() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        let s = app.engine.session_mut();
+        let keys = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+        s.track_mut(keys).unwrap().mixer.record_arm = true;
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.engine.transport.recording = true;
+        app.engine.transport.playing = true;
+        app.watch_input();
+        assert!(app.engine.transport.recording, "the MIDI take goes on: {}", app.ui.status);
+        assert!(app.recorder.is_none(), "the lost input is closed");
+    }
+
+    /// An input chosen by name that is no longer listed (unplugged) while unused is said, as
+    /// before: opened again on the next arm it would be the system default in its place.
+    #[test]
+    fn a_chosen_input_that_is_gone_while_unused_is_said() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.input = Some("No Such Mic (test)".into());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.watch_input();
+        assert!(app.recorder.is_none());
+        assert!(app.recorder_failed, "the next arm must not open the default in its place");
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    /// A punch's tail still takes in after Stop with every track disarmed: the input is in use, so
+    /// losing it ends the take and is said, as before.
+    #[test]
+    fn an_input_lost_in_a_punch_tail_is_said() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        app.take_tail = Some(crate::TakeTail { until: web_time::Instant::now(), midi_pass: None, play_loop: None, record_offset: 0 });
+        app.watch_input();
+        assert!(app.take_tail.is_none(), "the take ends with what it took in");
+        assert!(app.recorder_failed, "{}", app.ui.status);
+        assert!(app.ui.status.starts_with("Audio input:"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn only_an_input_nobody_uses_is_closed_without_a_word() {
+        let listed = || true;
+        assert!(closes_quietly(false, false, false, listed));
+        assert!(!closes_quietly(true, false, false, listed), "it writes a take");
+        assert!(!closes_quietly(false, true, false, listed), "a punch's tail takes in");
+        assert!(!closes_quietly(false, false, true, listed), "a track is armed or monitored");
+        assert!(!closes_quietly(false, false, false, || false), "the chosen input is gone: the default would open in its place");
+        assert!(!closes_quietly(true, false, false, || panic!("devices listed although the input is in use")));
+    }
+
+    /// The input opened with the output is checked against the system default once, at the first
+    /// record or monitor that comes while it writes no take and finishes none: the check is not
+    /// used up while a punch's tail runs. (Whether it reopens is `Recorder::default_input_moved`'s, tested
+    /// in the playback crate.)
+    #[test]
+    fn the_default_input_check_waits_for_a_take_to_finish() {
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
         app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
         assert!(app.default_input_unchecked, "opened with the output");
+        app.take_tail = Some(crate::TakeTail { until: web_time::Instant::now(), midi_pass: None, play_loop: None, record_offset: 0 });
         app.ensure_input();
-        assert!(!app.default_input_unchecked, "checked at the first record or monitor");
+        assert!(app.default_input_unchecked, "kept while the tail runs");
+        app.take_tail = None;
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked at the next record or monitor");
         assert!(app.recorder.is_some(), "an input of unknown identity is not taken for another device");
         app.set_audio_input(None);
         assert!(!app.default_input_unchecked, "nothing opened with the output");
