@@ -951,6 +951,7 @@ mod tests {
 
     /// A loop take as long as the engine plays from disk (2^23 samples) does so once Stop places
     /// it, from its own take file; the shorter last take of the same recording is read into memory.
+    /// The recorder's file, which the clip on the track is cut from, plays from disk too.
     #[test]
     fn a_long_loop_take_streams_after_stop() {
         const PASS: usize = 1 << 23;
@@ -978,8 +979,11 @@ mod tests {
         let s = app.engine.session();
         let takes: Vec<_> =
             s.sources.iter().map(|x| (x.name.as_str(), soundcraft_mix::streamed(s.pool.get(x.id).unwrap()).is_some(), x.frames)).collect();
-        assert_eq!(takes, [("Take_01-01", true, PASS as u64), ("Take_01-02", false, (PASS * 3 / 4) as u64)]);
-        assert!(s.sources.iter().all(|x| !x.unsaved && std::path::Path::new(&x.path).is_file()), "each take is a file of its own");
+        let recorded = ("Take_01", true, (PASS * 7 / 4) as u64);
+        assert_eq!(takes, [("Take_01-01", true, PASS as u64), ("Take_01-02", false, (PASS * 3 / 4) as u64), recorded]);
+        assert!(s.sources.iter().all(|x| !x.unsaved && std::path::Path::new(&x.path).is_file()), "each take is a file on disk");
+        let cut: Vec<_> = s.tracks[0].clips().iter().map(|c| (c.source(), c.source_offset())).collect();
+        assert_eq!(cut, [(Some(s.sources[2].id), pass)], "cut from the recorder's file, after the first pass");
         let clips: Vec<_> = s.tracks[0].clips().iter().map(|c| (c.name.as_str(), c.start, c.end())).collect();
         assert_eq!(clips, [("Take_01-02", 0, pass * 3 / 4)], "the last take is on the track");
         assert!(app.ui.status.contains('2'), "two takes: {}", app.ui.status);
