@@ -1130,8 +1130,8 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> std:
             let inputs: Vec<usize> = if t.mixer.input == soundcraft_model::Route::None {
                 vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
             } else if input_channels == 1 && first == 0 {
-                // A one-channel microphone goes to every channel of the track, as monitoring does:
-                // no other input can be meant.
+                // A one-channel microphone goes to every channel of a track on its first channel, which
+                // is also what monitoring plays in this one case: no other input can be meant.
                 vec![0; t.channels()]
             } else {
                 (0..t.channels()).map(|k| first.saturating_add(k)).collect()
