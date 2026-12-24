@@ -1241,6 +1241,11 @@ impl AudioState {
             return;
         }
         let first = main_first_channel(&self.session, channels);
+        // The input this callback reads is kept at its target depth first: a backlog would delay
+        // the monitor for as long as it lasted (see `InputRing::settle`).
+        if let Some(ring) = &self.input {
+            ring.settle(callback_frames as f64 * step, self.session.sample_rate.hz());
+        }
         if !midi_live {
             self.drop_midi();
         }

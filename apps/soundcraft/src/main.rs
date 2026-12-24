@@ -527,12 +527,16 @@ fn main() -> eframe::Result {
     };
     let create_app = move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-        let player = if no_audio {
-            None
+        // Where the input is the output's device on ASIO or Core Audio, it opens before the
+        // output (see `SoundApp::open_audio_devices`); otherwise on the first record or monitor.
+        let (player, input) = if no_audio {
+            (None, None)
         } else {
-            Some(soundcraft_playback::Player::with_generations(engine.session_arc(), engine.state_generations(), &prefs.audio))
+            let (player, input) = SoundApp::open_audio_devices(engine.session_arc(), &prefs.audio);
+            (Some(player), input)
         };
         let mut app = SoundApp::new(engine, player, services());
+        app.set_audio_input(input);
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());

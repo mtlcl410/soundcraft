@@ -593,7 +593,9 @@ pub struct SoundApp {
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     player: Option<Player>,
-    /// Input capture, opened on first record.
+    /// Input capture: opened with the output where the input and output callbacks run in the
+    /// order the streams opened (ASIO, Core Audio) and both are one device, else on the next record
+    /// or input monitoring.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
@@ -611,6 +613,9 @@ pub struct SoundApp {
     /// No frame has looked for the output device's answer yet: the status line may hold notices
     /// from before the first frame.
     before_first_frame: bool,
+    /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
     /// When the MIDI ports were last looked for (app uptime, seconds).

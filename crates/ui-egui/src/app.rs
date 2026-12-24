@@ -52,6 +52,7 @@ impl SoundApp {
             output_wait_said: false,
             presses_after_panels: Vec::new(),
             before_first_frame: true,
+            input_problem: None,
             midi_inputs: None,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),

@@ -19,7 +19,7 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | Choose playback device | ✅ Playback Engine | ✅ Setup › Playback Engine and `ui.audio_device` (verified with an RME UFX and the built-in speakers; the window shows a choice made by command) | ✅ Setup › Playback Engine (WASAPI, ASIO) | 🟡 (not yet verified) | 🟡 (not yet verified) | ❌ |
 | Choose input device | ✅ | ✅ Setup › Playback Engine and `ui.audio_device` (verified with an RME UFX and a second input device) | ✅ (WASAPI, ASIO) | 🟡 (not yet verified) | ❌ no recording | ❌ |
 | Buffer size (32–2048) | ✅ | 🟡 device buffer when the driver allows it (16–2048 verified on an RME UFX, whose driver allows 15–3072); outside the driver's range the default buffer, and the Playback Engine says so; mix in 512-sample blocks | 🟡 device buffer 16–8192 (verified 128 on ASIO, 256 on WASAPI); mix in 512-sample blocks | 🟡 (not yet verified) | 🟡 | ❌ |
-| Duplex stream on one clock | ✅ | ❌ separate input/output streams | ❌ | ❌ | ❌ | ❌ |
+| Duplex stream on one clock | ✅ | ❌ separate cpal input and output streams; on one device the input opens first, and on an RME UFX the input callback was measured running first in the same IO cycle (64 to 1024 frames), which the HAL does, not the code (measured, not guaranteed) | ❌ | ❌ | ❌ | ❌ |
 | Hardware I/O mapping (I/O Setup to physical channels) | ✅ | 🟡 named output paths; Core Audio opens every output (a path on outputs 3–4, ADAT outputs 17–22 and a live channel change verified on an RME UFX; Unavailable on a 2-channel device) | 🟡 named outputs limited to the opened main-mix width (WASAPI checked on a TASCAM Model 12) | 🟡 named outputs limited to the opened main-mix width; unverified | 🟡 named outputs limited to the opened main-mix width; unverified | ❌ |
 | Audio load and dropout meter (System Usage) | ✅ | 🟡 (not yet verified) | 🟡 (not yet verified) | 🟡 (not yet verified) | 🟡 (not yet verified) | ❌ not measured |
 | Low-latency monitoring | ✅ | ❌ (`options.low_latency_monitoring` is a stored flag) | ❌ | ❌ | ❌ | ❌ |
@@ -78,6 +78,8 @@ Legend: ✅ works · 🟡 partial · ❌ missing.
 | 2026-12-18 | minor | Named output paths route to hardware channels; Core Audio opens every output of an interface (verified on an RME UFX) |
 | 2026-12-11 | minor | MIDI input devices can be switched off with `setup.midi_input_devices` as in Setup › Playback Engine (#1753) |
 | 2026-12-08 | minor | Latency reporting: the Playback Engine, `ui.audio_device` and `setup.playback_engine` show the input and output latency cpal reports; record offset compensation remains |
+| 2026-12-01 | minor | Duplex row back to ❌: the input-first callback order is measured on an RME UFX, not guaranteed by the code |
+| 2026-11-25 | minor | Core Audio: input opened before output on one device; input-first callback order measured on an RME UFX, not guaranteed (Duplex stays ❌) |
 | 2026-11-25 | minor | Choosing the playback and input device verified on macOS; the Playback Engine shows a choice made by command; buffer sizes 16–2048 verified on Core Audio; a size the driver does not take is reported with its range (#1757) |
 | 2026-11-18 | minor | MIDI input devices (`midir`): live play-through to record-enabled MIDI and instrument tracks (notes, pedal, controllers, pitch bend, aftertouch), MIDI recording into clips, per-track device and channel, device switches in Playback Engine; guide in `midi-input.md` |
 | 2026-10-30 | minor | Record to disk: takes are written to disk as they record (#84) and long takes continue in a new file (#888) |

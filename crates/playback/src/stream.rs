@@ -172,17 +172,23 @@ pub(crate) fn output_width(host: &str, main_width: u16) -> u16 {
 /// except every channel up to the hardware path limit on Core Audio; at least stereo when
 /// available), and the chosen buffer size when the device allows it. On Core Audio the wider
 /// output keeps the rate the main mix's width would have opened at, so an interface that offers
-/// only its full width opens at the rate it runs at (see [`pick_device_output_config`]). The
+/// only its full width opens at the rate it runs at (see [`pick_device_output_config`]). `found`
+/// is the output device when the caller already looked it up (see [`devices::open_in_order`]). The
 /// audio system's name (cpal's) comes with it, from the host the device was found on, which does
 /// not depend on the device's own id.
 pub(crate) fn open_device(
     want_rate: u32,
     want_ch: u16,
     cfg: &AudioConfig,
+    found: Option<&cpal::Device>,
 ) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
     use cpal::traits::DeviceTrait;
+    // The host `found` was looked up on too (see `Player::with_input`).
     let host = devices::host(cfg);
-    let device = devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?;
+    let device = match found {
+        Some(d) => d.clone(),
+        None => devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
+    };
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate, all channels on Core Audio at the rate
     // the main mix's width would use; else the device default (we resample).
@@ -248,6 +254,33 @@ pub(crate) fn pick_device_output_config(
         None => current()?,
     };
     pick_output_config(configs, &[rate], width)
+}
+
+/// Bring the driver of `device` to the first of `rates` it offers when the device was listed at
+/// another rate, and say whether it tried (the caller then lists the devices again). Used on ASIO
+/// only: cpal's ASIO host keeps the channel counts and buffer range a driver reported when it was
+/// listed, and sets a new rate only when a stream is built. An output of up to two channels at the
+/// driver's default buffer is built for that and dropped at once, never started; the driver keeps
+/// the rate. An RME Fireface UFX on its own driver on Windows 11, listed again at 96 kHz after a
+/// rate set this way, reports 22 inputs and outputs and 512..=512 frames, against 30 and 256..=256
+/// at 48 kHz.
+pub(crate) fn set_driver_rate(device: &cpal::Device, rates: &[u32]) -> bool {
+    use cpal::traits::DeviceTrait;
+    let Ok(listed) = device.default_output_config() else { return false };
+    let configs: Vec<cpal::SupportedStreamConfigRange> = device.supported_output_configs().map(|configs| configs.collect()).unwrap_or_default();
+    let Some(rate) = rates.iter().copied().find(|r| configs.iter().any(|c| c.contains_rate(*r))) else { return false };
+    if listed.sample_rate() == rate {
+        return false;
+    }
+    let config = cpal::StreamConfig { channels: listed.channels().min(2), sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+    // Never started, so the callback never runs; dropped, it hands the driver back.
+    let built = device.build_output_stream_raw(config, listed.sample_format(), |_: &mut cpal::Data, _: &cpal::OutputCallbackInfo| {}, |_| {}, None);
+    match built {
+        Ok(_) => log::info!("audio driver set from {} Hz to {rate} Hz before the input opens", listed.sample_rate()),
+        // The rate is set before the buffers are made, so it may have taken even so.
+        Err(e) => log::info!("audio driver: setting {rate} Hz before the input opens: {e}"),
+    }
+    true
 }
 
 /// Pick the output configuration for the first requested rate the device offers (the configured

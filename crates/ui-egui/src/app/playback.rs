@@ -243,6 +243,10 @@ impl SoundApp {
                 Ok(takes) => takes,
                 Err(err) => {
                     self.ui.status = crate::localized_format!("Cannot record: {err}", err = err);
+                    // For want of an input: said until one opens (`input_back`).
+                    if self.recorder.is_none() {
+                        self.input_problem = Some(self.ui.status.clone());
+                    }
                     return;
                 }
             }
@@ -1103,9 +1107,14 @@ impl SoundApp {
                     }
                     self.meter_snapshot.loudness = soundcraft_mix::Loudness::default();
                     self.sim = None;
-                    // The old capture belongs to the replaced document, never to the new one.
-                    self.recorder = None;
-                    self.recorder_failed = false;
+                    // The old capture belongs to the replaced document, never to the new one. The
+                    // input stream stays open: reopened now it would open after the output and,
+                    // where callbacks run in open order, monitor a device cycle late (see
+                    // `open_audio_devices`).
+                    match &mut self.recorder {
+                        Some(r) => drop(r.finish()),
+                        None => self.recorder_failed = false,
+                    }
                     self.punch = None;
                     self.gesture = None;
                     self.touched.clear();
