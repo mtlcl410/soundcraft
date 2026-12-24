@@ -755,7 +755,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         // Read when the window opens, the device choice changes or a stream opens or closes, not
         // on every frame.
         let lookup_id = clock_lookup_id();
-        let lookup = cached_lookup(ui.data(|d| d.get_temp::<ClockLookup>(lookup_id)), &app.ui.audio, streams_open(app), ClockLookup::read);
+        let lookup = cached_lookup(
+            ui.data(|d| d.get_temp::<ClockLookup>(lookup_id)),
+            &ClockLookup::key(app),
+            app.uptime,
+            ClockLookup::read_found,
+            soundcraft_playback::devices::default_output_clock,
+        );
         ui.data_mut(|d| d.insert_temp(lookup_id, lookup.clone()));
         let output = clock_output(app, &lookup);
         let input = clock_input(app, &lookup);
@@ -915,14 +921,24 @@ fn latency_line(app: &SoundApp) -> String {
     crate::localized_format!("output {} · input {}", show(output), show(input))
 }
 
-/// What the clock check reads from the audio system (see
-/// [`soundcraft_playback::devices::clock_lookup`]) for the device choice `cfg`, read while a
-/// stream was `open` or not (on ASIO an open stream changes what can be read).
+/// What a clock lookup is read for: the device choice `cfg`, whether a stream was `open` (on ASIO
+/// an open stream changes what can be read), whether the input is read (`read_input`: none is
+/// open) and whether the player is `on_default` (its default output is read).
 #[derive(Clone, Debug, PartialEq)]
-struct ClockLookup {
+struct LookupKey {
     cfg: soundcraft_playback::AudioConfig,
     open: bool,
+    read_input: bool,
+    on_default: bool,
+}
+
+/// What the clock check reads from the audio system (see
+/// [`soundcraft_playback::devices::clock_lookup`]) for `key`, at `read_at` (app uptime, seconds).
+#[derive(Clone, Debug, PartialEq)]
+struct ClockLookup {
+    key: LookupKey,
     found: soundcraft_playback::devices::ClockLookup,
+    read_at: f64,
 }
 
 /// A device as the clock check sees it: its name (the status line's note is said once per pair of
@@ -935,33 +951,57 @@ fn clock_lookup_id() -> egui::Id {
 }
 
 impl ClockLookup {
-    fn read(cfg: &soundcraft_playback::AudioConfig, open: bool) -> Self {
-        ClockLookup { cfg: cfg.clone(), open, found: soundcraft_playback::devices::clock_lookup(cfg, open) }
+    fn read_found(key: &LookupKey) -> soundcraft_playback::devices::ClockLookup {
+        soundcraft_playback::devices::clock_lookup(&key.cfg, key.open, key.read_input, key.on_default)
     }
 
-    /// [`Self::read`] for the app's device choice and open streams.
+    /// What the app's device choice and open streams are read for.
+    fn key(app: &SoundApp) -> LookupKey {
+        LookupKey {
+            cfg: app.ui.audio.clone(),
+            open: streams_open(app),
+            read_input: app.recorder.is_none(),
+            on_default: app.player.as_ref().is_some_and(|p| !p.silent && p.on_default),
+        }
+    }
+
+    /// Read now, for the status line and the commands.
     fn of(app: &SoundApp) -> Self {
-        Self::read(&app.ui.audio, streams_open(app))
+        let key = Self::key(app);
+        ClockLookup { found: Self::read_found(&key), key, read_at: app.uptime }
     }
 }
+
+/// How often the Playback Engine reads the default output again while it is open, for an output on
+/// the default device: macOS can move that output to another device at any time.
+const DEFAULT_OUTPUT_RECHECK_SECS: f64 = 2.0;
 
 /// Whether a stream of the app is open: an output on a device, or an input.
 fn streams_open(app: &SoundApp) -> bool {
     app.player.as_ref().is_some_and(|p| !p.silent) || app.recorder.is_some()
 }
 
-/// `cache` when it was read for `cfg` with streams `open` as now, else `read(cfg, open)`. On Core
-/// Audio, and on ASIO with no stream open, naming the input lists the input devices, so the
-/// Playback Engine keeps the lookup while it is open instead of reading it on every frame.
+/// `cache` when it was read for `key`, else `read(key)`, at `now` (app uptime). On Core Audio, and on
+/// ASIO with no stream open, naming the input lists the input devices, so the Playback Engine keeps
+/// the lookup while it is open instead of reading it on every frame. For an output on the default
+/// device the default output alone is read again (`default_output`) every
+/// [`DEFAULT_OUTPUT_RECHECK_SECS`], so the window agrees with the status line once macOS moves it.
 fn cached_lookup(
     cache: Option<ClockLookup>,
-    cfg: &soundcraft_playback::AudioConfig,
-    open: bool,
-    read: impl FnOnce(&soundcraft_playback::AudioConfig, bool) -> ClockLookup,
+    key: &LookupKey,
+    now: f64,
+    read: impl FnOnce(&LookupKey) -> soundcraft_playback::devices::ClockLookup,
+    default_output: impl FnOnce(&soundcraft_playback::AudioConfig) -> Option<ClockDevice>,
 ) -> ClockLookup {
     match cache {
-        Some(lookup) if lookup.cfg == *cfg && lookup.open == open => lookup,
-        _ => read(cfg, open),
+        Some(mut lookup) if lookup.key == *key => {
+            if key.on_default && now - lookup.read_at >= DEFAULT_OUTPUT_RECHECK_SECS {
+                lookup.found.default_output = default_output(&key.cfg);
+                lookup.read_at = now;
+            }
+            lookup
+        }
+        _ => ClockLookup { key: key.clone(), found: read(key), read_at: now },
     }
 }
 
@@ -1460,31 +1500,45 @@ mod clock_note_tests {
     #[test]
     fn the_playback_engine_reads_the_clock_devices_once_per_device_choice() {
         let reads = std::cell::Cell::new(0);
-        let read = |cfg: &soundcraft_playback::AudioConfig, open: bool| {
+        let read = |_: &LookupKey| {
             reads.set(reads.get() + 1);
-            let found = soundcraft_playback::devices::ClockLookup {
+            soundcraft_playback::devices::ClockLookup {
                 system: "CoreAudio".into(),
                 input: Some(dev("Fireface UFX (23693403)")),
                 default_output: None,
-            };
-            ClockLookup { cfg: cfg.clone(), open, found }
+            }
         };
+        let rereads = std::cell::Cell::new(0);
+        let default_output = |_: &soundcraft_playback::AudioConfig| {
+            rereads.set(rereads.get() + 1);
+            Some(dev("AirPods"))
+        };
+        let key = |cfg: &soundcraft_playback::AudioConfig, open: bool| LookupKey { cfg: cfg.clone(), open, read_input: true, on_default: false };
         let a = soundcraft_playback::AudioConfig::default();
         let b = soundcraft_playback::AudioConfig { input: Some("MacBook Pro Microphone".into()), ..a.clone() };
         let mut cache = None;
-        for _ in 0..3 {
-            cache = Some(cached_lookup(cache, &a, true, read));
+        for t in 0..3 {
+            cache = Some(cached_lookup(cache, &key(&a, true), f64::from(t) * 10.0, read, default_output));
         }
         assert_eq!(reads.get(), 1, "read once, then kept");
-        cache = Some(cached_lookup(cache, &b, true, read));
+        cache = Some(cached_lookup(cache, &key(&b, true), 30.0, read, default_output));
         assert_eq!(reads.get(), 2, "a new device choice is read again");
-        cache = Some(cached_lookup(cache, &b, true, read));
+        cache = Some(cached_lookup(cache, &key(&b, true), 40.0, read, default_output));
         assert_eq!(reads.get(), 2, "and kept");
+        assert_eq!(rereads.get(), 0, "an output chosen by name does not follow the default");
         // On ASIO what can be read depends on whether a stream holds the driver.
-        let _ = cached_lookup(cache, &b, false, read);
+        let _ = cached_lookup(cache.clone(), &key(&b, false), 50.0, read, default_output);
         assert_eq!(reads.get(), 3, "read again once the streams closed");
-        let _ = cached_lookup(None, &b, true, read);
+        let _ = cached_lookup(None, &key(&b, true), 60.0, read, default_output);
         assert_eq!(reads.get(), 4, "a window that opens again reads again");
+        // An output on the default device: its default output is read again every 2 s, nothing else.
+        let on_default = LookupKey { on_default: true, ..key(&a, true) };
+        let mut cache = Some(cached_lookup(None, &on_default, 100.0, read, default_output));
+        cache = Some(cached_lookup(cache, &on_default, 101.0, read, default_output));
+        assert_eq!((reads.get(), rereads.get()), (5, 0), "kept within 2 s");
+        cache = Some(cached_lookup(cache, &on_default, 102.5, read, default_output));
+        assert_eq!((reads.get(), rereads.get()), (5, 1), "the default output read again, the input not");
+        assert_eq!(cache.unwrap().found.default_output.map(|(name, _)| name).as_deref(), Some("AirPods"));
     }
 
     /// The Playback Engine and the status line decide through [`clock_note`], with the audio system
@@ -1517,6 +1571,19 @@ mod clock_note_tests {
         assert_eq!(clock_note("CoreAudio", ufx, None), None);
         let _language = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
         assert_ne!(crate::localization::text(CLOCK_UNKNOWN), CLOCK_UNKNOWN, "in the pt-BR catalog");
+    }
+
+    /// With an input open, the clock check compares that input and lists no input device (a
+    /// lookup costs tens of milliseconds on Core Audio, before a take starts); the default output
+    /// is read only for an output on the default device.
+    #[test]
+    fn an_open_input_is_not_looked_up_again() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        assert!(ClockLookup::key(&app).read_input, "no input open: the one recording would open is read");
+        app.set_audio_input(Some(soundcraft_playback::record::Recorder::gone_for_test()));
+        let key = ClockLookup::key(&app);
+        assert!(!key.read_input, "the open input is compared as it is");
+        assert!(!key.on_default, "no output open");
     }
 
     #[test]

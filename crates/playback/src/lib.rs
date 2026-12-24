@@ -187,6 +187,9 @@ pub struct Player {
     pub device_name: String,
     /// What tells whether the input runs on the output's clock (see `devices::same_clock`).
     pub clock: devices::Clock,
+    /// Whether the output opened on the system default device (none chosen, or the chosen one
+    /// missing): on Core Audio cpal then moves it to a new default (see `devices::ClockLookup`).
+    pub on_default: bool,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
     pub device_channels: u16,
@@ -387,6 +390,7 @@ impl Player {
                             tx,
                             side: new_side(grx),
                             _stream: Some(stream),
+                            on_default: cfg.output.as_deref() != Some(name.as_str()),
                             device_name: name,
                             clock,
                             device_rate: rate,
@@ -477,6 +481,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             clock: devices::Clock::default(),
+            on_default: false,
             silent: true,
             output_retried: false,
         }
@@ -504,6 +509,7 @@ impl Player {
             device_buffer_range: None,
             device_buffer_running: None,
             clock: devices::Clock::default(),
+            on_default: false,
             silent: true,
             output_retried: false,
         }

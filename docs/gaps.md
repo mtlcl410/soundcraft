@@ -104,8 +104,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   on different clocks: two Core Audio devices that do not report one non-zero clock domain, or
   two ASIO drivers. Devices are told apart by the identity the audio system keeps for them, not by
   name, and a Mac's built-in microphone and speakers, two devices of one clock domain, are not
-  warned about. With no output chosen, the output compared on Core Audio is the system default of
-  the moment, where the open output follows. Long takes then drift and
+  warned about. With the output on the system default device (none chosen, or the chosen one
+  missing), the output compared on Core Audio is the system default of the moment, where the open
+  output follows; the Playback Engine reads it again every 2 seconds while it is open. Long takes then drift and
   monitoring may click. The warning wraps at the window's width, says how to fix it (one device
   for both, or an Aggregate Device on macOS; one interface under ASIO), and also shows on the
   status line when a track that records audio is record-enabled and on a Record that records

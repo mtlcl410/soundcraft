@@ -332,27 +332,46 @@ pub struct ClockLookup {
     /// Where the system tells clocks apart ([`knows_clock`]), the input device `cfg` opens (the
     /// chosen one when present, else the default; see [`clock_input`]): its name and [`Clock`].
     pub input: Option<(String, Clock)>,
-    /// On Core Audio with no output chosen, the system's default output now: cpal moves an output
-    /// opened on the default device to the new default, while the open player keeps the name and
-    /// clock it opened with. `None` elsewhere, and with an output chosen.
+    /// On Core Audio, for an output opened on the system default device (none chosen, or the
+    /// chosen one missing), the system's default output now: cpal moves such an output to the new
+    /// default, while the open player keeps the name and clock it opened with. `None` elsewhere.
     pub default_output: Option<(String, Clock)>,
 }
 
 /// The audio system of `cfg` and the devices the clocks are compared with (see [`ClockLookup`]).
-/// `open` says whether a stream of this app is open (an output on a device, or an input). The
-/// check opens nothing, so it logs nothing either: a device it does not find is not reported as
+/// `open` says whether a stream of this app is open (an output on a device, or an input). The input
+/// is read only when `read_input` (no input is open: an open one is compared as it is), and the
+/// default output only when the player is `on_default` (see [`default_output_clock`]). The check
+/// opens nothing, so it logs nothing either: a device it does not find is not reported as
 /// unavailable.
-pub fn clock_lookup(cfg: &AudioConfig, open: bool) -> ClockLookup {
+pub fn clock_lookup(cfg: &AudioConfig, open: bool, read_input: bool, on_default: bool) -> ClockLookup {
     let host = find_host(cfg).unwrap_or_else(cpal::default_host);
     let system = host.id().name();
-    let named = |d: cpal::Device, input: bool| Some((device_name(&d)?, Clock::of(&d, input)));
-    let input = clock_input(system, open, cfg.input.as_deref(), || {
-        let chosen = cfg.input.as_deref().and_then(|name| find_device(&host, name, false));
-        chosen.or_else(|| host.default_input_device()).and_then(|d| named(d, true))
-    });
-    let default_output =
-        (system == "CoreAudio" && cfg.output.is_none()).then(|| host.default_output_device().and_then(|d| named(d, false))).flatten();
+    let input = read_input
+        .then(|| {
+            clock_input(system, open, cfg.input.as_deref(), || {
+                let chosen = cfg.input.as_deref().and_then(|name| find_device(&host, name, false));
+                chosen.or_else(|| host.default_input_device()).and_then(|d| clock_device(&d, true))
+            })
+        })
+        .flatten();
+    let default_output = on_default.then(|| default_output_of(&host)).flatten();
     ClockLookup { system: system.to_string(), input, default_output }
+}
+
+/// The system's default output now, by name and [`Clock`], under `cfg`'s audio system when that is
+/// Core Audio (the only system here where an open output follows the default); else `None`.
+pub fn default_output_clock(cfg: &AudioConfig) -> Option<(String, Clock)> {
+    default_output_of(&find_host(cfg).unwrap_or_else(cpal::default_host))
+}
+
+fn default_output_of(host: &cpal::Host) -> Option<(String, Clock)> {
+    (host.id().name() == "CoreAudio").then(|| host.default_output_device().and_then(|d| clock_device(&d, false))).flatten()
+}
+
+/// A device's name and [`Clock`], opened as an input or an output.
+fn clock_device(d: &cpal::Device, input: bool) -> Option<(String, Clock)> {
+    Some((device_name(d)?, Clock::of(d, input)))
 }
 
 /// The input device the clocks are compared with: `read` lists the devices for it, and is called
@@ -596,7 +615,8 @@ mod tests {
         assert_eq!(same_clock("CoreAudio", &ufx, &ufx), Some(true), "one device");
         assert_eq!(same_clock("CoreAudio", &ufx, &teams), Some(false), "domain 0 on both: unspecified");
         assert_eq!(same_clock("CoreAudio", &speakers, &ufx), Some(false));
-        // A Bluetooth headset lists its microphone and speakers under one name, two UIDs.
+        // A Bluetooth headset lists its microphone and speakers under one name, two UIDs (made-up
+        // UIDs; no headset was measured).
         let headset_out = Clock::new(Some("A1-B2:output".into()), 0);
         let headset_in = Clock::new(Some("A1-B2:input".into()), 0);
         assert_eq!(same_clock("CoreAudio", &headset_out, &headset_in), Some(false));
