@@ -385,10 +385,17 @@ impl SoundApp {
             self.ui.status = note;
         } else if stopped_take {
             // That the recording stopped stays until the user acts on it (`retire_stop_notice`):
-            // the reopen does not start the transport again.
+            // the reopen does not start the transport again. That it was reopened waits, as
+            // `say_reset_reopened` has it, for the input to deliver.
             self.device_problem = None;
             self.recovered_notice = None;
-            self.show_stop_notice(status);
+            if self.recorder.as_ref().is_none_or(|r| r.signal() == soundcraft_playback::record::InputSignal::Heard) {
+                self.show_stop_notice(status);
+            } else {
+                let kept = if input { input_status(true, &cause, "") } else { output_status(true, false, &cause, "") };
+                self.show_stop_notice(kept.trim_end().to_string());
+                self.signal.reset_news = self.reset_news_due().then_some(status);
+            }
         } else {
             self.say_reset_reopened(status);
         }
@@ -746,9 +753,12 @@ impl SoundApp {
         // The reset that stopped the transport is answered: the device opens again.
         self.reset_stopped = None;
         // An open of the user's (Apply, Reconnect) is acted on: what a reset stopped is old news.
-        // (The automatic reopen after a reset keeps it: `reopen_if_pending`.)
-        self.reset_stopped_take = false;
-        self.retire_stop_notice();
+        // An automatic reopen keeps it: a device it then finds gone still says the recording
+        // stopped (`wait_for_device`).
+        if !automatic {
+            self.reset_stopped_take = false;
+            self.retire_stop_notice();
+        }
         let (player, input) = (self.open_devices)(self.engine.session_arc(), &self.ui.audio);
         // No other input in place of the chosen one that is missing.
         let input = input.filter(|_| input_only.is_none());
@@ -847,7 +857,10 @@ impl SoundApp {
         self.run_without_device(at);
         self.signal.lost = Some(missing.clone());
         let now = self.clock_now();
+        // A reset that stopped a recording before the reopen that answered it (`reset_stopped_take`)
+        // counts too: that reopen's own reset no longer records.
         let stopped = self.reset_stopped.take();
+        let stopped = if self.reset_stopped_take { Some((true, false)) } else { stopped };
         let cut = stopped.is_some_and(|(recording, _)| recording);
         self.awaiting =
             Some(AwaitDevice { name: missing.clone(), next: now + DEVICE_POLL, since: now, probe: None, rerun: false, stopped: None, cut });
@@ -1028,8 +1041,7 @@ impl SoundApp {
             // must deliver a signal again only on ASIO, whose driver stays listed and runs without
             // its interface; on Core Audio and WASAPI a device that is away is not listed, so one
             // listed again and calling back is back, even with its microphone muted.
-            let asio = system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"));
-            let expected = absent.is_some() || (heard_before && !record && asio);
+            let expected = absent.is_some() || (heard_before && !record && system_is(system.as_deref(), "ASIO"));
             let verdict = match reopened(elapsed, runs, starting, input, expected) {
                 // The interface known to be behind it is away, and no input opened to show
                 // otherwise: its output calling back is the driver alone (ASIO4ALL runs without
@@ -1151,7 +1163,7 @@ impl SoundApp {
     /// Whether the chosen audio system is ASIO, where a driver can wrap other interfaces and stay
     /// open while the one behind it is unplugged (ASIO4ALL).
     fn on_asio(&self) -> bool {
-        self.ui.audio.system.as_deref() == Some("ASIO")
+        system_is(self.ui.audio.system.as_deref(), "ASIO")
     }
 
     /// The interfaces learned to be behind the device `name` (see `learn_interface`).
@@ -2008,10 +2020,13 @@ impl SoundApp {
                 self.signal.lost = None;
                 // The reopen after a reset is said to have gone well now that the input delivers,
                 // unless something else was said since.
-                if let Some(news) = self.signal.reset_news.take()
-                    && self.ui.status.is_empty()
-                {
-                    self.show_recovered(news);
+                if let Some(news) = self.signal.reset_news.take() {
+                    if self.reset_stopped_take && self.stop_notice.as_ref() == Some(&self.ui.status) {
+                        // The recording a reset stopped stays said, now with the reopen.
+                        self.show_stop_notice(news);
+                    } else if self.ui.status.is_empty() {
+                        self.show_recovered(news);
+                    }
                 }
                 self.note_heard();
                 if let Some(shown) = self.signal.shown.take()
@@ -2157,8 +2172,10 @@ impl SoundApp {
                 self.stop_play();
             }
             let cause = interface_cause(&here.device, &interface);
-            let status = interface_status(&here.device, &interface, recording, playing);
-            self.stop_and_watch(here.device, cause, status, recording, true);
+            // A recording a reset stopped before this reopen, still said, is cut too.
+            let cut = recording || (self.reset_stopped_take && self.stop_notice.as_ref() == Some(&self.ui.status));
+            let status = interface_status(&here.device, &interface, cut, playing && !cut);
+            self.stop_and_watch(here.device, cause, status, cut, true);
             return;
         }
         let back = self.signal.heard.as_ref().filter(|h| h.system == here.system && h.device == here.device && h.rate != here.rate).map(|h| h.rate);
@@ -2227,8 +2244,10 @@ impl SoundApp {
         } else {
             then
         };
+        // A device that went away comes first (`then` names it); else the microphone.
         let then = match microphone_advice(here.system.as_deref()) {
-            Some(first) => format!("{first} {then}"),
+            Some(mic) if self.signal.lost.is_some() => format!("{then} {mic}"),
+            Some(mic) => format!("{mic} {then}"),
             None => then,
         };
         let status = if recording {
@@ -3529,6 +3548,24 @@ mod signal_tests {
         }
     }
 
+    /// On Core Audio after a device went away, its silence names that device first; the
+    /// microphone advice comes after it.
+    #[test]
+    fn silence_after_a_device_went_away_on_core_audio_names_it_before_the_microphone() {
+        let mut app = app();
+        app.ui.audio.system = Some("CoreAudio".into());
+        app.signal.lost = Some(DEV.into());
+        app.recorder = Some(zeros(48_000, 1.0));
+        app.watch_signal();
+        let status = app.ui.status.clone();
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+        let gone = status.find("went away or stopped providing audio");
+        let mic = status.find("Check that the microphone isn't muted");
+        assert!(gone.is_some() && mic.is_some() && gone < mic, "{status}");
+    }
+
     /// The audio system is compared by cpal's host name in any case, and no choice is the
     /// platform's default, the same everywhere the system decides what is said or done.
     #[test]
@@ -4382,6 +4419,89 @@ mod device_return_tests {
         app.advance_test_clock(super::RECOVERED_NOTICE_TIME);
         app.retire_recovered_notice();
         assert_eq!(app.ui.status, "", "the device is back: nothing to say any more");
+    }
+
+    /// An app on the UFX by name whose reset stopped a recording and was reopened: the next
+    /// reopen opens what `then` opens, and `missing` says what the lookup misses.
+    fn ufx_recording_reset_then(
+        then: fn(std::sync::Arc<soundcraft_model::Session>, &soundcraft_playback::AudioConfig) -> OpenedDevices,
+        missing: fn(&soundcraft_playback::AudioConfig) -> Option<String>,
+    ) -> super::SoundApp {
+        const CAUSE: &str = "“Fireface UFX (23693403)” asked to be reopened";
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.output = Some(UFX.into());
+        app.find_missing = |_| None;
+        app.watch_endpoints = || None;
+        app.open_devices = opens_the_ufx;
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.engine.transport.recording = true;
+        app.output_reset(CAUSE, true, true, false);
+        app.watch_output();
+        assert!(app.ui.status.starts_with("Recording stopped:"), "reopened: {}", app.ui.status);
+        // Core Audio answers our reopen with a reset of its own about 1.1 s later.
+        app.advance_test_clock(std::time::Duration::from_millis(1_100));
+        app.open_devices = then;
+        app.find_missing = missing;
+        app.output_reset(CAUSE, false, false, false);
+        app.watch_output();
+        app
+    }
+
+    /// The reset that answers our reopen after a recording stopped finds the device gone, at the
+    /// lookup or between the lookup and the open: the device is waited for, and both now and when
+    /// it is back the status line says that the recording stopped.
+    #[test]
+    fn a_device_gone_at_the_reopen_after_a_recording_stopped_still_says_it_stopped() {
+        for (how, then, missing) in [
+            ("missing at the lookup", opens_the_ufx as fn(_, &_) -> _, (|_: &soundcraft_playback::AudioConfig| Some(UFX.to_string())) as fn(&_) -> _),
+            ("gone at the open", opens_the_default, |_| None),
+        ] {
+            let mut app = ufx_recording_reset_then(then, missing);
+            let cut = app.awaiting.as_ref().map(|a| a.cut || a.stopped.as_ref().is_some_and(|s| s.cut));
+            let status = app.ui.status.clone();
+            if let Some(p) = app.player.take() {
+                p.stop();
+            }
+            assert_eq!(cut, Some(true), "{how}: waited for, with the recording cut");
+            assert!(status.starts_with("Recording stopped:"), "{how}: {status}");
+        }
+    }
+
+    /// A reset stopped a recording and the reopen's input delivers nothing yet: the status line
+    /// says that the recording stopped and the take is kept, but not yet that the device was
+    /// reopened; once the input delivers, it says so, and that stays.
+    #[test]
+    fn a_recording_stopped_by_a_reset_is_said_reopened_only_once_the_input_delivers() {
+        fn opens_the_ufx_with_input(session: std::sync::Arc<soundcraft_model::Session>, _: &soundcraft_playback::AudioConfig) -> OpenedDevices {
+            let mut p = soundcraft_playback::Player::without_device(session);
+            p.silent = false;
+            p.device_name = UFX.into();
+            (p, Some(soundcraft_playback::record::Recorder::detached(UFX, 1_000, 12)))
+        }
+        const CAUSE: &str = "“Fireface UFX (23693403)” asked to be reopened";
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.ui.audio.output = Some(UFX.into());
+        app.ui.audio.input = Some(UFX.into());
+        app.find_missing = |_| None;
+        app.watch_endpoints = || None;
+        app.open_devices = opens_the_ufx_with_input;
+        app.advance_test_clock(std::time::Duration::ZERO);
+        app.engine.transport.recording = true;
+        app.output_reset(CAUSE, true, true, true);
+        app.watch_output();
+        let waiting = app.ui.status.clone();
+        feed(app.recorder.as_ref().unwrap(), true, 5);
+        app.watch_signal();
+        let heard = app.ui.status.clone();
+        app.advance_test_clock(std::time::Duration::from_secs(6));
+        app.watch_output();
+        let later = app.ui.status.clone();
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+        assert!(waiting.starts_with("Recording stopped:") && waiting.ends_with("The take is kept up to there."), "{waiting}");
+        assert!(heard.starts_with("Recording stopped:") && heard.ends_with("SoundCraft reopened it."), "{heard}");
+        assert_eq!(later, heard, "it stays");
     }
 
     /// Core Audio, a USB headset unplugged and plugged back in with its microphone muted: it is
