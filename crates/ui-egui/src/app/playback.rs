@@ -1741,7 +1741,7 @@ mod tests {
         let mut said = Vec::new();
         for how in ["session.open", "session.revert", "in the browser"] {
             let track = app.engine.session().tracks[0].id;
-            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1, input_offset: 0 };
             app.take_plan =
                 Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
             let before = app.ui.announcements;
@@ -1779,7 +1779,7 @@ mod tests {
             app.autosave_dir = None;
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
-            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
+            let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1, input_offset: 0 };
             app.take_plan =
                 Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
             app.recover(leftover);
