@@ -726,6 +726,12 @@ impl SoundApp {
             }
         }
         self.input_away = None;
+        // A recording a reset stopped is told through the automatic reopens that answer resets,
+        // and while its line still shows. An automatic reopen with neither (an idle loss long
+        // after, once that line gave way) is about something else: it no longer says it.
+        if automatic && !self.reset_since_open && self.stop_notice.as_ref() != Some(&self.ui.status) {
+            self.reset_stopped_take = false;
+        }
         let missing = if automatic { (self.find_missing)(&self.ui.audio) } else { None };
         let input_only = missing.clone().filter(|m| self.input_only(m));
         if let Some(missing) = missing.filter(|_| input_only.is_none()) {
@@ -4463,6 +4469,45 @@ mod device_return_tests {
         app.output_reset(CAUSE, false, false, false);
         app.watch_output();
         app
+    }
+
+    /// A reset stopped a recording long ago and its line gave way (Saved); nothing was played
+    /// since. An automatic reopen ten minutes later that finds the device gone must not say
+    /// that a recording stopped, nor mark the wait as having cut one.
+    #[test]
+    fn an_old_reset_stop_is_not_said_again_at_a_later_idle_loss() {
+        let mut app = ufx_recording_reset_then(opens_the_ufx, |_| None);
+        assert!(app.awaiting.is_none(), "reopened: {}", app.ui.status);
+        app.ui.status = "Saved".into();
+        app.advance_test_clock(std::time::Duration::from_secs(600));
+        app.find_missing = |_| Some(UFX.to_string());
+        app.reopen_devices(true);
+        let cut = app.awaiting.as_ref().map(|a| a.cut);
+        let status = app.ui.status.clone();
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+        assert!(!status.starts_with("Recording stopped:"), "stale: {status}");
+        assert_eq!(cut, Some(false), "stale cut");
+    }
+
+    /// The same, through the real path: the device goes away while idle (Gone), is listed by the
+    /// probe, and the lookup of the reopen misses it.
+    #[test]
+    fn an_old_reset_stop_is_not_said_again_after_an_idle_unplug() {
+        let mut app = ufx_recording_reset_then(opens_the_ufx, |_| None);
+        app.ui.status = "Saved".into();
+        app.advance_test_clock(std::time::Duration::from_secs(600));
+        app.output_trouble(super::OutputTrouble::Gone, UFX.into(), 48_000);
+        let first = app.ui.status.clone();
+        app.find_missing = |_| Some(UFX.to_string());
+        app.reopen_devices(true);
+        let cut = app.awaiting.as_ref().map(|a| a.cut);
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+        assert!(!first.starts_with("Recording stopped:"), "first: {first}");
+        assert_eq!(cut, Some(false), "stale cut; status {}", app.ui.status);
     }
 
     /// The reset that answers our reopen after a recording stopped finds the device gone, at the
