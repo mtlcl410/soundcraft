@@ -187,9 +187,11 @@ pub(crate) fn open_device(
     found: Option<&cpal::Device>,
 ) -> Result<(cpal::Device, cpal::StreamConfig, cpal::SampleFormat, String, Option<(u32, u32)>, &'static str), String> {
     use cpal::traits::DeviceTrait;
+    // The host `found` was looked up on too (see `Player::with_input`).
+    let host = devices::host(cfg);
     let device = match found {
         Some(d) => d.clone(),
-        None => devices::device(&devices::host(cfg), cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
+        None => devices::device(&host, cfg.output.as_deref(), true).ok_or_else(|| "no output device".to_string())?,
     };
     let name = devices::device_name(&device).unwrap_or_else(|| "Audio device".into());
     // Prefer a config at the chosen (else session) rate; else the device default (we resample).

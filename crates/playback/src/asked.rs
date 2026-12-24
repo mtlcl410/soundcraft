@@ -106,6 +106,7 @@ mod tests {
                 device_buffer_range: None,
                 device_buffer_running: None,
                 silent: false,
+                output_retried: false,
             };
             Late { player, sent, to_callback, callback }
         }
