@@ -231,10 +231,10 @@ fn held_keys_end_when_switched_off_when_the_window_closes_and_when_focus_is_lost
     assert_eq!(last(&h).0, 8, "once");
 }
 
-/// Outside a record pass the keys step-enter, as a click does; keys held together are a chord at
+/// While stopped the keys step-enter, as a click does; keys held together are a chord at
 /// one position, and the insertion point moves on when the last one comes up.
 #[test]
-fn computer_keys_step_enter_chords_outside_a_record_pass() {
+fn computer_keys_step_enter_chords_while_stopped() {
     let mut h = harness();
     let track = h.state_mut().run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
     let clip = h.state_mut().run("midi.new_clip", json!({"track": track, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
@@ -252,6 +252,24 @@ fn computer_keys_step_enter_chords_outside_a_record_pass() {
     let notes = notes["notes"].as_array().cloned().unwrap_or_default();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert_eq!(notes[0]["start"], notes[1]["start"], "a chord: {notes:?}");
+}
+
+/// Playing along: during playback a computer key only plays. It adds no note to the clip on the
+/// selected track and leaves the running playhead alone.
+#[test]
+fn a_computer_key_during_playback_only_plays() {
+    let mut h = harness();
+    let track = h.state_mut().run("track.new", json!({"kind": "instrument"})).unwrap()["tracks"][0].clone();
+    let clip = h.state_mut().run("midi.new_clip", json!({"track": track, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+    h.state_mut().run("edit.select", json!({"tracks": [track], "start": 0, "end": 0})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.playing && h.state().engine.transport.position >= 480_000);
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h).0, 2, "the key played");
+    let position = h.state().engine.transport.position;
+    let notes = h.state_mut().run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().map_or(0, Vec::len);
+    assert!(position >= 480_000 && notes == 0, "the playhead is at {position}, the clip has {notes} new note(s)");
 }
 
 /// The Computer Keyboard switch reads as a button whether it is on or off, says its state to

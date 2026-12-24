@@ -365,10 +365,30 @@ pub(crate) use soundcraft_playback::midi::KEYBOARD_PORT;
 /// How long a step-entered note is: an eighth note.
 const STEP_TICKS: i64 = soundcraft_time::TICKS_PER_QUARTER / 2;
 
+/// Whether the transport plays once the requests already waiting for the host have run (a Record
+/// starts a pass).
+fn plays_after_queue(e: &soundcraft_engine::Engine) -> bool {
+    use soundcraft_engine::TransportRequest as R;
+    e.transport_requests.iter().fold(e.transport.playing, |playing, r| match r {
+        R::Play | R::PlayFrom(_) | R::PlaySelection | R::HalfSpeed | R::Record => true,
+        R::Stop | R::Pause | R::ResetSession => false,
+        R::TogglePlay => !playing,
+        _ => playing,
+    })
+}
+
+/// Whether a key played now step-enters: only while stopped. During playback or a record pass a
+/// key only plays along, and must neither edit the clip nor move the running playhead. A Play or
+/// Record a shortcut asked for earlier in this pass counts, as the host runs it before the step's
+/// Locate.
+fn steps(app: &SoundApp) -> bool {
+    !app.engine.transport.recording && !plays_after_queue(&app.engine)
+}
+
 /// Step input: add `pitch` at the insertion point (relative to the clip) of the selected MIDI clip.
-/// Not during a record pass: that records what is played. Returns whether a note was added.
+/// Only while stopped ([`steps`]). Returns whether a note was added.
 pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
-    if app.engine.transport.recording {
+    if !steps(app) {
         return false;
     }
     let Some(cid) = crate::midi_editor::target_clip(app) else { return false };
@@ -380,11 +400,11 @@ pub(crate) fn step_add(app: &mut SoundApp, pitch: u8) -> bool {
         .is_ok()
 }
 
-/// Step input: move the insertion point on by one step, after [`step_add`]. Not during a record
-/// pass: a key that step-entered before the pass started may come up during it, and the transport
-/// must not jump then.
+/// Step input: move the insertion point on by one step, after [`step_add`]. Only while stopped
+/// ([`steps`]): a key that step-entered before Play or Record may come up after it, and the
+/// running transport must not jump then.
 pub(crate) fn step_advance(app: &mut SoundApp) {
-    if app.engine.transport.recording {
+    if !steps(app) {
         return;
     }
     let s = app.engine.session();
@@ -615,7 +635,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.",
+                "Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; while stopped, a key also step-enters the note into the selected MIDI clip at the insertion point.",
             ))
             .small(),
         );
@@ -1401,5 +1421,27 @@ mod midi_keyboard_range_tests {
             assert!(keys.iter().all(|(_, k)| r.contains_rect(*k)), "octave {octave}: the keys fit the area");
         }
         assert_eq!(keyboard_base(60), 48, "C2 to B5 for the first octave, C3");
+    }
+}
+
+#[cfg(test)]
+mod step_entry_tests {
+    use super::plays_after_queue;
+    use soundcraft_engine::{Engine, TransportRequest as R};
+
+    /// The MIDI Keyboard window step-enters only while stopped, counting a Play or Record that a
+    /// shortcut asked for earlier in the same pass: the host runs it before the step's Locate.
+    #[test]
+    fn a_play_or_record_waiting_in_this_pass_counts_as_playing() {
+        let mut e = Engine::default();
+        assert!(!plays_after_queue(&e), "stopped, nothing waiting");
+        for r in [R::Play, R::PlayFrom(480_000), R::PlaySelection, R::HalfSpeed, R::Record, R::TogglePlay] {
+            e.transport_requests = vec![r.clone()];
+            assert!(plays_after_queue(&e), "{r:?} waiting");
+        }
+        e.transport_requests = vec![R::Play, R::Stop];
+        assert!(!plays_after_queue(&e), "Play then Stop ends stopped");
+        e.transport_requests = vec![R::Locate(0)];
+        assert!(!plays_after_queue(&e), "a Locate alone does not play");
     }
 }

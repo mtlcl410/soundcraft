@@ -1433,7 +1433,7 @@ automation	trim	微调
 
 # MIDI Keyboard window (Window > MIDI Keyboard).
 	MIDI Keyboard keys	MIDI 键盘琴键
-	Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; outside a record pass, a key also step-enters the note into the selected MIDI clip at the insertion point.	按住琴键，或在开启“电脑键盘”时用键盘输入，即可演奏已启用录音或正在监听的乐器；不在录音时，按键还会以步进方式在插入点向所选 MIDI 片段输入该音符。
+	Click and hold keys, or type them with Computer Keyboard on, to play the record-enabled or monitored instruments; while stopped, a key also step-enters the note into the selected MIDI clip at the insertion point.	按住琴键，或在开启“电脑键盘”时用键盘输入，即可演奏已启用录音或正在监听的乐器；停止时，按键还会以步进方式在插入点向所选 MIDI 片段输入该音符。
 	Computer Keyboard	电脑键盘
 	Play notes from the computer keyboard while a key of this window has the keyboard focus (click one): A to K play the octave, Z/X move it down/up, C/V lower/raise the velocity. Elsewhere those keys run their shortcuts.	当此窗口的某个琴键获得键盘焦点时（点击一个琴键），用电脑键盘演奏音符：A 到 K 演奏一个八度，Z/X 将其下移/上移，C/V 降低/提高力度。在其他地方，这些键执行其快捷键。
 	Octave: {} · Velocity: {}	八度：{} · 力度：{}

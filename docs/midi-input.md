@@ -104,9 +104,10 @@ letters are not drawn on the keys.
   announces Z/X and C/V changes.
 - Held notes end when the switch goes off, the window closes, the keys lose the focus (a click
   elsewhere, Tab, Escape, a dialog), or SoundCraft loses focus.
-- Outside a record pass a key also step-enters its note into the selected MIDI clip at the
-  insertion point, as a click does. Keys held together go in as a chord, and the insertion point
-  moves on when the last one comes up.
+- While the transport is stopped a key also step-enters its note into the selected MIDI clip at
+  the insertion point, as a click does. Keys held together go in as a chord, and the insertion
+  point moves on when the last one comes up. During playback or a record pass a key only plays
+  along: it neither edits the clip nor moves the playhead.
 
 ## 4. Record
 
