@@ -47,6 +47,7 @@ impl SoundApp {
             opened_at,
             reset_since_open: false,
             reset_stopped_take: false,
+            stop_notice: None,
             reopen_pending: None,
             reset_stopped: None,
             device_problem: None,

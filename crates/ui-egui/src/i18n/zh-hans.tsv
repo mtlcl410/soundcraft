@@ -1451,7 +1451,7 @@ automation	trim	微调
 	an audio interface was unplugged and plugged back in while “{name}” was open	“{name}”打开期间，有音频接口被拔出又重新插入
 	Audio device “{name}” is back. SoundCraft reopened it. The recording stopped when it went away; the take is kept up to there.	音频设备“{name}”已恢复。SoundCraft 已重新打开它。设备断开时录音已停止，此前的录音已保留。
 	The interface behind it may be unplugged or switched off: check that it is connected and switched on. {then}	其背后的音频接口可能已拔出或关闭：请检查它是否已连接并开启。{then}
-	Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).	请确认麦克风没有静音，并已在“系统设置”中允许 SoundCraft 使用麦克风。
+	Check that the microphone isn't muted and that SoundCraft may use it (System Settings › Privacy & Security › Microphone).	请确认麦克风没有静音，并已允许 SoundCraft 使用麦克风（System Settings › Privacy & Security › Microphone）。
 	{done}, but the audio is silent: “{name}” delivered only exact zeros at {rate} Hz. {first} Then check the interface's rate and clock.	{done}，但音频是静音：“{name}”在 {rate} Hz 下只传来恰好为零的采样。{first}然后请检查音频接口的采样率和时钟。
 	Audio input “{name}”: {inputs} delivers only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
 	Audio input “{name}”: {inputs} deliver only silence. Check the cable or the interface.	音频输入“{name}”：{inputs} 只传来静音。请检查线缆或音频接口。
