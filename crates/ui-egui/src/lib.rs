@@ -46,7 +46,6 @@ pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
-pub mod tail_input;
 pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
@@ -663,9 +662,6 @@ pub struct SoundApp {
     take_plan: Option<soundcraft_engine::io::Recording>,
     /// A punch stopped but still taking in its tail (see `punch_tail`): finished on a later frame.
     take_tail: Option<TakeTail>,
-    /// Input held while `take_tail` is pending (see [`tail_input`]); the desktop app shares it
-    /// with eframe's hook for every window.
-    pub tail_input: std::sync::Arc<tail_input::TailInputHold>,
     pub ui: UiState,
     /// The status text of the last invalid-parameter error from a document edit command, which
     /// a session replacement should clear. A later command error, an explicit status or a

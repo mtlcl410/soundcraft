@@ -570,6 +570,12 @@ impl SoundApp {
         self.engine.transport.recording = false;
         if self.take_tail.is_none() {
             self.complete_take(midi_pass, self.play_loop, self.ui.record_offset);
+        } else {
+            // The take's undo step is where Stop was, above the automation pass that Stop ended:
+            // what is edited in the tail, through a command or straight on the engine, stacks
+            // above it, and one Undo after Stop still removes the take (see
+            // `Engine::reserve_record_step`).
+            self.engine.reserve_record_step();
         }
     }
 
@@ -737,6 +743,8 @@ impl SoundApp {
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
+        // A take placed after its tail fills the "Record" step reserved at Stop (`end_capture`).
+        let (placed_on, depth) = (self.engine.session_arc(), self.engine.undo_depth());
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
         self.take_plan = kept;
         // With no autosave folder the plan can't be kept past this Stop either.
@@ -773,6 +781,7 @@ impl SoundApp {
         if !ids.is_empty() || midi_clips > 0 {
             self.engine.end_merge();
         }
+        self.engine.fill_record_step(&placed_on, depth);
         let kept_for_offset = placed.kept_for_offset;
         let offset_kept = (!kept_for_offset.is_empty()).then(|| self.offset_kept_status(&kept_for_offset, record_offset));
         self.ui.status = if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
@@ -2826,6 +2835,64 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(clips, Some(left), "{id}");
         }
+    }
+
+    /// An edit made straight on the engine while the punch is in its tail (a fader, as the Mix
+    /// window moves it) needs no wait: it stacks above the "Record" step reserved at Stop. Undo
+    /// then takes it back first, leaving the take, and the next Undo removes the take.
+    #[test]
+    fn a_direct_edit_during_a_punch_tail_undoes_before_the_take() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-direct");
+        feed_packet(&app);
+        app.engine.execute("mix.volume", &json!({"track": track.0, "db": -6.0})).unwrap();
+        assert!(app.take_tail.is_some(), "nothing waited for the take");
+        finish_tail(&mut app);
+        let state = |app: &SoundApp| {
+            let t = app.engine.session().track(track).unwrap();
+            (t.mixer.volume_db, t.clips().len())
+        };
+        assert_eq!(state(&app), (-6.0, 1));
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&app), (0.0, 1), "the fader goes back, the take stays");
+        app.run("edit.undo", json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state(&app), (0.0, 0), "then the take goes");
+    }
+
+    /// Stop with a ride: one Undo after the take is in removes the take and leaves the ride, also
+    /// when the take was placed after its tail (the reserved step is above the pass Stop ended).
+    #[test]
+    fn one_undo_after_a_punch_tail_removes_the_take_and_leaves_the_rest() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-one-undo");
+        assert_eq!(app.engine.undo_label(), Some("Record"), "reserved at Stop");
+        feed_packet(&app);
+        finish_tail(&mut app);
+        let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().len();
+        assert_eq!((clips(&app), app.engine.undo_label()), (1, Some("Record")));
+        let steps = app.engine.undo_history().len();
+        app.run("edit.undo", json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((clips(&app), app.engine.undo_history().len()), (0, steps - 1), "one step held the whole take");
+    }
+
+    /// The pointer and keys go to egui as they come while a punch is in its tail: nothing holds
+    /// or waits for them, so a click or a double-click works as at any other time.
+    #[test]
+    fn input_during_a_punch_tail_reaches_egui_unchanged() {
+        let (mut app, _, dir) = app_in_a_packet_tail("tail-input");
+        let ctx = egui::Context::default();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![button(true), button(false), button(true), button(false)];
+        let mut raw = egui::RawInput { events: events.clone(), ..Default::default() };
+        app.raw_input_hook(&ctx, &mut raw);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(raw.events, events);
+        assert!(app.take_tail.is_some(), "and the tail did not have to end for them");
     }
 
     /// Clear and Copy of the punch range while the punch is in its tail find the take there.
