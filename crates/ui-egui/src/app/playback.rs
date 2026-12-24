@@ -1638,12 +1638,6 @@ fn punch_cut(punch: Range, rendered: Samples, behind: Samples) -> Option<Range> 
     (heard < punch.end).then(|| Range::new(punch.start, heard))
 }
 
-/// Whether `events` hold a key press or a mouse button going down or up: what can start or end an
-/// edit made straight on the engine, without a command.
-pub(super) fn reaches_the_session(events: &[egui::Event]) -> bool {
-    events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { .. }))
-}
-
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
 /// the main mix's delay `compensation`, the time the last punched sample takes from the mix
 /// through the output back to the input, and a negative `record_offset` (session samples at
@@ -2898,20 +2892,26 @@ mod tests {
         (app, track, dir)
     }
 
-    /// A key press, or a mouse button going down or up, while a punch is in its tail places the
-    /// take first; a pointer that only moves, or a key let go, does not wait for it.
+    /// The pointer and keys go to egui as they come while a punch is in its tail: nothing holds
+    /// or waits for them, so a click or a double-click works as at any other time.
     #[test]
-    fn a_press_or_a_click_reaches_the_session() {
-        let key = |pressed| egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    fn input_during_a_punch_tail_reaches_egui_unchanged() {
+        let (mut app, _, dir) = app_in_a_packet_tail("tail-input");
+        let ctx = egui::Context::default();
         let button = |pressed| egui::Event::PointerButton {
-            pos: egui::pos2(1.0, 1.0),
+            pos: egui::pos2(5.0, 5.0),
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        assert!(reaches_the_session(&[key(true)]));
-        assert!(reaches_the_session(&[button(true)]) && reaches_the_session(&[button(false)]));
-        assert!(!reaches_the_session(&[key(false), egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]));
+        let events = vec![button(true), button(false), button(true), button(false)];
+        let mut raw = egui::RawInput { events: events.clone(), ..Default::default() };
+        app.raw_input_hook(&ctx, &mut raw);
+        assert_eq!(raw.events, events);
+        // The frame's logic, with those presses in its input, leaves the tail running.
+        ctx.run_ui(raw, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_some(), "the tail did not have to end for them");
     }
 
     /// Stop's take is a step of its own: an edit, or an Undo, while the punch is still in its tail
@@ -2930,6 +2930,20 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(clips, Some(left), "{id}");
         }
+    }
+
+    /// One Undo after a take placed at the end of its tail removes the whole take.
+    #[test]
+    fn one_undo_after_a_punch_tail_removes_the_take() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-one-undo");
+        feed_packet(&app);
+        finish_tail(&mut app);
+        let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().len();
+        assert_eq!((clips(&app), app.engine.undo_label()), (1, Some("Record")));
+        let steps = app.engine.undo_history().len();
+        app.run("edit.undo", json!({})).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((clips(&app), app.engine.undo_history().len()), (0, steps - 1), "one step held the whole take");
     }
 
     /// Clear and Copy of the punch range while the punch is in its tail find the take there.
