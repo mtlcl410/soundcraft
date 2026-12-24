@@ -201,10 +201,13 @@ pub(crate) struct AudioState {
     /// The rendered frames that wait to be played: how many, the position in them (fractional) of
     /// the next frame out, and the frames. The last one is the frame before `next`.
     pub(crate) pending_len: usize,
-    /// The main mix's delay compensation ([`MixEngine::latency`]) the frames queued last were
-    /// rendered with. The frames a callback leaves waiting are the end of its last block: a stamp
-    /// of one of them counts with it, not with that of a block rendered after it.
+    /// The main mix's delay compensation ([`MixEngine::latency`]) the last block that waits to be
+    /// played was rendered with: a stamp of one of its frames counts with it, not with that of a
+    /// block rendered after it.
     pending_latency: usize,
+    /// How many of the waiting frames come from blocks rendered with another compensation, and
+    /// that one.
+    former_latency: (usize, usize),
     pub(crate) read: f64,
     line: line::Line,
     pub(crate) device_rate: f64,
@@ -381,6 +384,7 @@ impl AudioState {
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             pending_latency: 0,
+            former_latency: (0, 0),
             read: 0.0,
             line: line::Line::new(nch),
             device_rate,
@@ -702,6 +706,25 @@ impl AudioState {
         (f64::from(self.shared.speed.load(Ordering::Acquire)) / 1000.0).clamp(0.1, 4.0)
     }
 
+    /// Where the buffers the callback renders and meters with are and how much room they have, for
+    /// tests that none grows or is replaced. The mix engine's strips are checked in its crate.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        fn place<T>(v: &Vec<T>) -> (usize, usize) {
+            (v.as_ptr() as usize, v.capacity())
+        }
+        let shared = self.shared.meters.lock().unwrap();
+        let mut out = vec![place(&self.pending), place(&self.midi_pending), place(&self.mix.midi), place(&self.mix.input)];
+        out.extend(self.pending.iter().chain(&self.mix.input).map(place));
+        for (main, tracks) in [(&self.mix.main_meter, &self.mix.meters), (&self.unsent.main, &self.unsent.tracks), (&shared.main, &shared.tracks)] {
+            let mut tracks: Vec<_> = tracks.iter().collect();
+            tracks.sort_by_key(|(id, _)| **id);
+            out.push(place(&main.peaks));
+            out.extend(tracks.iter().map(|(_, m)| place(&m.peaks)));
+        }
+        out
+    }
+
     /// How far behind `pos` the playhead the player hears is: the output latency the stream
     /// reports (from a callback to when its first frame is heard), in session frames at the
     /// transport speed `speed`. The next frame out is the one at `pos` (to within a frame when the
@@ -1002,12 +1025,19 @@ impl AudioState {
         let played = (self.read as usize).min(self.pending_len);
         self.line.push(&self.pending, n, self.pending_len, played);
         self.read -= played as f64;
-        self.pending_len = self.pending_len - played + n;
+        let waiting = self.pending_len - played;
+        self.former_latency.0 = self.former_latency.0.saturating_sub(played);
+        if self.mix.latency != self.pending_latency {
+            self.former_latency = (waiting, self.pending_latency);
+            self.pending_latency = self.mix.latency;
+        }
+        self.pending_len = waiting + n;
     }
 
     /// Let go of what was rendered and not played: the render goes on from the playhead.
     fn drop_waiting(&mut self) {
         self.pending_len = 0;
+        self.former_latency = (0, 0);
         self.read = 0.0;
         self.next = self.pos;
         self.rounds_ahead = 0;
@@ -1069,7 +1099,6 @@ impl AudioState {
             for c in &mut self.pending {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
-            self.pending_latency = self.mix.latency;
             self.queue(BLOCK);
             return;
         }
@@ -1096,7 +1125,6 @@ impl AudioState {
         self.mix.audition_lost = false;
         #[cfg(test)]
         self.send_garbage();
-        self.pending_latency = self.mix.latency;
         self.queue(n);
         self.publish_meters();
         if self.playing {
@@ -1178,17 +1206,15 @@ impl AudioState {
         let lead = output_latency.unwrap_or_default().as_secs_f64() + into;
         let at = super::latency::shift(called, lead)?;
         let when = super::latency::Moment { at, clock: self.playback_clock.map(|p| p + into) };
-        // The next output frame: `read` frames into those that wait, the last of which is the frame
-        // before `next`. Waiting frames rendered before the render went round the loop are at the
-        // end of the round before, as `move_playhead` counts them. Once every frame that waits is
-        // played at the loop end, the next one renders at the loop start (`render_next`), so that
-        // is where the frame is.
-        let mut sample = self.next as f64 - self.pending_len as f64 + self.read;
+        // The next output frame: `read` frames into the waiting ones, which end at `next`. That may be
+        // in a later round of the loop than the frame. Once every frame that waits is played at the
+        // loop end, the next one renders at the loop start (`render_next`), so that is where the frame is.
+        let mut sample = self.next as f64 - (self.pending_len as f64 - self.read).max(0.0);
         if let Some(l) = self.looped {
-            let mut rounds = self.rounds_ahead;
-            while rounds > 0 && sample < l.start as f64 {
-                sample += l.len() as f64;
-                rounds -= 1;
+            for _ in 0..self.rounds_ahead {
+                if sample < l.start as f64 {
+                    sample += l.len() as f64;
+                }
             }
             if self.next >= l.end && sample >= l.end as f64 {
                 sample = l.start as f64 + (sample - l.end as f64);
@@ -1196,6 +1222,12 @@ impl AudioState {
         }
         let round = self.looped.map(|l| l.len() as f64);
         Some(super::latency::Heard { sample, when, speed, output_latency, round, compensation: 0 })
+    }
+
+    /// The delay compensation the next output frame was rendered with.
+    fn waiting_latency(&self) -> usize {
+        let (frames, latency) = self.former_latency;
+        if (self.read as usize) < frames { latency } else { self.pending_latency }
     }
 
     /// `heard` moved later by `latency`, the main mix's delay compensation its block was rendered
@@ -1216,7 +1248,7 @@ impl AudioState {
     /// (the caller, `drain`, latches here only while rendering).
     fn latch_record_before_jump(&mut self, speed: f64) {
         if self.record_begun.is_some()
-            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h, self.pending_latency))
+            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h, self.waiting_latency()))
             && let Some(n) = self.record_begun.take()
         {
             self.pending_record = Some((n, heard));
@@ -1294,7 +1326,7 @@ impl AudioState {
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard);
+                feed.capture_done(ended, heard, pass.pos);
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;
@@ -1302,8 +1334,8 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
-        let next = self.next_heard(speed);
         self.finish_publication_sync();
+        let next = self.next_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -1358,7 +1390,7 @@ impl AudioState {
                 m.loudness = self.unsent.loudness;
                 m.loudness_resets_done = self.unsent.loudness_resets_done;
             }
-            self.stamp_heard(next, self.pending_latency);
+            self.stamp_heard(next, self.waiting_latency());
             return;
         }
         // The input this callback reads is kept at its target depth first: a backlog would delay
@@ -1369,12 +1401,11 @@ impl AudioState {
         if !midi_live {
             self.drop_midi();
         }
-        // The compensation of the block this fill's first frame comes from: one rendered before
-        // it while frames are left waiting, else the first block it renders.
-        let mut first_latency = (self.read < self.pending_len as f64).then_some(self.pending_latency);
+        // The compensation of the block this fill's first frame comes from.
+        let mut first_latency = None;
         for (i, frame) in out.chunks_mut(channels).enumerate() {
             self.render_ahead(step, ahead, callback_frames.saturating_sub(i + 1), monitoring);
-            first_latency.get_or_insert(self.pending_latency);
+            first_latency.get_or_insert(self.waiting_latency());
             let sounding = self.playing || monitoring;
             if sounding {
                 self.line.aim(self.read, step, ahead);

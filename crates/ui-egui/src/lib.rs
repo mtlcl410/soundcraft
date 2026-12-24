@@ -24,10 +24,12 @@ pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
+mod export;
 pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod keymap;
 pub mod localization;
 pub mod look;
 #[cfg(any(unix, windows))]
@@ -91,14 +93,6 @@ pub use track_reorder::DROP_MARKER_WIDTH;
 
 pub(crate) use soundcraft_engine::RECORD_OFFSET_LIMIT;
 
-/// `offset`, when it is a record offset the app takes: whole samples within ±[`RECORD_OFFSET_LIMIT`].
-pub(crate) fn valid_record_offset(offset: i64) -> Result<i64, String> {
-    (-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT)
-        .contains(&offset)
-        .then_some(offset)
-        .ok_or_else(|| format!("`record_offset` must be a whole number of samples within ±{RECORD_OFFSET_LIMIT}"))
-}
-
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
 static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -119,6 +113,11 @@ pub fn build_version() -> &'static str {
 pub struct UiState {
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
+    /// The shortcuts the person changed, by command id (see `keymap`).
+    pub shortcuts: keymap::Rebinds,
+    /// While the Keyboard Shortcuts dialog is open: what Cancel there goes back to. Not saved.
+    #[serde(skip)]
+    pub shortcut_edit: Option<keymap::Rebinds>,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -239,6 +238,7 @@ pub struct UiState {
     pub show_time_ops: bool,
     pub show_midi_ops: bool,
     pub show_rtp: bool,
+    pub show_midi_offsets: bool,
     pub show_score: bool,
     pub show_search: bool,
     /// Window › Video, Window › Video Universe, timecode burn-in in the Video window.
@@ -287,6 +287,8 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             recent_sessions: Vec::new(),
+            shortcuts: keymap::Rebinds::default(),
+            shortcut_edit: None,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,
@@ -356,6 +358,7 @@ impl Default for UiState {
             show_time_ops: false,
             show_midi_ops: false,
             show_rtp: false,
+            show_midi_offsets: false,
             show_score: false,
             show_search: false,
             show_video: false,
@@ -625,6 +628,8 @@ pub struct SoundApp {
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
     punch: Option<Range>,
+    /// The punch range as it was before a Stop inside it ended `punch` there, for the MIDI take.
+    midi_punch: Option<Range>,
     /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
     /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
     pass_moved: bool,
@@ -633,6 +638,13 @@ pub struct SoundApp {
     /// Where the playing pass stops by itself: the end of its play range, `None` without one.
     play_end: Option<Samples>,
     recorder_failed: bool,
+    /// The status line has said that the open player's output device has not answered yet.
+    output_wait_said: bool,
+    /// Key presses of this pass that wait for the panels (`shortcuts::run_after_panels`).
+    presses_after_panels: Vec<shortcuts::Press>,
+    /// No frame has looked for the output device's answer yet: the status line may hold notices
+    /// from before the first frame.
+    before_first_frame: bool,
     /// The "Cannot record" shown for want of an audio input, to go once an input opens (see
     /// `SoundApp::input_back`).
     input_problem: Option<String>,
@@ -843,6 +855,9 @@ pub struct SoundApp {
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.
     take_at_quit: bool,
+    pub(crate) bounce_close_pending: bool,
+    /// The held close was answered in Save Changes (Don't Save): it quits without asking again.
+    pub(crate) bounce_close_decided: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Where playback started, was moved to or came round to: an automation pass writes nothing before it.
@@ -867,6 +882,8 @@ pub struct SoundApp {
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
+    /// Reports drained by a detached export, still owed to the next ordinary editor poll.
+    export_edits: Vec<export::PendingEdit>,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
@@ -901,6 +918,10 @@ pub struct SoundApp {
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
+    #[cfg(test)]
+    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
+    #[cfg(test)]
+    captured_generation_for_test: Option<(TrackId, usize, u64)>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,

@@ -81,8 +81,8 @@ mod tests {
                 speed: AtomicU32::new(1000),
                 meters: Mutex::default(),
                 output_latency: latency::ReportedLatency::default(),
-                heard: latency::HeardStamps::default(),
                 audition: Default::default(),
+                heard: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();
@@ -96,6 +96,7 @@ mod tests {
                 tx,
                 side: Arc::new(Mutex::new(Side::new(48_000.0, channel().1))),
                 _stream: None,
+                late: Mutex::new(None),
                 returned: channel().1,
                 clock: None,
                 held: Mutex::new(None),
