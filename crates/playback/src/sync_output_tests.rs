@@ -1821,3 +1821,41 @@ fn the_note_ends_when_the_audio_stops_coming_before_the_app_sees_the_failure() {
     while sent.recv_timeout(Duration::from_millis(500)).expect("the worker wakes for the new block").1 != [0x90, 60, 100] {}
     drop(output);
 }
+
+/// The audio stops coming while a clip note sounds on channel 1 and MIDI Thru holds another key
+/// there. The clip's note gets its Note-Off; All Notes Off and All Sound Off skip channel 1, so
+/// the key Thru holds keeps sounding; every other channel gets sustain up, All Notes Off and All
+/// Sound Off.
+#[test]
+fn when_the_audio_runs_out_the_clips_quieting_leaves_what_thru_holds() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480_000 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("DIN");
+    // MIDI Thru holds E4 on channel 1.
+    port.thru_keys[0] |= 1u128 << 64;
+    let (view, stats) = (View::default(), Stats::default());
+    let start = Instant::now();
+    view.lock().unwrap().push(block(start, 0., 480., Duration::ZERO));
+    port.poll("DIN", start, &s, &view, &stats, &mut Vec::new());
+    let sent = |port: &Port<FakePort>| port.link.as_ref().unwrap().messages.iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+    assert!(sent(&port).contains(&vec![0x90, 60, 100]), "the clip note starts: {:02x?}", sent(&port));
+    // No block follows; the audio ran out.
+    port.poll("DIN", start + Duration::from_millis(600), &s, &view, &stats, &mut Vec::new());
+    let got = sent(&port);
+    assert!(got.contains(&vec![0x80, 60, 0]), "the clip's note ends: {got:02x?}");
+    for cut in [vec![0x80, 64, 0], vec![0xb0, 123, 0], vec![0xb0, 120, 0]] {
+        assert!(!got.contains(&cut), "the key Thru holds is not cut by {cut:02x?}: {got:02x?}");
+    }
+    for channel in 1..16u8 {
+        for controller in [64, 123, 120] {
+            assert!(got.contains(&vec![0xb0 | channel, controller, 0]), "controller {controller} 0 on channel {}: {got:02x?}", channel + 1);
+        }
+    }
+}
