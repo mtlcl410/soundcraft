@@ -317,6 +317,19 @@ mod record_tests {
         assert_eq!(plan_takes(&e, &dir, 1).unwrap().into_iter().find(|p| p.0 == vox).unwrap().1, vec![0]);
     }
 
+    /// The one-channel exception is for a hardware input only: a stereo track fed by a bus does
+    /// not record the microphone in its place.
+    #[test]
+    fn a_stereo_track_on_a_bus_does_not_record_a_one_channel_microphone() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "folder", "name": "Verb"})).unwrap();
+        let vox = armed(&mut e, "Vox", "stereo", "Verb Bus");
+        assert!(matches!(e.session().track(vox).unwrap().mixer.input, soundcraft_model::Route::Bus(_)));
+        let dir = std::env::temp_dir().join("soundcraft-one-channel-bus");
+        let plan = plan_takes(&e, &dir, 1);
+        assert!(plan.is_err(), "a bus input recorded the microphone: {plan:?}");
+    }
+
     #[test]
     fn a_loop_take_becomes_one_clip_per_pass_and_autosaves_in_place() {
         let dir = std::env::temp_dir().join(format!("soundcraft-loop-take-{}", std::process::id()));
