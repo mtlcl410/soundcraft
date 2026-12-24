@@ -269,6 +269,42 @@ fn a_track_that_is_left_and_reached_at_once_keeps_what_its_clip_could_not_take_a
     }
 }
 
+/// A lane the plugin there can't automate is counted as left out only when the clip or the copied range has a point of
+/// it: a Mode point elsewhere on the track is not the clip's, so a move, a copy or a paste of the clip leaves out nothing.
+#[test]
+fn a_lane_with_no_point_under_the_clip_is_not_counted_as_left_out() {
+    let setup = || {
+        let (mut e, [from, to], clip) = a_clip_with_plugin_automation_beside_the_fixture();
+        let mode = AutoParam::Plugin { slot: 0, param: "3".into() };
+        e.session_mut().track_mut(from).unwrap().lane_mut(&mode).points.clear();
+        e.execute("automation.set_point", &json!({"track": from.0, "param": "plugin:a:3", "at": 5000, "value": 1.0})).unwrap();
+        (e, [from, to], clip)
+    };
+    for (mode, copy) in [("slip", true), ("slip", false), ("grid", false), ("shuffle", true), ("shuffle", false)] {
+        let (mut e, [_, to], clip) = setup();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips", &json!({"clips": [clip.0], "track": to.0, "by": 0, "copy": copy})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)), "{mode}, copy: {copy}");
+        assert_eq!(mode_and_gain_points(&e, to, 0)[0], None, "{mode}, copy: {copy}");
+    }
+    for mode in ["slip", "grid", "shuffle"] {
+        let (mut e, [from, to], clip) = setup();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        let r = e.execute("edit.move_clips_down", &json!({"clips": [clip.0]})).unwrap();
+        assert_eq!((&r["moved"], &r["skipped_lanes"]), (&json!(1), &json!(0)), "{mode}, down");
+        assert_eq!(mode_and_gain_points(&e, from, 0)[0], Some(1), "{mode}, down: the Mode point stays");
+        assert_eq!(mode_and_gain_points(&e, to, 0)[0], None, "{mode}, down");
+    }
+    for mode in ["slip", "shuffle"] {
+        let (mut e, [from, to], _) = setup();
+        e.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        e.execute("edit.copy", &json!({"tracks": [from.0], "start": 0, "end": 1000})).unwrap();
+        let r = e.execute("edit.paste", &json!({"tracks": [to.0], "at": 2000})).unwrap();
+        assert_eq!(r, json!({"pasted": 1, "skipped_lanes": 0}), "{mode}, paste");
+        assert_eq!(mode_and_gain_points(&e, to, 0)[0], None, "{mode}, paste");
+    }
+}
+
 /// Such automation can be there from before the plugin was, and it stays with the clip it is under.
 #[test]
 fn a_clip_shuffled_along_its_track_keeps_automation_of_a_parameter_the_plugin_there_does_not_automate() {
