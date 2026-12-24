@@ -18,9 +18,19 @@ struct ClipRows {
 
 fn clip_rows(s: &soundcraft_model::Session, needle: &str) -> Vec<ClipRow> {
     let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(needle);
+    // A loop take's own file is left out while a clip of the take, cut from the recorder's file,
+    // is listed: one row per take.
+    let listed = |src: &soundcraft_model::Source| {
+        soundcraft_engine::io::take_region(s, src.id)
+            .is_some_and(|(of, _)| s.tracks.iter().flat_map(|t| t.clips()).any(|c| c.name == src.name && c.source() == Some(of)))
+    };
     // Whole files first (bold), then clips on tracks.
-    let sources =
-        s.sources.iter().enumerate().filter(|(_, src)| shown(&format!("{} ({}ch)", src.name, src.channels))).map(|(i, _)| ClipRow::Source(i));
+    let sources = s
+        .sources
+        .iter()
+        .enumerate()
+        .filter(|(_, src)| shown(&format!("{} ({}ch)", src.name, src.channels)) && !listed(src))
+        .map(|(i, _)| ClipRow::Source(i));
     let clips =
         s.tracks.iter().enumerate().flat_map(|(track, tr)| {
             tr.clips().iter().enumerate().filter(|(_, c)| shown(&c.name)).map(move |(clip, _)| ClipRow::Clip { track, clip })
@@ -153,5 +163,37 @@ mod tests {
         assert_eq!(names(clip_rows(&s, "")), ["Kick 1", "Snare 1", "Kick 2", "Tom"]);
         assert_eq!(names(clip_rows(&s, "kick")), ["Kick 1", "Kick 2"]);
         assert!(clip_rows(&s, "cowbell").is_empty());
+    }
+
+    /// After a loop recording each take is one row: the take on the track as a clip, the earlier
+    /// ones as their own files, beside the recorder's file. A take placed from the Clip List takes
+    /// its file's row over.
+    #[test]
+    fn a_loop_recording_lists_each_take_once() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-clip-rows-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = dir.join("Audio Files/Vox_01.wav");
+        std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, 1_250).unwrap();
+        bytes.extend((0..1_250).flat_map(|i| (i as f32 / 1_250.0 - 0.5).to_le_bytes()));
+        std::fs::write(&take, bytes).unwrap();
+        let mut e = soundcraft_engine::Engine::default();
+        let id = e.execute("track.new", &serde_json::json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let plan = soundcraft_engine::io::Recording { start: 0, pass: Some(400), punch: None, rate: 48_000, takes: vec![], new_playlists: true };
+        soundcraft_engine::io::place_recording(&mut e, &plan, vec![(soundcraft_model::TrackId(id), take)]);
+        let rows = |s: &Session| -> Vec<String> {
+            clip_rows(s, "")
+                .into_iter()
+                .map(|r| match r {
+                    ClipRow::Clip { track, clip } => s.tracks[track].clips()[clip].name.clone(),
+                    ClipRow::Source(i) => s.sources[i].name.clone(),
+                })
+                .collect()
+        };
+        assert_eq!(rows(e.session()), ["Vox_01-01", "Vox_01-02", "Vox_01", "Vox_01-03"]);
+        let first = e.session().sources[0].id.0;
+        e.execute("clip.place_source", &serde_json::json!({"source": first, "track": id, "at": 5_000})).unwrap();
+        assert_eq!(rows(e.session()), ["Vox_01-02", "Vox_01", "Vox_01-03", "Vox_01-01"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

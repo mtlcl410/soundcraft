@@ -191,8 +191,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if sh {
                     crate::edit::make_room(s, t, at, len).map_err(|why| bad("clip.place_source", why))?;
                 }
+                // A loop take is cut from the recorder's file it was recorded in, with the audio
+                // around it, as on the track.
+                let (from, offset) = crate::io::take_region(s, src).unwrap_or((src, 0));
                 let id = s.new_clip_id();
-                crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(id, name, src, 0, at, len));
+                crate::edit::place_clip(s, t, soundcraft_model::Clip::audio(id, name, from, offset, at, len));
                 Ok(json!({"clip": id, "track": t}))
             }
         ),

@@ -36,6 +36,7 @@ pub use midi_take::{
 };
 pub use record::{
     PlacedRecording, Recording, Take, add_loop_playlists, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part,
+    take_region,
 };
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};

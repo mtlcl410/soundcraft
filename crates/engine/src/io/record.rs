@@ -502,7 +502,10 @@ fn place_loop_takes(
         }
         takes.push((format!("{stem}-{:02}", takes.len() + 1), *at, pieces));
     }
-    // Each take's own file(s), for the Clip List.
+    // Each take's own file(s), for the Clip List; a take kept in one file of its own, cut from one
+    // recorder file, remembers where in that file it is, so placing it from the Clip List cuts it
+    // from there ([`take_region`]).
+    let mut regions = Vec::new();
     for (take, _, pieces) in &takes {
         let mut audio = vec![Vec::new(); channels];
         for (k, piece) in pieces {
@@ -515,9 +518,10 @@ fn place_loop_takes(
         }
         // At most this many frames to a file, so each loads again; the last file holds the rest.
         let most = (limit / channels.max(1)).max(1);
+        let total = audio.first().map_or(0, Vec::len);
         let mut from = 0;
         let mut part = 1;
-        while from < audio.first().map_or(0, Vec::len) {
+        while from < total {
             let to = from.saturating_add(most);
             let name = if part == 1 { take.clone() } else { format!("{take}-{part}") };
             let buf =
@@ -529,9 +533,12 @@ fn place_loop_takes(
             let audio = streamed.unwrap_or_else(|| Arc::new(SourceAudio::new(buf)));
             // Registered by its file name: the source keeps the name's stem, which for a bare name
             // would end at a period in the track's name (`Vox.Main_01-01` would become `Vox`).
-            add_source_audio(s, &format!("{name}.wav"), audio, stored.as_deref(), FileFormat::Wav);
+            let src = add_source_audio(s, &format!("{name}.wav"), audio, stored.as_deref(), FileFormat::Wav);
             if let Some(x) = s.sources.last_mut() {
                 x.unsaved = stored.is_none();
+            }
+            if let ([(k, piece)], true) = (pieces.as_slice(), part == 1 && to >= total) {
+                regions.push((src, *k, piece.start));
             }
             from = to;
             part += 1;
@@ -553,6 +560,12 @@ fn place_loop_takes(
             x.unsaved = f.resampled;
         }
         sources.push(Some((src, f.span)));
+    }
+    for (take, k, start) in regions {
+        if let Some((src, span)) = sources.get(k).copied().flatten() {
+            s.edit.values.insert(format!("{TAKE_OF}{}", take.0), src.0 as f64);
+            s.edit.values.insert(format!("{TAKE_AT}{}", take.0), (start - span.start) as f64);
+        }
     }
     // A take's clips: one per file its pass is in, at the pass's offset in that file.
     let cut = |s: &mut Session, take: &str, at: Samples, pieces: &[(usize, Range)]| -> Vec<Clip> {
@@ -588,6 +601,22 @@ fn place_loop_takes(
         }
     }
     PlacedTake { clips: out, write_errors: problems, loop_takes: takes.len(), playlists, ..PlacedTake::default() }
+}
+
+/// `EditState::values` key prefixes, followed by a loop take's own source id: the recorder's file
+/// the take was cut from (its source id) and where in that file the take starts.
+const TAKE_OF: &str = "source.take_of.";
+const TAKE_AT: &str = "source.take_at.";
+
+/// Where a loop take's own Clip List file (`take`) is in the recorder's file it was cut from: that
+/// file's source and the take's offset in it, while that file is still in the session and holds
+/// the whole take. Placing the take cuts it from there, so it can be trimmed out over the audio
+/// recorded around it; `None` for any other source.
+pub fn take_region(s: &Session, take: soundcraft_model::SourceId) -> Option<(soundcraft_model::SourceId, Samples)> {
+    let value = |prefix: &str| s.edit.values.get(&format!("{prefix}{}", take.0)).copied().filter(|v| v.is_finite() && *v >= 0.0);
+    let (of, at) = (soundcraft_model::SourceId(value(TAKE_OF)? as u64), value(TAKE_AT)? as Samples);
+    let (whole, own) = (s.source(of)?, s.source(take)?);
+    (at.checked_add(i64::try_from(own.frames).ok()?)? <= i64::try_from(whole.frames).ok()?).then_some((of, at))
 }
 
 /// A file long enough to stream, at the session's rate `hz`, opened to play from disk; `None` for
@@ -901,6 +930,41 @@ mod record_tests {
         let last = take_clip(&mut back, vox, 0, "Vox_01-03");
         let (start, end, ..) = trimmed_out(&mut back, last, 900, 1_450);
         assert_eq!((start, end), (900, 1_450), "reopened, the last take opens up too");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An earlier take placed from the Clip List is cut from the recorder's file too, so it can be
+    /// trimmed out over the pre-roll and the next pass, as the take on the track can; so after a
+    /// save and reopen. A take whose recorder file has left the session places its own file.
+    #[test]
+    fn a_loop_take_placed_from_the_clip_list_can_be_trimmed_out() {
+        let (mut e, _, recorded, dir) = loop_over_material(false);
+        let place = |e: &mut Engine, name: &str| {
+            let src = e.session().sources.iter().find(|x| x.name == name).unwrap().id;
+            soundcraft_model::ClipId(e.execute("clip.place_source", &json!({"source": src.0, "at": 1_000})).unwrap()["clip"].as_u64().unwrap())
+        };
+        let first = place(&mut e, "Vox_01-01");
+        let (start, end, offset, file, played) = trimmed_out(&mut e, first, 700, 1_500);
+        assert_eq!((start, end, offset, file.as_str()), (700, 1_500, 0, "Vox_01"), "the take opens up over the pre-roll and pass 2");
+        assert_eq!(played, recorded[..800]);
+        assert_eq!(e.session().find_clip(first).unwrap().1.name, "Vox_01-01", "named after the take");
+
+        let session = dir.join("Song.scraft").to_string_lossy().into_owned();
+        e.execute("session.save_as", &json!({"path": session})).unwrap();
+        let mut back = Engine::default();
+        assert_eq!(super::super::session::open_session(&mut back, &session).unwrap(), Vec::<String>::new());
+        let second = place(&mut back, "Vox_01-02");
+        let (start, end, offset, file, played) = trimmed_out(&mut back, second, 700, 1_500);
+        assert_eq!((start, end, offset, file.as_str()), (700, 1_500, 400, "Vox_01"), "reopened, pass 2 opens up over passes 1 and 3");
+        assert_eq!(played, recorded[400..1_200]);
+
+        // Without the recorder's file the take is its own file, as before.
+        let whole = back.session().sources.iter().find(|x| x.name == "Vox_01").unwrap().id;
+        back.execute("clip.clear", &json!({"sources": [whole.0], "with_clips": true})).unwrap();
+        let own = place(&mut back, "Vox_01-01");
+        let c = back.session().find_clip(own).unwrap().1.clone();
+        let src = back.session().source(c.source().unwrap()).unwrap();
+        assert_eq!((src.name.as_str(), c.source_offset(), c.length), ("Vox_01-01", 0, 400));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
