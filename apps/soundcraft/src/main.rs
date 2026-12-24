@@ -59,6 +59,16 @@ fn hand_over_monitors(app: &mut SoundApp, frame: &eframe::Frame) {
     }
 }
 
+/// Hands each window's raw input, the detached Mix window's and the Video window's too, to the
+/// punch-tail hold before egui reads it.
+struct TailInputHook(std::sync::Arc<soundcraft_ui_egui::tail_input::TailInputHold>);
+
+impl eframe::ViewportHooks for TailInputHook {
+    fn raw_input(&self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.0.filter(raw_input);
+    }
+}
+
 impl eframe::App for App {
     /// Per-frame app logic: report audio-thread logs, run the shared app logic with the macOS menu driven around it,
     /// then handle dropped paths, quit/close requests, window geometry, recent-list persistence and the window title.
@@ -475,6 +485,9 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
+    // Every window's input passes the punch-tail hold before egui reads it (see `tail_input`).
+    let tail_input = std::sync::Arc::new(soundcraft_ui_egui::tail_input::TailInputHold::default());
+    options.viewport_hooks = Some(std::sync::Arc::new(TailInputHook(std::sync::Arc::clone(&tail_input))));
     // Before eframe creates the wgpu instance: on Windows DirectX 12 with FXC, or wgpu's OpenGL
     // backend when no DirectX 12 adapter but Windows' software renderer exists (see graphics.rs).
     #[cfg(target_os = "windows")]
@@ -537,6 +550,7 @@ fn main() -> eframe::Result {
         };
         let mut app = SoundApp::new(engine, player, services());
         app.set_audio_input(input);
+        app.tail_input = std::sync::Arc::clone(&tail_input);
         // Nightly is updated by ArtCraft Launcher only, never from inside the app.
         app.set_startup_update_check(!no_update_check && !launch_profile::current().is_nightly());
         app.set_system_fonts(env.system_fonts());
