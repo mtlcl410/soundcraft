@@ -3454,6 +3454,77 @@ fn undoing_the_step_after_a_locate_keeps_the_first_rides_ending() {
     }
 }
 
+/// As for a locate: the points that close the ride where Rewind, Fast Forward, Go to End, a marker
+/// recall, Go to Next Marker or Tab leaves it are in the undo step before the move.
+#[test]
+fn undoing_the_step_after_a_move_keeps_the_first_rides_ending() {
+    for mode in ["latch", "touch"] {
+        for how in ["rewind", "fast forward", "go to end", "marker recall", "next marker", "tab"] {
+            let case = format!("{mode}, {how}");
+            let (mut app, kick, sec) = kick_ride(mode);
+            app.run("markers.add", json!({"number": 99, "at": sec * 7})).unwrap();
+            app.engine.session_mut().edit.selected_tracks = [kick].into_iter().collect();
+            let steps = app.engine.undo_history().len();
+            app.run("transport.locate", json!({"at": sec})).unwrap();
+            app.run("transport.play", json!({})).unwrap();
+            play_frames(&mut app, 40); // to 3 s
+            grab_fader(&mut app, kick, -30.0);
+            play_frames(&mut app, 40); // to 5 s
+            if mode == "latch" {
+                let_go(&mut app);
+            }
+            let left = app.engine.transport.position;
+            let (command, params) = match how {
+                "rewind" => ("transport.rewind", json!({"seconds": 2})),
+                "fast forward" => ("transport.fast_forward", json!({"seconds": 2})),
+                "go to end" => ("transport.go_to_end", json!({})),
+                "marker recall" => ("markers.recall", json!({"number": 99})),
+                "next marker" => ("markers.next", json!({})),
+                _ => ("edit.tab", json!({})),
+            };
+            app.run(command, params).unwrap();
+            let to = app.engine.session().edit.selection.start;
+            assert!(to != sec && to != left, "{case}: the playhead moves ({to})");
+            play_frames(&mut app, 10); // the ride goes on from the new place
+            let_go(&mut app);
+            play_frames(&mut app, 2);
+            stop_pass(&mut app);
+            assert_eq!(app.engine.undo_history().len(), steps + 2, "{case}: one undo step each side of the move");
+            app.run("edit.undo", json!({})).unwrap();
+            let (held, back) = (kick_volume(&app, left - 1), kick_volume(&app, left));
+            assert!((held - -30.0).abs() < 0.5, "{case}: the first ride holds to where the playhead left ({held})");
+            assert!((back - -10.0).abs() < 0.5, "{case}: and steps back there, not into a slope ({back})");
+        }
+    }
+}
+
+/// A move that ends a record pass and stops (Return to Zero, Rewind or Fast Forward) ends the ride
+/// where the playhead left, as Stop there would, not where the move lands.
+#[test]
+fn a_move_that_stops_a_record_pass_ends_the_ride_where_the_playhead_left() {
+    for (command, params) in
+        [("transport.rtz", json!({})), ("transport.rewind", json!({"seconds": 2})), ("transport.fast_forward", json!({"seconds": 2}))]
+    {
+        let (mut app, kick, sec) = kick_ride("latch");
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 40); // to 5 s
+        let_go(&mut app);
+        app.engine.transport.recording = true;
+        let left = app.engine.transport.position;
+        app.run(command, params).unwrap();
+        app.handle_transport(0.0);
+        app.write_automation();
+        assert!(!app.is_playing() && !app.engine.transport.recording, "{command}: the pass ends and the transport stops");
+        let (ridden, held, after) = (kick_volume(&app, sec * 4), kick_volume(&app, left), kick_volume(&app, left + sec / 2));
+        assert!((ridden - -30.0).abs() < 0.5, "{command}: the ride stays ({ridden})");
+        assert!((held - -30.0).abs() < 0.5, "{command}: and holds to where the playhead left ({held})");
+        assert!((after - -10.0).abs() < 0.5, "{command}: then steps back to the old curve, not on to the move's end ({after})");
+    }
+}
+
 /// A locate right after a writing frame: the ride holds its value to the sample before the playhead
 /// leaves and steps back there, instead of ramping back from the write before.
 #[test]

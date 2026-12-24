@@ -1421,15 +1421,25 @@ impl Engine {
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
-        // A locate that adds no undo step of its own, while a step is held (an automation pass),
-        // leaves it to the host: the pass writes where the playhead leaves into the step it ends,
-        // then calls `end_merge`. Ending it here would put those points in the step after.
+        // A move of the transport (a locate, Rewind or Fast Forward, Go to End, Return to Zero, or
+        // a cue from a marker or Tab) that adds no undo step of its own, while a step is held (an
+        // automation pass), leaves it to the host: the pass writes where the playhead leaves into
+        // the step it ends, then calls `end_merge`. Ending it here would put those points in the
+        // step after.
         let locates = !spec.undoable
             && self.merge_hold.is_some()
-            && self
-                .transport_requests
-                .get(side_effects.2.len()..)
-                .is_some_and(|new| new.iter().any(|r| matches!(r, TransportRequest::Locate(_) | TransportRequest::ReturnToZero)));
+            && self.transport_requests.get(side_effects.2.len()..).is_some_and(|new| {
+                new.iter().any(|r| {
+                    matches!(
+                        r,
+                        TransportRequest::Locate(_)
+                            | TransportRequest::Step(_)
+                            | TransportRequest::GoToEnd(_)
+                            | TransportRequest::Cue(_)
+                            | TransportRequest::ReturnToZero
+                    )
+                })
+            });
         if !Arc::ptr_eq(&before, &self.doc) && !locates {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
