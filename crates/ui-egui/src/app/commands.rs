@@ -41,9 +41,12 @@ impl SoundApp {
     /// A punch still in its tail belongs to this document: it is placed before a save, a bounce or
     /// an export, which then hold it, and before the document is replaced (`replacing`; the
     /// control channel comes here with no `ask_to_save`), so it is neither dropped nor put into the
-    /// new one.
+    /// new one. Stop's take is a step of its own, so it is placed before an edit, Undo, Redo or
+    /// Copy too: they find it, and an edit that took its track away would otherwise lose the take
+    /// and its file. Such a command waits for the rest of the tail, as a save does.
     fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
-        if replacing || ["session.save", "file.bounce", "file.export"].iter().any(|p| id.starts_with(p)) {
+        let edits = matches!(id, "edit.undo" | "edit.redo") || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable);
+        if replacing || edits || ["session.save", "file.bounce", "file.export", "edit.copy", "window.import_aaf"].iter().any(|p| id.starts_with(p)) {
             self.settle_take_tail();
         }
     }
@@ -247,6 +250,9 @@ impl SoundApp {
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        // Before the app's own commands as well: some of them edit the session (an AAF import).
+        self.settle_take_tail_for(id, replacing);
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             if id == "ui.set" && r.is_ok() && params.get("status").is_some() {
                 self.document_command_status = None;
@@ -265,8 +271,6 @@ impl SoundApp {
             // old track's.
             self.ops.forget_offset_drag();
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
-        self.settle_take_tail_for(id, replacing);
         let stored = self.store_moved_plugin_states(id, &params)?;
         if !stored && stores_plugin_settings(id) {
             // Third-party plugins keep state the session can't see: store it first, so it is

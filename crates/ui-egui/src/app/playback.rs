@@ -1638,6 +1638,12 @@ fn punch_cut(punch: Range, rendered: Samples, behind: Samples) -> Option<Range> 
     (heard < punch.end).then(|| Range::new(punch.start, heard))
 }
 
+/// Whether `events` hold a key press or a mouse button going down or up: what can start or end an
+/// edit made straight on the engine, without a command.
+pub(super) fn reaches_the_session(events: &[egui::Event]) -> bool {
+    events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { .. }))
+}
+
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
 /// the main mix's delay `compensation`, the time the last punched sample takes from the mix
 /// through the output back to the input, and a negative `record_offset` (session samples at
@@ -2890,6 +2896,55 @@ mod tests {
         let (app, track, dir) = app_stopped_after_packets(name, -142, 100);
         assert!(app.take_tail.is_some(), "the tail waits the 142 samples the take is placed earlier by");
         (app, track, dir)
+    }
+
+    /// A key press, or a mouse button going down or up, while a punch is in its tail places the
+    /// take first; a pointer that only moves, or a key let go, does not wait for it.
+    #[test]
+    fn a_press_or_a_click_reaches_the_session() {
+        let key = |pressed| egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: egui::pos2(1.0, 1.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(reaches_the_session(&[key(true)]));
+        assert!(reaches_the_session(&[button(true)]) && reaches_the_session(&[button(false)]));
+        assert!(!reaches_the_session(&[key(false), egui::Event::PointerMoved(egui::pos2(2.0, 2.0))]));
+    }
+
+    /// Stop's take is a step of its own: an edit, or an Undo, while the punch is still in its tail
+    /// comes after the take. Undo takes the take away; a deleted track comes back with it.
+    #[test]
+    fn an_edit_during_a_punch_tail_comes_after_the_take() {
+        for (id, left) in [("edit.undo", 0), ("track.delete", 1)] {
+            let (mut app, track, dir) = app_in_a_packet_tail("tail-edit");
+            feed_packet(&app);
+            app.run(id, json!({"tracks": [track.0]})).unwrap();
+            finish_tail(&mut app);
+            if id == "track.delete" {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            let clips = app.engine.session().track(track).map(|t| t.clips().len());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(clips, Some(left), "{id}");
+        }
+    }
+
+    /// Clear and Copy of the punch range while the punch is in its tail find the take there.
+    #[test]
+    fn clear_and_copy_during_a_punch_tail_find_the_take() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-clear");
+        feed_packet(&app);
+        let range = json!({"tracks": [track.0], "start": 48_000, "end": 96_000});
+        app.run("edit.copy", range.clone()).unwrap();
+        let copied: usize = app.engine.clipboard.tracks.iter().map(Vec::len).sum();
+        app.run("edit.clear", range).unwrap();
+        finish_tail(&mut app);
+        let clips = app.engine.session().track(track).map(|t| t.clips().len());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((copied, clips), (1, Some(0)), "the take is copied, then cleared");
     }
 
     /// A punch 48 000-96 000 at `record_offset`, the input having delivered `packets` packets of
