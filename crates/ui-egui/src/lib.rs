@@ -360,6 +360,9 @@ pub struct SoundApp {
     /// A device reset stopped a recording: the status line keeps saying so through the automatic
     /// reopens that follow (see `SoundApp::reopen_after_reset`), until the user opens the devices.
     reset_stopped_take: bool,
+    /// The line that a reset stopped the recording, as shown after the reopen, until the user
+    /// acts on it (see `SoundApp::retire_stop_notice`).
+    stop_notice: Option<String>,
     /// A reopen pending after a device reset, done on the next frame: the cause to report once
     /// it is done, and whether the input reported it.
     reopen_pending: Option<(String, bool)>,
