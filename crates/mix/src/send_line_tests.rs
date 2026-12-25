@@ -226,3 +226,29 @@ fn a_send_to_a_bus_added_during_playback_takes_no_memory_there() {
     }
     assert!(rt.eng.strips[&tracks[0]].send_extra[0].bufs.is_empty());
 }
+
+/// A master latency past the room every line has: a track output and a send moved to a path during playback take
+/// their lines, with room for that wait, from the control thread; a send to the main mix, which waits no master
+/// latency, keeps the room it has.
+#[test]
+fn a_path_route_and_send_with_a_long_master_latency_take_no_memory_there() {
+    let (mut s, tracks, _) = session(3);
+    s.outputs.push(path("Main", 0));
+    s.outputs.push(path("Phones", 2));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
+    let mut rt = Realtime::new(4);
+    rt.adopt_latent(master, 0, 5000);
+    rt.warm(&s);
+    s.track_mut(tracks[0]).unwrap().mixer.output = Route::Hardware("Phones".into());
+    assert_eq!(rt.block(&s), [], "a route to the path");
+    assert_eq!(rt.eng.strips[&tracks[0]].out_extra.len, 5000, "the route waits for the master inserts");
+    s.track_mut(tracks[1]).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Hardware("Phones".into())));
+    assert_eq!(rt.block(&s), [], "a send to the path");
+    assert_eq!(rt.eng.strips[&tracks[1]].send_extra[0].len, 5000, "the send waits for the master inserts");
+    s.track_mut(tracks[2]).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Main));
+    assert_eq!(rt.block(&s), [], "a send to the main mix");
+    for _ in 0..3 {
+        assert_eq!(rt.block(&s), [], "later blocks");
+    }
+}

@@ -12,10 +12,29 @@
 use super::instances::{INSTRUMENT_SLOT, PreparedInstance, create_instance_for, is_third_party, made_outside};
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
-use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, strip_channels};
+use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, room_for, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, StripMeter, main_channels};
 use soundcraft_model::{Bus, BusId, Insert, Route, SendSlot, Session, TrackId};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The longest wait of a route or send to an output path in the engine's last block (the slowest aux return and the
+/// master faders' inserts), shared with the control thread, which makes the lines for such waits ahead from it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PathWait(Arc<AtomicUsize>);
+
+impl PathWait {
+    pub(crate) fn set(&self, wait: usize) {
+        self.0.store(wait, Ordering::Relaxed);
+    }
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn same(&self, other: &PathWait) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
 pub(crate) type StructureKey = (usize, usize, usize);
@@ -46,6 +65,11 @@ pub struct Parts {
     /// Delay lines for the send slots of the tracks the engine has that a send to the main mix or an output path now
     /// needs: (track, slot, line).
     lines: Vec<(TrackId, usize, DelayLine)>,
+    /// Output delay lines with room for the path wait, for the tracks the engine has whose output now waits longer
+    /// than their line has room for: (track, line).
+    outs: Vec<(TrackId, DelayLine)>,
+    /// The maker's [`PathWait`], which the engine takes on.
+    wait: PathWait,
     larger: Option<Larger>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
@@ -116,7 +140,7 @@ impl Parts {
         let mut out: Vec<_> = self.strips.iter().flat_map(|(_, strip, meter)| strip.places().into_iter().chain([place(&meter.peaks)])).collect();
         out.push(place(&self.order));
         out.extend(self.busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));
-        for (_, _, line) in &self.lines {
+        for line in self.lines.iter().map(|(_, _, line)| line).chain(self.outs.iter().map(|(_, line)| line)) {
             out.push(place(&line.bufs));
             out.extend(line.bufs.iter().map(place));
         }
@@ -153,6 +177,10 @@ impl Offered {
 
     pub(crate) fn line(&mut self, t: TrackId, slot: usize, ch: usize) -> Option<DelayLine> {
         self.take(|p| &mut p.lines, |(track, i, line)| (*track, *i) == (t, slot) && line.bufs.len() == ch).map(|(_, _, line)| line)
+    }
+
+    pub(crate) fn out_line(&mut self, t: TrackId, ch: usize) -> Option<DelayLine> {
+        self.take(|p| &mut p.outs, |(track, line)| *track == t && line.bufs.len() == ch).map(|(_, line)| line)
     }
 
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
@@ -208,6 +236,10 @@ impl MixEngine {
         if self.offered.offers.len() >= self.offered.offers.capacity() {
             return Some(parts);
         }
+        // The engine reports its path wait where the control thread reads it; the one it had goes back.
+        if !self.path_wait.same(&parts.wait) {
+            std::mem::swap(&mut self.path_wait, &mut parts.wait);
+        }
         if let Some(l) = &mut parts.larger {
             swap_larger_map(&mut self.strips, &mut l.strips);
             swap_larger_map(&mut self.meters, &mut l.meters);
@@ -244,8 +276,12 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
-    /// The send slots whose delay line the engine has, with its channels.
-    lines: HashMap<(TrackId, usize), usize>,
+    /// The send slots whose delay line the engine has, with its channels and the length of its rings.
+    lines: HashMap<(TrackId, usize), (usize, usize)>,
+    /// The length of the rings of the output delay line of each strip the engine has.
+    outs: HashMap<TrackId, usize>,
+    /// What the engine last reported of its path wait.
+    wait: PathWait,
     room: Room,
 }
 
@@ -299,8 +335,13 @@ impl PartsMaker {
         }
         let fresh = PartsMaker::default();
         let had = if same_engine { self } else { &fresh };
-        let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
-        let (mut strips, mut slots, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+        let mut now = PartsMaker { sample_rate, key, room: had.room, wait: self.wait.clone(), ..Default::default() };
+        let (mut strips, mut slots, mut lines, mut outs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // A route or send to a path may wait this long ([`MixEngine::route_wait`]): its line gets the room for it here,
+        // not on the audio thread. A wait that grows during playback grows the lines there, as any latency past
+        // the room every line has.
+        let wait = self.wait.get();
+        let room = room_for(wait);
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         for t in &s.tracks {
@@ -309,6 +350,7 @@ impl PartsMaker {
             if !had.tracks.contains_key(&t.id) {
                 let mut strip = Strip::new();
                 strip.make_room(ch, max_block);
+                strip.out_extra.reserve_for(ch, wait);
                 strip.plugins.resize_with(t.mixer.inserts.len(), || None);
                 if lfe && !t.inactive {
                     strip.lfe.prepare(t.mixer.sends.len(), max_block);
@@ -317,18 +359,37 @@ impl PartsMaker {
                 strip.send_extra.resize_with(t.mixer.sends.len(), DelayLine::default);
                 for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
                     if waits(send.as_ref()) {
-                        line.reserve(ch);
+                        line.reserve_for(ch, wait);
                     }
                 }
                 strips.push((t.id, strip, StripMeter { peaks: vec![0.0; ch], ..Default::default() }));
+                now.outs.insert(t.id, room);
+            } else {
+                // A track the engine has whose output waits longer than its line has room for (or whose channels
+                // changed): a line with the room.
+                let known = had.outs.get(&t.id).copied().filter(|_| had.tracks.get(&t.id) == Some(&ch)).unwrap_or(0);
+                if output_waits(&t.mixer.output) && known < room {
+                    let mut line = DelayLine::default();
+                    line.reserve_for(ch, wait);
+                    outs.push((t.id, line));
+                    now.outs.insert(t.id, room);
+                } else {
+                    now.outs.insert(t.id, known);
+                }
             }
             for i in (0..t.mixer.sends.len()).filter(|&i| waits(t.mixer.sends.get(i).and_then(Option::as_ref))) {
-                now.lines.insert((t.id, i), ch);
-                // A track the engine has, whose send got a line's target or whose channels changed.
-                if had.tracks.contains_key(&t.id) && had.lines.get(&(t.id, i)) != Some(&ch) {
-                    let mut line = DelayLine::default();
-                    line.reserve(ch);
-                    lines.push((t.id, i, line));
+                // A track the engine has, whose send got a line's target, whose channels changed, or whose line is
+                // short of the path wait.
+                let kept = had.lines.get(&(t.id, i)).filter(|(c, r)| *c == ch && *r >= room);
+                if let Some(&kept) = kept.filter(|_| had.tracks.contains_key(&t.id)) {
+                    now.lines.insert((t.id, i), kept);
+                } else {
+                    now.lines.insert((t.id, i), (ch, room));
+                    if had.tracks.contains_key(&t.id) {
+                        let mut line = DelayLine::default();
+                        line.reserve_for(ch, wait);
+                        lines.push((t.id, i, line));
+                    }
                 }
             }
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?, ch)));
@@ -363,8 +424,10 @@ impl PartsMaker {
             slots,
             rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
             // Each line the engine has can go, or be replaced.
-            old_lines: Vec::with_capacity(had.lines.len()),
+            old_lines: Vec::with_capacity(had.lines.len().saturating_add(had.outs.len()).saturating_add(lines.len()).saturating_add(outs.len())),
             lines,
+            outs,
+            wait: self.wait.clone(),
             larger,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
@@ -380,6 +443,12 @@ impl PartsMaker {
 /// Whether a send has a delay line of its own: one to the main mix or an output path, which waits as a track output there does.
 pub(crate) fn waits(send: Option<&SendSlot>) -> bool {
     send.is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_)))
+}
+
+/// Whether a track output waits for delay compensation ([`MixEngine::route_wait`]), so its line may need room past
+/// what every line has.
+fn output_waits(route: &Route) -> bool {
+    matches!(route, Route::Main | Route::Bus(_) | Route::Hardware(_))
 }
 
 /// Whether `sync` makes this insert's plugin itself in realtime use.

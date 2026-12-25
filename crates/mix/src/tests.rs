@@ -2319,51 +2319,93 @@ fn a_cue_on_its_own_channels_lines_up_with_the_main_mix() {
     }
 }
 
-/// A track that hears its live input plays it on a path at once, routed or sent, while playback
-/// there waits for the master's look-ahead; after a punch-out, whose block plays clips again while
-/// the track still listens, the wait resumes without playing the heard input a second time.
-#[test]
-fn a_monitored_input_on_a_path_does_not_wait() {
-    let mut s = Session::default();
-    s.edit.click = false;
-    s.edit.set_flag(MONITOR_ARMED_INPUT, true);
-    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
-    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
-    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
-    let cue = Route::Hardware("Cue".into());
-    impulse_tracks(&mut s, 4096, 911, vec![cue.clone()]);
-    for sends in [false, true] {
-        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-        let m = &mut s.track_mut(t).unwrap().mixer;
-        m.input = Route::Hardware("In 1".into());
-        m.record_arm = true;
-        if sends {
-            let mut send = soundcraft_model::SendSlot::new(cue.clone());
-            send.level_db = 0.0;
-            m.sends[0] = Some(send);
-            m.output = Route::None;
-        } else {
-            m.output = cue.clone();
-        }
-    }
+/// A mono track monitoring "In 1" that sends 0 dB to `cue` (and to nothing else when `output` is
+/// `Route::None`), on an engine with 4 device channels. The input carries an impulse at frame 1100.
+fn monitored_impulse(s: &mut Session, output: Route) -> (TrackId, MixEngine) {
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let m = &mut s.track_mut(t).unwrap().mixer;
+    m.input = Route::Hardware("In 1".into());
+    m.input_monitor = true;
+    m.output = output;
     let mut eng = MixEngine::new(48_000.0, 512);
     eng.set_hardware_channels(4);
-    eng.recording = true;
-    eng.punch = Some(Range::new(1536, 2048));
+    (t, eng)
+}
+
+/// Renders 4096 frames of `s` with an impulse at frame 1100 on the input: the main mix's first
+/// channel, then each physical channel.
+fn render_with_input(s: &Session, eng: &mut MixEngine) -> (Vec<f32>, Vec<Vec<f32>>) {
     let mut out = vec![vec![0.0f32; 512]; 2];
-    let mut heard = Vec::new();
+    let (mut main, mut physical) = (Vec::new(), vec![Vec::new(); 4]);
     for pos in (0..4096).step_by(512) {
         let mut input = vec![0.0f32; 512];
-        if pos == 1536 {
-            // The last frames of the punch.
-            input[500] = 0.25;
+        if pos == 1024 {
+            input[76] = 0.25;
         }
         eng.input = vec![input];
-        eng.render(&s, pos as i64, 512, &mut out);
-        heard.extend_from_slice(&eng.hardware_output()[2][..512]);
+        eng.render(s, pos as i64, 512, &mut out);
+        main.extend_from_slice(&out[0][..512]);
+        for (dst, src) in physical.iter_mut().zip(eng.hardware_output()) {
+            dst.extend_from_slice(&src[..512]);
+        }
     }
-    assert_eq!(impulse_at(&heard), vec![1000 + 240, 2036], "playback waits; the input, routed and sent, does not, and plays once");
-    assert!(heard[2036] > 0.26, "the routed and the sent input sum at one frame: {}", heard[2036]);
+    (main, physical)
+}
+
+/// A monitored input routed to a cue path and sent through an aux with a look-ahead returning
+/// there arrives once: the dry signal waits for the aux return as playback does.
+#[test]
+fn a_monitored_input_dry_and_through_an_aux_return_on_a_cue_line_up() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    let a = &mut s.track_mut(aux).unwrap().mixer;
+    a.input = Route::Bus(bus);
+    a.output = Route::Hardware("Cue".into());
+    a.inserts[0] = Some(lookahead());
+    let (t, mut eng) = monitored_impulse(&mut s, Route::Hardware("Cue".into()));
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.0;
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    let (_, physical) = render_with_input(&s, &mut eng);
+    let at = impulse_at(&physical[2]);
+    assert_eq!(at, vec![1100 + 240], "the dry input and the aux return arrive together");
+    assert!(physical[2][at[0]] > 0.26, "both sum at one frame: {}", physical[2][at[0]]);
+}
+
+/// A monitored input on the main mix and sent to a mono cue that shares the main mix's first
+/// channel, with a look-ahead on the master fader: both reach that channel on the same frame, so
+/// it is heard once.
+#[test]
+fn a_monitored_input_on_the_main_mix_and_an_overlapping_cue_is_heard_once() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let (t, mut eng) = monitored_impulse(&mut s, Route::Main);
+    let mut send = soundcraft_model::SendSlot::new(Route::Hardware("Cue".into()));
+    send.level_db = 0.0;
+    s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+    let (main, physical) = render_with_input(&s, &mut eng);
+    assert_eq!(impulse_at(&main), vec![1100 + 240]);
+    assert_eq!(impulse_at(&physical[0]), impulse_at(&main), "the cue on channel 0 lines up with the main mix");
+}
+
+/// The main mix's own path, named as a track output, is the main mix: the master faders' look-ahead
+/// delays it once, as it does a track routed to the main mix.
+#[test]
+fn the_main_path_by_name_waits_for_the_master_inserts_once() {
+    let mut s = Session::default();
+    let n = 4096;
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let main_path = s.outputs[0].name.clone();
+    impulse_tracks(&mut s, n, 912, vec![Route::Main, Route::Hardware(main_path)]);
+    let (main, _) = render_device(&s, n, 4);
+    assert_eq!(impulse_at(&main), vec![1000 + 240]);
 }
 
 #[test]
