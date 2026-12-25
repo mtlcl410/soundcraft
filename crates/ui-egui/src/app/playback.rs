@@ -519,10 +519,13 @@ impl SoundApp {
 
     /// Cmd+. (Ctrl+. off macOS). While recording it stops and discards the take: its files leave
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
-    /// every pass of it goes. Destructive Record does not allow it. Otherwise it is Stop.
+    /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
+    /// stopped, it changes nothing (Stop would move the insertion point to the playhead).
     fn cancel_take(&mut self) {
         if !self.engine.transport.recording {
-            self.stop_play();
+            if self.is_playing() {
+                self.stop_play();
+            }
             return;
         }
         if self.engine.session().edit.record_mode == "destructive" {
@@ -2590,6 +2593,21 @@ mod tests {
             app.start_play(48_000, None, None);
             press_cmd_period(&mut app, os);
             assert!(!app.is_playing(), "{os:?}");
+        }
+    }
+
+    /// Stopped, Cmd+. changes nothing: with Insertion Follows Playback on, a selection made while
+    /// stopped stays (Stop would put the insertion point at the playhead).
+    #[test]
+    fn cmd_period_while_stopped_keeps_the_selection() {
+        for os in OSES {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            let selection = Range { start: 48_000, end: 96_000 };
+            let edit = &mut app.engine.session_mut().edit;
+            (edit.insertion_follows_playback, edit.selection) = (true, selection);
+            press_cmd_period(&mut app, os);
+            assert!(!app.is_playing() && !app.engine.transport.recording, "{os:?}");
+            assert_eq!(app.engine.session().edit.selection, selection, "{os:?}");
         }
     }
 
