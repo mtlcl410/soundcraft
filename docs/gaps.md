@@ -138,8 +138,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
   still only stores the names in the session and replies `applied: false`.
 - **Done (2026-11-25):** the MIDI Keyboard window plays what is clicked through the live MIDI path,
-  as a device called "MIDI Keyboard": record-enabled and monitored instruments play it and a MIDI
-  pass records it, also with no MIDI device connected (#1752).
+  as an input listed as "MIDI Keyboard" (id `soundcraft:midi-keyboard`, which no device takes):
+  record-enabled and monitored instruments play it and a MIDI pass records it, also with no MIDI
+  device connected (#1752). Its keys play from the computer keyboard too (focus a key, hold Space
+  or Enter), and `midi.keyboard_send` plays it without the GUI.
 - **Done (2026-11-29):** the MIDI Keyboard window also plays from the computer keyboard, as in Pro
   Tools (Reference Guide p.827–828): A to K play an octave from C, Z/X move it between C-2 and C8,
   C/V change the velocity. Its Computer Keyboard switch (off by default) shows and toggles the mode;

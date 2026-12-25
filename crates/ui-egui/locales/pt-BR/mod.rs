@@ -94,6 +94,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Click a take (or the selection) to promote it to the main playlist" => {
             "Clique em uma tomada (ou na seleção) para promovê-la à playlist principal"
         }
+        "Click keys to step-enter notes into the selected MIDI clip at the insertion point." => {
+            "Clique nas teclas para inserir notas passo a passo no clipe MIDI selecionado, no ponto de inserção."
+        }
         "Click: open instrument · right-click: change" => "Clique: abrir instrumento · botão direito: alterar",
         "Clip effects gain (dB)" => "Ganho dos efeitos do clipe (dB)",
         "Clip end pad ms" => "Margem no fim do clipe (ms)",
