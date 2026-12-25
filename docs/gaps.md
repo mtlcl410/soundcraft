@@ -81,6 +81,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   automatically, as Pro Tools suspends it on record-enabled and TrackInput tracks (Reference Guide
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
+  On the main mix, a bus or an output path, the input still waits where its own copies meet: for
+  the return of an aux it feeds there, and for the master inserts on a path that shares the main
+  mix's channels when it also plays on the main mix, so it is heard once.
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) is still a stored flag.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
   buffer duration, average and peak) and counts late callbacks (dropouts) and the

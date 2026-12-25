@@ -195,8 +195,13 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The part of the output's extra delay that comes after `out_extra` and that live input keeps
+    /// too: it lines the input up with its own copies on the same channels (see `kept_wait`).
+    pub(crate) out_kept: DelayLine,
     /// The extra delay of each send slot to the main mix or an output path (see `route_wait`).
     pub(crate) send_extra: Vec<DelayLine>,
+    /// Per send slot, as `out_kept` for the output.
+    pub(crate) send_kept: Vec<DelayLine>,
     /// The last block ended on this track's live input, so its delay lines hold that input: when
     /// the track stops hearing it ([`listens`]), the lines are emptied ([`Strip::forget_delay`]). A
     /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
@@ -358,7 +363,8 @@ impl DelayLine {
 }
 
 impl Strip {
-    /// The whole last block was live input, so it skipped delay compensation altogether.
+    /// The whole last block was live input, so it skipped delay compensation, all but the waits
+    /// that line it up with its own copies on the same channels (`kept_wait`).
     pub(crate) fn heard_whole_block(&self) -> bool {
         self.listening && self.heard.start == 0
     }
@@ -368,7 +374,18 @@ impl Strip {
         self.align.clear();
         self.align_pre.clear();
         self.out_extra.clear();
-        self.send_extra.iter_mut().for_each(DelayLine::clear);
+        self.out_kept.clear();
+        self.send_extra.iter_mut().chain(&mut self.send_kept).for_each(DelayLine::clear);
+    }
+
+    /// One pair of send delay lines (`send_extra`, `send_kept`) per send slot of `sends`. Makes no
+    /// room in them.
+    pub(crate) fn size_send_lines(&mut self, sends: usize) {
+        for lines in [&mut self.send_extra, &mut self.send_kept] {
+            if lines.len() != sends {
+                lines.resize_with(sends, DelayLine::default);
+            }
+        }
     }
 
     /// Every buffer a block of `mb` frames in `ch` channels needs, also those a pre-fader send or delay compensation
@@ -380,7 +397,7 @@ impl Strip {
             copies.clear();
             copies.resize_with(ch, || Vec::with_capacity(mb));
         }
-        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra] {
+        for line in [&mut self.align, &mut self.align_pre, &mut self.out_extra, &mut self.out_kept] {
             line.reserve(ch);
         }
     }
@@ -411,7 +428,9 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            out_kept: DelayLine::default(),
             send_extra: Vec::new(),
+            send_kept: Vec::new(),
             listening: false,
             heard: 0..0,
             outbuf: Vec::new(),
@@ -433,7 +452,7 @@ impl Strip {
     /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
     /// and clip effects keep inside.
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
-        let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
+        let lines = [&self.align, &self.align_pre, &self.out_extra, &self.out_kept].map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];
