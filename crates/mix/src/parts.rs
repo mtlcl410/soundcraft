@@ -14,7 +14,7 @@ use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
 use super::strip::{BusBuf, DelayLine, PluginSlot, SlotRoom, Strip, strip_channels};
 use super::{MAX_CHANNELS, MixEngine, StripMeter, main_channels};
-use soundcraft_model::{Bus, BusId, Insert, Route, Session, TrackId};
+use soundcraft_model::{Bus, BusId, Insert, Route, SendSlot, Session, TrackId};
 use std::collections::HashMap;
 
 /// What [`MixEngine::ensure_synced`] tells one session structure from another by.
@@ -43,12 +43,16 @@ pub struct Parts {
     slots: Vec<(TrackId, usize, PluginSlot)>,
     /// Room for the slots of the plugins the host makes ([`PreparedInstance`]).
     rooms: Vec<(TrackId, usize, SlotRoom)>,
+    /// Delay lines for the send slots of the tracks the engine has that a send to the main mix or an output path now
+    /// needs: (track, slot, line).
+    lines: Vec<(TrackId, usize, DelayLine)>,
     larger: Option<Larger>,
     old_strips: Vec<Strip>,
     old_meters: Vec<StripMeter>,
     old_busses: Vec<BusBuf>,
     old_rooms: Vec<SlotRoom>,
     old_names: Vec<String>,
+    old_lines: Vec<DelayLine>,
 }
 
 /// Larger versions of the engine's own tables, empty. After the swap: the ones they replaced.
@@ -60,6 +64,10 @@ struct Larger {
     work: Vec<(usize, Strip)>,
     solo_muted: Vec<bool>,
     aux_fed: Vec<BusId>,
+    aux_fed_outputs: Vec<usize>,
+    main_outputs: Vec<usize>,
+    spans: Vec<(usize, usize, usize)>,
+    member: Vec<bool>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -98,6 +106,29 @@ impl Parts {
     pub(crate) fn strip(&self, t: TrackId) -> Option<&Strip> {
         self.strips.iter().find(|(track, ..)| *track == t).map(|(_, strip, _)| strip)
     }
+
+    /// How many send lines the engine handed back in these parts.
+    #[cfg(test)]
+    pub(crate) fn lines_back(&self) -> usize {
+        self.old_lines.len()
+    }
+
+    /// The [`crate::strip::place`] of the buffers these parts bring.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<(usize, usize)> {
+        use crate::strip::place;
+        let mut out: Vec<_> = self.strips.iter().flat_map(|(_, strip, meter)| strip.places().into_iter().chain([place(&meter.peaks)])).collect();
+        out.push(place(&self.order));
+        out.extend(self.busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));
+        for (_, _, line) in &self.lines {
+            out.push(place(&line.bufs));
+            out.extend(line.bufs.iter().map(place));
+        }
+        if let Some(l) = &self.larger {
+            out.extend([place(&l.work), place(&l.aux_fed), place(&l.aux_fed_outputs), place(&l.main_outputs), place(&l.spans), place(&l.member)]);
+        }
+        out
+    }
 }
 
 impl Offered {
@@ -122,6 +153,10 @@ impl Offered {
 
     pub(crate) fn strip(&mut self, t: TrackId) -> Option<(Strip, StripMeter)> {
         self.take(|p| &mut p.strips, |(track, ..)| *track == t).map(|(_, strip, meter)| (strip, meter))
+    }
+
+    pub(crate) fn line(&mut self, t: TrackId, slot: usize, ch: usize) -> Option<DelayLine> {
+        self.take(|p| &mut p.lines, |(track, i, line)| (*track, *i) == (t, slot) && line.bufs.len() == ch).map(|(_, _, line)| line)
     }
 
     pub(crate) fn bus(&mut self, id: BusId) -> Option<BusBuf> {
@@ -161,6 +196,13 @@ impl Offered {
     pub(crate) fn hand_back_bus(&mut self, bus: BusBuf) {
         keep(&mut self.offers, bus, |p| &mut p.old_busses);
     }
+
+    /// A send's delay line, unless it has no room to give back.
+    pub(crate) fn hand_back_line(&mut self, line: DelayLine) {
+        if !line.bufs.is_empty() {
+            keep(&mut self.offers, line, |p| &mut p.old_lines);
+        }
+    }
 }
 
 impl MixEngine {
@@ -178,6 +220,10 @@ impl MixEngine {
             swap_larger_vec(&mut self.work, &mut l.work);
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
+            swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
+            swap_larger_vec(&mut self.main_outputs, &mut l.main_outputs);
+            swap_larger_vec(&mut self.overlaps.spans, &mut l.spans);
+            swap_larger_vec(&mut self.overlaps.member, &mut l.member);
         }
         self.offered.offers.push(parts);
         None
@@ -206,6 +252,8 @@ pub struct PartsMaker {
     tracks: HashMap<TrackId, usize>,
     slots: HashMap<(TrackId, usize), (String, usize)>,
     busses: HashMap<BusId, usize>,
+    /// The send slots whose delay line the engine has, with its channels.
+    lines: HashMap<(TrackId, usize), usize>,
     room: Room,
 }
 
@@ -215,6 +263,8 @@ struct Room {
     tracks: usize,
     busses: usize,
     slots: usize,
+    /// Named output paths.
+    paths: usize,
 }
 
 impl Room {
@@ -260,7 +310,7 @@ impl PartsMaker {
         let fresh = PartsMaker::default();
         let had = if same_engine { self } else { &fresh };
         let mut now = PartsMaker { sample_rate, key, room: had.room, ..Default::default() };
-        let (mut strips, mut slots) = (Vec::new(), Vec::new());
+        let (mut strips, mut slots, mut lines) = (Vec::new(), Vec::new(), Vec::new());
         let main_ch = main_channels(s);
         let lfe = super::lfe_lowpass_hz(s) > 0.0;
         for t in &s.tracks {
@@ -276,11 +326,20 @@ impl PartsMaker {
                 // The lines of its sends that wait for the slowest path to the main mix or an output path.
                 strip.send_extra.resize_with(t.mixer.sends.len(), DelayLine::default);
                 for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
-                    if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
+                    if waits(send.as_ref()) {
                         line.reserve(ch);
                     }
                 }
                 strips.push((t.id, strip, StripMeter { peaks: vec![0.0; ch], ..Default::default() }));
+            }
+            for i in (0..t.mixer.sends.len()).filter(|&i| waits(t.mixer.sends.get(i).and_then(Option::as_ref))) {
+                now.lines.insert((t.id, i), ch);
+                // A track the engine has, whose send got a line's target or whose channels changed.
+                if had.tracks.contains_key(&t.id) && had.lines.get(&(t.id, i)) != Some(&ch) {
+                    let mut line = DelayLine::default();
+                    line.reserve(ch);
+                    lines.push((t.id, i, line));
+                }
             }
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?, ch)));
             for (idx, ins, ch) in inserts.chain(t.instrument.as_ref().map(|x| (INSTRUMENT_SLOT, x, ch.max(2)))) {
@@ -304,6 +363,7 @@ impl PartsMaker {
             tracks: Room::larger(had.room.tracks, now.tracks.len()),
             busses: Room::larger(had.room.busses, now.busses.len().saturating_add(had.busses.len())),
             slots: Room::larger(had.room.slots, now.slots.len()),
+            paths: Room::larger(had.room.paths, s.outputs.len()),
         };
         let larger = Larger::new(had.room, now.room);
         let parts = Parts {
@@ -313,6 +373,9 @@ impl PartsMaker {
             busses,
             slots,
             rooms: hosted.iter().map(|p| (p.track, p.slot, SlotRoom::new(p.id.clone(), p.plugin.as_ref()))).collect(),
+            // Each line the engine has can go, or be replaced.
+            old_lines: Vec::with_capacity(had.lines.len()),
+            lines,
             larger,
             old_strips: Vec::with_capacity(had.tracks.len()),
             old_meters: Vec::with_capacity(had.tracks.len()),
@@ -323,6 +386,11 @@ impl PartsMaker {
         };
         Some((parts, now))
     }
+}
+
+/// Whether a send has a delay line of its own: one to the main mix or an output path, which waits as a track output there does.
+pub(crate) fn waits(send: Option<&SendSlot>) -> bool {
+    send.is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_)))
 }
 
 /// Whether `sync` makes this insert's plugin itself in realtime use.
@@ -343,7 +411,8 @@ impl Larger {
     fn new(had: Room, room: Room) -> Option<Self> {
         let grown = |had: usize, room: usize| if room > had { room } else { 0 };
         let (tracks, busses, slots) = (grown(had.tracks, room.tracks), grown(had.busses, room.busses), grown(had.slots, room.slots));
-        (tracks > 0 || busses > 0 || slots > 0).then(|| Larger {
+        let paths = grown(had.paths, room.paths);
+        (tracks > 0 || busses > 0 || slots > 0 || paths > 0).then(|| Larger {
             strips: HashMap::with_capacity(tracks),
             meters: HashMap::with_capacity(tracks),
             busses: HashMap::with_capacity(busses),
@@ -351,6 +420,10 @@ impl Larger {
             work: Vec::with_capacity(tracks),
             solo_muted: Vec::with_capacity(tracks),
             aux_fed: Vec::with_capacity(busses),
+            aux_fed_outputs: Vec::with_capacity(paths),
+            main_outputs: Vec::with_capacity(paths),
+            spans: Vec::with_capacity(paths),
+            member: Vec::with_capacity(paths),
         })
     }
 }
