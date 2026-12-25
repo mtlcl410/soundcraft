@@ -67,6 +67,7 @@ use std::sync::mpsc::Receiver;
 
 pub use control::ControlRequest;
 pub use dialogs::ops_windows;
+use dialogs::plugin_crash;
 use dialogs::recent;
 pub use dialogs::recovery;
 pub use dialogs::spot;
@@ -622,13 +623,13 @@ struct TakeEnd {
     record_offset: Samples,
     /// A jump ended the pass: the takes of a pass in a line are trimmed at `stopped_at` too.
     cut: bool,
+    /// The pass got to the start of its punch or loop range (see `SoundApp::punch_reached`).
+    reached: bool,
     /// Where the transport was.
     stopped_at: Samples,
     /// Where a loop recording's pass stopped, on the timeline its take is laid out on (see
     /// `SoundApp::loop_end`): its last round is cut there.
     loop_end: Option<Samples>,
-    /// The pass got to the start of its range at some time (`SoundApp::punch_reached`).
-    reached: bool,
 }
 
 pub struct SoundApp {
@@ -650,7 +651,8 @@ pub struct SoundApp {
     record_start: Samples,
     /// How far behind `record_start` the player was hearing when the pass was punched in on the
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    /// MIDI take (and its preview while the pass records) starts that much earlier: MIDI is
+    /// placed where it was heard.
     record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
     /// start at when loop recording.
@@ -692,6 +694,8 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
+    /// What the current pass has recorded so far, as the Edit window draws it.
+    midi_preview: app::MidiPreview,
     /// Per-track routes and the recording filter captured when this pass started.
     midi_take_inputs: Vec<soundcraft_engine::io::MidiRecordInput>,
     /// The loop the transport is playing round, when it was started with one.
@@ -738,6 +742,12 @@ pub struct SoundApp {
     autosaved_rev: u64,
     /// Unsaved work that earlier runs left in the autosave folder, offered for recovery.
     pub leftovers: Vec<soundcraft_engine::autosave::Leftover>,
+    /// Plugins an earlier run was inside when it ended unexpectedly, still to be shown.
+    pub plugin_crash_notices: Vec<soundcraft_dsp::plugin_activity::Note>,
+    /// Files given at launch or dropped on the window, opened once those notices were seen: a session among them may load the same
+    /// plugin and crash again. A session being opened or asked about goes first, and drops them if it opens.
+    /// Each with the roots it was given with, as in `Opening::after`.
+    pub open_after_crash_notice: Vec<(std::path::PathBuf, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     /// The document revision last autosaved after a caught panic.
     panic_rev: u64,
     /// Folder for user plugin presets (native apps set it).
