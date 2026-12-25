@@ -48,11 +48,11 @@ impl MidiBeatClock {
                 let changed = ui
                     .horizontal(|ui| {
                         let enabled = crate::widgets::checkbox(ui, &mut port.enabled, name.as_str()).changed();
-                        let label = ui.label(crate::localization::text("Offset (samples)"));
-                        let offset = ui
-                            .add(egui::DragValue::new(&mut port.offset_samples).range(-limit..=limit).clamp_existing_to_range(false))
-                            .labelled_by(label.id)
-                            .changed();
+                        ui.label(crate::localization::text("Offset (samples)"));
+                        // Every row shows the same visible label: a screen reader hears the port too.
+                        let field = ui.add(egui::DragValue::new(&mut port.offset_samples).range(-limit..=limit).clamp_existing_to_range(false));
+                        let offset =
+                            crate::widgets::named_text_field(field, &crate::localized_format!("Offset for {port} (samples)", port = name)).changed();
                         ui.label(format!("{:.2} ms", port.offset_samples as f64 * 1000. / sr));
                         if port.offset_samples.unsigned_abs() > limit as u64 {
                             ui.label(crate::localized_format!(
@@ -117,5 +117,39 @@ mod tests {
         let clock = &app.ui.midi_sync;
         assert!(clock.enabled && clock.ports["Built-in Synth"].enabled && clock.ports["UM-ONE"].enabled);
         assert_eq!(clock.port_ids.get("UM-ONE").map(String::as_str), Some("usb-1"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod accessible_names {
+    use super::*;
+    use crate::midi_sync::MidiSyncPort;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    /// A screen reader tells each port's offset field apart by the port it belongs to.
+    #[test]
+    fn each_offset_field_is_named_by_its_port() {
+        let app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let mut settings = MidiSync { enabled: true, ..MidiSync::default() };
+        for name in ["DIN", "UM-ONE"] {
+            settings.ports.insert(name.into(), MidiSyncPort { enabled: true, offset_samples: 0 });
+        }
+        let form = MidiBeatClock { settings, outputs: Ok(vec!["DIN".into(), "UM-ONE".into()]) };
+        let mut harness = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(900., 700.)).build_ui_state(
+            |ui, (app, form): &mut (crate::SoundApp, MidiBeatClock)| {
+                form.show(ui, false, app);
+            },
+            (app, form),
+        );
+        harness.run_steps(2);
+        let spin = || egui::accesskit::Role::SpinButton;
+        assert_eq!(harness.query_all_by_role(spin()).count(), 2);
+        for port in ["DIN", "UM-ONE"] {
+            let label = format!("Offset for {port} (samples)");
+            assert_eq!(harness.query_all_by_role_and_label(spin(), &label).count(), 1, "{label}");
+        }
+        assert_eq!(harness.query_all_by_role_and_label(spin(), "Offset (samples)").count(), 0, "no two fields share one name");
     }
 }
