@@ -108,6 +108,8 @@ impl SoundApp {
         if recording || playing {
             self.stop_play_unasked();
         }
+        // What is said below goes by the take as it is placed, and stays: a punch's tail ends first.
+        self.settle_take_tail();
         self.ui.status = if recording && self.take_unread {
             self.stopped_with_take_unread(&cause, Some(then))
         } else if recording {
@@ -155,6 +157,9 @@ impl SoundApp {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play_unasked();
+            // What is said below goes by the take as it is placed, and a punch's tail would bring
+            // it nothing more.
+            self.end_take_tail();
         }
         // How to get the device back: said after what Stop told about the take when quitting and
         // opening SoundCraft again, which reopens the devices too, isn't what recovers that take.

@@ -641,13 +641,8 @@ impl SoundApp {
         if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
             self.selection_cued = true;
         }
-        // What the last Stop said about a take it couldn't read is this pass's to say now.
-        self.take_unread = false;
-        self.take_notice = None;
-        self.take_just_ended = false;
-        self.take_unsaved = false;
-        let end = self.take_end(midi_pass, cut);
-        self.punch_reached = false;
+        let mut end = self.take_end(midi_pass, cut);
+        end.reached = std::mem::take(&mut self.punch_reached);
         match self.take_tail.as_mut() {
             Some(tail) => {
                 tail.end = end;
@@ -665,7 +660,7 @@ impl SoundApp {
     fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
         let stopped_at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
         let loop_end = self.loop_end(stopped_at);
-        TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, stopped_at, loop_end, reached: self.punch_reached }
+        TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, reached: self.punch_reached, stopped_at, loop_end }
     }
 
     /// A punch-out or Stop inside the punch range ends the range there: the take is cut where
@@ -807,13 +802,17 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, cut, stopped_at, loop_end, reached } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, cut, reached, stopped_at, loop_end } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
         if let Some(r) = &self.recorder {
             r.stop_capture();
         }
+        self.take_unread = false;
+        self.take_notice = None;
+        self.take_just_ended = false;
+        self.take_unsaved = false;
         // The audio thread writes down what was played up to the stop; the clips wait for that.
         #[cfg(test)]
         {
@@ -889,13 +888,7 @@ impl SoundApp {
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
         // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it. A
         // pass punched in while a loop was playing went on round that loop.
-        let midi_loop = match plan.pass {
-            Some(len) => {
-                let start = plan.punch.map_or(plan.start, |range| range.start);
-                Some(Range::new(start, start.saturating_add(len)))
-            }
-            None => play_loop,
-        };
+        let midi_loop = super::midi::recorded_loop(&plan).or(play_loop);
         // A loop pass stopped somewhere inside the loop: where, the audio engine said with its
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
@@ -905,7 +898,8 @@ impl SoundApp {
         // A punch stopped early goes by its whole range here: `midi_take_span` ends it at the stop
         // itself, and keeps what was played right at the stop.
         let midi_punch = whole_punch.or(plan.punch);
-        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
+        let midi_start = self.midi_record_start();
+        self.record_heard_lag = 0;
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, midi_punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, midi_punch.map(|p| p.end), !ids.is_empty(), midi_confirmed, midi_kind);
@@ -921,6 +915,8 @@ impl SoundApp {
             kept
         } else if waiting && ids.is_empty() && midi_clips == 0 && !before_punch {
             crate::localization::text("Nothing could be placed in the session").to_string()
+        } else if let Some(kept) = offset_kept.clone().filter(|_| ids.is_empty() && midi_clips == 0) {
+            kept
         } else if plan.pass.is_some() && midi_clips == 0 {
             if ids.is_empty() && loop_audio {
                 // Every position after the pre-roll is inside the loop.
@@ -3086,6 +3082,60 @@ mod tests {
         let delay = frame(&mut app);
         assert!(app.take_tail.is_some(), "the Stop started the tail");
         assert!(delay.is_some_and(|d| d <= std::time::Duration::from_millis(10)), "next frame after {delay:?}");
+    }
+
+    /// The output or the disk fails while a punch records whose Stop starts a tail: the status goes
+    /// by the take as it was placed, not by the one before it.
+    #[test]
+    fn a_fault_that_ends_a_punch_says_its_take_is_kept() {
+        for output in [true, false] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-fault-in-punch-{output}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let path = dir.join("Take_01.wav");
+            write_wav(&path, 96_000);
+            let mut app = app_punching(-480);
+            app.engine.transport.recording = false;
+            app.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+            app.engine.transport.recording = true;
+            app.engine.transport.position = 72_000;
+            let track = app.engine.session().tracks[0].id;
+            app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track, path, channels: 1 }];
+            if output {
+                app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+            } else {
+                app.input_failed(soundcraft_playback::record::Trouble::Disk("Take_01.wav: Input/output error".into()));
+            }
+            let placed = app.engine.session().track(track).unwrap().clips().len();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(app.take_tail.is_none() && placed == 1, "output {output}");
+            assert!(app.ui.status.contains("The take is kept"), "output {output}: {}", app.ui.status);
+        }
+    }
+
+    /// The output fails after a punch-out, while the take is still in its tail: the take is placed,
+    /// and what stays in the status is that playback stopped and how to go on.
+    #[test]
+    fn an_output_that_fails_in_a_punch_tail_still_says_so_after_the_take_is_placed() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-output-gone-in-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Take_01.wav");
+        write_wav(&path, 96_000);
+        let mut app = app_punching(-480);
+        app.engine.transport.recording = false;
+        app.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 72_000;
+        let track = app.engine.session().tracks[0].id;
+        app.take_plan.as_mut().unwrap().takes = vec![soundcraft_engine::io::Take { track, path, channels: 1 }];
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.take_tail.is_some() && app.engine.transport.playing, "punched out, still playing");
+        app.output_failed(crate::app::OutputTrouble::Gone, "Interface");
+        app.settle_take_tail();
+        let placed = app.engine.session().track(track).unwrap().clips().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(placed, 1, "the take is kept");
+        assert!(app.ui.status.starts_with("Playback stopped"), "{}", app.ui.status);
     }
 
     /// An input that went away during the tail gives the take nothing more: the take is finished
