@@ -54,6 +54,7 @@ impl SoundApp {
             pass_moved: false,
             pass_ended: false,
             play_end: None,
+            punch_reached: false,
             recorder_failed: false,
             stop_note: Vec::new(),
             output_wait_said: false,
@@ -69,6 +70,10 @@ impl SoundApp {
             take_plan: None,
             take_inputs: Vec::new(),
             take_tail: None,
+            take_unread: false,
+            take_notice: None,
+            take_just_ended: false,
+            take_unsaved: false,
             ui: UiState::default(),
             document_command_status: None,
             save_note: None,
@@ -369,6 +374,7 @@ impl SoundApp {
             self.theme_applied = Some(want);
         }
         crate::menus::dynamic::follow_scans(self, ctx);
+        crate::plugin_browser::follow_scan(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
