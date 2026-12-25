@@ -3,111 +3,9 @@
 //! choices. Which port and channel a track plays to is in the session
 //! (`soundcraft_model::MidiOutput`, the `track.midi_output` command).
 use crate::{SoundApp, Value, json};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MidiSyncPort {
-    pub enabled: bool,
-    pub offset_samples: i64,
-}
-
-/// Setup › Preferences › MIDI › Delay Compensation for External Devices: which external MIDI
-/// outputs are delayed by the audio output latency and the mixer's plug-in delay, so they sound
-/// with the audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Compensation {
-    pub beat_clock: bool,
-    pub mtc: bool,
-    /// MIDI and instrument tracks' external output.
-    pub notes: bool,
-}
-
-impl Default for Compensation {
-    fn default() -> Self {
-        Self { beat_clock: true, mtc: true, notes: true }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MidiSync {
-    pub enabled: bool,
-    pub ports: BTreeMap<String, MidiSyncPort>,
-    /// Saved device IDs keep same-name occurrence labels stable across restart and unplug.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub port_ids: BTreeMap<String, String>,
-    pub compensation: Compensation,
-    /// Routing was configured here or imported from a project. An empty route list then
-    /// means the user cleared it, so an old project must not enable Beat Clock again.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub configured: bool,
-}
-
-pub const MAX_SYNC_PORTS: usize = 256;
-
-pub fn valid_saved_offset(samples: i64) -> bool {
-    samples.unsigned_abs() <= 10_000_000
-}
-
-pub fn valid_port(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 1024
-}
-
-impl MidiSync {
-    fn bind_configured(&mut self, available: BTreeMap<String, String>) {
-        for (label, id) in available {
-            if self.ports.contains_key(&label) && valid_port(&id) {
-                self.port_ids.entry(label).or_insert(id);
-            }
-        }
-    }
-
-    /// Remember the native port behind each label Beat Clock or a track uses, the first time it
-    /// opens and when its device came back under a new native ID (see `soundcraft_playback` port
-    /// assignment), and the labels the output worker bound beside it for other ports of the same
-    /// name ("DIN (2)" beside "DIN"): saved too, a twin never takes the label of an unplugged port
-    /// after a restart. A label already saved that nothing uses is left as it is. When few entries
-    /// are left, the same-name labels beside a used one are saved first, then the labels in use,
-    /// then the others: a saved twin is what keeps a used label from moving to that twin (its
-    /// port still gets the label by name when it is listed), and the others cannot take the last
-    /// free entries.
-    fn bind_used(&mut self, available: BTreeMap<String, String>, used: &BTreeSet<String>) {
-        let in_use = |label: &str| used.contains(label) || self.ports.contains_key(label);
-        let names: BTreeSet<_> = used.iter().chain(self.ports.keys()).map(|label| port_name(label)).collect();
-        let (in_use_now, rest): (Vec<_>, Vec<_>) = available.into_iter().partition(|(label, _)| in_use(label));
-        let (twins, beside): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(label, _)| names.contains(port_name(label)));
-        for (label, id) in twins.into_iter().chain(in_use_now).chain(beside) {
-            let room = self.port_ids.contains_key(&label) || self.port_ids.len() < MAX_SYNC_PORTS;
-            if !valid_port(&id) || !room {
-                continue;
-            }
-            if used.contains(&label) || self.ports.contains_key(&label) {
-                self.port_ids.insert(label, id);
-            } else {
-                self.port_ids.entry(label).or_insert(id);
-            }
-        }
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        if self.ports.len() > MAX_SYNC_PORTS || self.ports.iter().any(|(k, v)| !valid_port(k) || !valid_saved_offset(v.offset_samples)) {
-            return Err("Invalid MIDI sync port name, count or sample offset".into());
-        }
-        Ok(())
-    }
-}
-
-/// The port name a selection label numbers: "DIN" for "DIN (2)", the label itself otherwise.
-fn port_name(label: &str) -> &str {
-    label
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once(" ("))
-        .filter(|(_, n)| n.parse::<usize>().is_ok_and(|n| n >= 2))
-        .map_or(label, |(name, _)| name)
-}
+pub use soundcraft_engine::midi_sync::{Compensation, MAX_SYNC_PORTS, MidiSync, MidiSyncPort, valid_port, valid_saved_offset};
 
 /// What joins the failures of several MIDI output ports (`MidiSyncStatus::error`).
 const FAILURES: &str = "; ";
@@ -158,101 +56,15 @@ impl SoundApp {
                 "audio_device_open":self.player.is_some(), "settings":self.ui.midi_sync}));
         }
         self.migrate_midi_sync();
-        let mut next = self.ui.midi_sync.clone();
-        let args = args.as_object().ok_or("Expected MIDI sync settings")?;
-        if args.keys().any(|k| !matches!(k.as_str(), "enabled" | "ports" | "destination" | "offset" | "compensation" | "port_ids")) {
-            return Err("Unknown MIDI sync setting".into());
-        }
-        if let Some(v) = args.get("enabled") {
-            next.enabled = v.as_bool().ok_or("enabled must be a boolean")?;
-        }
-        if let Some(v) = args.get("ports") {
-            let destinations: BTreeMap<String, Option<MidiSyncPort>> = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-            // Beat Clock routing can change independently of another protocol's calibration.
-            for port in next.ports.values_mut() {
-                port.enabled = false;
-            }
-            for (name, port) in destinations {
-                if !valid_port(&name) {
-                    return Err("Invalid MIDI sync port name, count or sample offset".into());
-                }
-                if let Some(port) = port {
-                    next.ports.insert(name, port);
-                } else {
-                    next.ports.remove(&name);
-                }
-            }
-        }
-        if let Some(v) = args.get("compensation") {
-            next.compensation = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-        }
-        // Older clients configure one destination. Retain each other port's calibration.
-        if let Some(v) = args.get("destination") {
-            let name = v.as_str().ok_or("destination must be a string")?;
-            for port in next.ports.values_mut() {
-                port.enabled = false;
-            }
-            if !name.is_empty() {
-                next.ports.entry(name.to_owned()).or_default().enabled = true;
-            }
-        }
-        if let Some(v) = args.get("offset") {
-            let mut enabled = next.ports.values_mut().filter(|p| p.enabled);
-            let port = enabled.next().ok_or("Choose a MIDI output")?;
-            if enabled.next().is_some() {
-                return Err("Choose a single MIDI output for this offset".into());
-            }
-            port.offset_samples = v.as_i64().ok_or("offset must be an integer sample count")?;
-        }
-        if args.contains_key("ports") || args.contains_key("destination") {
-            next.ports.retain(|_, port| port.enabled || port.offset_samples != 0);
-        }
-        next.validate()?;
-        if let Some(value) = args.get("port_ids") {
-            let ids: BTreeMap<String, String> = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-            if ids.len() > 256 || ids.iter().any(|(name, id)| !valid_port(name) || !valid_port(id)) {
-                return Err("Invalid MIDI output binding".into());
-            }
-            next.bind_configured(ids);
-        } else if (args.contains_key("ports") || args.contains_key("destination"))
-            && next.ports.keys().any(|label| !next.port_ids.contains_key(label))
-            && let Ok(available) = soundcraft_playback::midi_sync_output_ids(&next.port_ids)
-        {
-            next.bind_configured(available);
-        }
-        // A label stays bound while Beat Clock is configured for it or a track plays to it.
-        let used = self.midi_output_ports_in_use();
-        next.port_ids.retain(|name, _| next.ports.contains_key(name) || used.contains(name));
         let limit = soundcraft_playback::max_sync_offset_samples(self.engine.session().sample_rate);
-        if next.ports.iter().any(|(name, port)| {
-            port.offset_samples.unsigned_abs() > limit as u64
-                && self.ui.midi_sync.ports.get(name).map(|previous| previous.offset_samples) != Some(port.offset_samples)
-        }) {
-            return Err("MIDI port calibration must be within 250 ms at the session sample rate".into());
-        }
-        next.configured |= !args.is_empty();
-        self.ui.midi_sync = next;
-        let config = &self.ui.midi_sync;
-        let first = config.ports.iter().find(|(_, p)| p.enabled);
-        Ok(json!({"enabled":config.enabled,"ports":config.ports,"compensation":config.compensation,
-                 "destination":first.map(|(name,_)|name), "offset":first.map_or(0,|(_,p)|p.offset_samples)}))
+        let used = self.midi_output_ports_in_use();
+        self.ui.midi_sync = self.ui.midi_sync.patched(args, &used, limit, |ids| soundcraft_playback::midi_sync_output_ids(ids).ok())?;
+        Ok(self.ui.midi_sync.reply())
     }
 
     pub(crate) fn migrate_midi_sync(&mut self) {
-        if !std::mem::take(&mut self.sync_migration_pending) {
-            return;
-        }
-        let legacy = soundcraft_model::MidiBeatClock::from_session(self.engine.session());
-        if let Some(name) = legacy.destination.filter(|s| valid_port(s))
-            && !self.ui.midi_sync.ports.contains_key(name)
-            && self.ui.midi_sync.ports.len() < MAX_SYNC_PORTS
-        {
-            let first = self.ui.midi_sync.ports.is_empty() && !self.ui.midi_sync.configured;
-            self.ui.midi_sync.ports.insert(name.into(), MidiSyncPort { enabled: first && legacy.enabled, offset_samples: legacy.offset });
-            if first {
-                self.ui.midi_sync.enabled = legacy.enabled;
-            }
-            self.ui.midi_sync.configured = true;
+        if std::mem::take(&mut self.sync_migration_pending) {
+            self.ui.midi_sync.import_legacy(self.engine.session());
         }
     }
 

@@ -24,6 +24,7 @@ pub mod inspect;
 pub mod io;
 #[cfg(test)]
 mod live;
+pub mod midi_sync;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
@@ -728,6 +729,11 @@ pub struct Engine {
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
     /// The app's settings folder ([`Engine::set_settings_dir`]).
     settings_dir: Option<std::path::PathBuf>,
+    /// The MIDI output and Beat Clock settings `setup.midi_beat_clock` changes without a window
+    /// ([`midi_sync::command`]), read from the settings folder.
+    midi_sync: midi_sync::MidiSync,
+    /// The session ([`Engine::session_serial`]) whose older Beat Clock settings were taken in.
+    midi_sync_imported: Option<u64>,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
     /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
@@ -924,6 +930,8 @@ impl Engine {
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             settings_dir: None,
+            midi_sync: Default::default(),
+            midi_sync_imported: None,
             zoom_fit: ZoomFit::default(),
             file_audio: Default::default(),
             #[cfg(any(unix, windows))]
@@ -972,6 +980,7 @@ impl Engine {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
         self.plugin_marks.sync_saved_folders();
         disk_cache::load(dir);
+        self.midi_sync = midi_sync::load(dir);
         self.settings_dir = Some(dir.to_path_buf());
     }
 
