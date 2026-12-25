@@ -232,11 +232,9 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
     files
         .iter()
         .filter(|path| !used.contains(&super::resolved(path)))
-        .filter_map(|path| match super::remove_file(path) {
-            Err(_) if std::fs::symlink_metadata(path).is_err() => None,
-            Err(err) => Some(err.to_string()),
-            Ok(()) => None,
-        })
+        // One that isn't there is passed over; one outside the write root is refused (and said) by `remove_file`.
+        .filter(|path| crate::file_access::check_write(path).is_err() || super::writable_entry_found(path))
+        .filter_map(|path| super::remove_file(path).err().map(|err| err.to_string()))
         .collect()
 }
 
