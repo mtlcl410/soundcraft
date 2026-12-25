@@ -1633,6 +1633,8 @@ impl Engine {
         self.transport_requests.iter().fold(self.transport.recording, |recording, r| match r {
             R::Record | R::RecordInto(_) => !recording,
             R::Stop | R::Pause | R::TogglePlay | R::ResetSession => false,
+            // Cancel ends the take, except in Destructive Record, which refuses it.
+            R::CancelTake => recording && self.doc.edit.record_mode == "destructive",
             // A jump ends the take. A cue leaves it running.
             R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => false,
             _ => recording,

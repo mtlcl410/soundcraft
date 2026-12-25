@@ -343,6 +343,21 @@ mod tests {
         }
     }
 
+    /// Cancel Take queued during a take ends it, as a queued Stop does: Play Edit queued after it
+    /// is not held back. With Destructive Record on, Cancel is refused and the take goes on.
+    #[test]
+    fn play_edit_after_a_queued_cancel_take_is_not_held_back() {
+        let mut e = Engine::default();
+        e.transport.recording = true;
+        e.execute("transport.cancel_take", &json!({})).unwrap();
+        e.execute("transport.play_selection", &json!({})).unwrap();
+        assert_eq!(e.transport_requests, [TransportRequest::CancelTake, TransportRequest::PlaySelection]);
+        e.transport_requests.clear();
+        e.execute("options.destructive_record", &json!({"value": true})).unwrap();
+        e.execute("transport.cancel_take", &json!({})).unwrap();
+        assert!(e.execute("transport.play_selection", &json!({})).is_err(), "the take goes on");
+    }
+
     /// An agent can stop a take, which keeps it, but not throw it away.
     #[test]
     fn an_agent_cannot_cancel_the_persons_take() {
