@@ -1,5 +1,4 @@
-//! The setup forms drawn by craft-ui's shared parameter dialog: Score Setup and New Session (Session Setup, with its
-//! timecode rows, is a window of its own). Each is a
+//! The setup forms drawn by craft-ui's shared parameter dialog: Session Setup, Score Setup and New Session. Each is a
 //! dialog named by its title whose controls are named by their visible labels and reached by Tab; Enter runs the
 //! dialog's command with the shown values, Escape closes it without running anything.
 
@@ -55,6 +54,11 @@ fn tab_to(h: &mut AppHarness, name: &str) {
     tab_until(h, name, Modifiers::NONE);
 }
 
+/// Presses Shift+Tab until the widget whose name starts with `name` has the focus.
+fn tab_back_to(h: &mut AppHarness, name: &str) {
+    tab_until(h, name, Modifiers::SHIFT);
+}
+
 fn tab_until(h: &mut AppHarness, name: &str, modifiers: Modifiers) {
     let mut seen = Vec::new();
     for _ in 0..8 {
@@ -73,6 +77,34 @@ fn score_setup(app: &mut SoundApp) -> Value {
     app.run("file.score_setup", json!({})).unwrap()
 }
 
+#[test]
+fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
+    let mut h = harness(|app| menus::invoke_menu(app, "setup.session", "Setup > Session"));
+    assert_eq!(h.state().dialogs.open_name(), Some("session"));
+    let names = names_under(&h, "Session Setup");
+    for label in ["Timecode Rate", "Bit Depth"] {
+        assert!(names.iter().any(|(role, name)| *role == Role::ComboBox && name.starts_with(label)), "{label} is a named list: {names:?}");
+    }
+    let before = h.state().engine.session().frame_rate.label().to_owned();
+
+    // The form opens on OK; Shift+Tab goes back to the lists. Open Timecode Rate, move to another rate and take it.
+    tab_back_to(&mut h, "Timecode Rate");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), Some("session"), "Enter on the list opens it and keeps the dialog");
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    let picked = match &h.state().dialogs.open {
+        Some(Dialog::Session { frame_rate, .. }) => frame_rate.clone(),
+        other => panic!("Session Setup closed early: {other:?}"),
+    };
+    assert_ne!(picked, before, "the arrow key and Enter picked another rate");
+
+    tab_to(&mut h, "OK");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes Session Setup");
+    assert_eq!(h.state().engine.session().frame_rate.label(), picked, "OK ran setup.session with the picked rate");
+}
+
 /// Session Setup opens with the session's own values: OK without a change leaves each bit depth as it is.
 #[test]
 fn session_setup_keeps_a_bit_depth_nobody_changed() {
@@ -82,8 +114,8 @@ fn session_setup_keeps_a_bit_depth_nobody_changed() {
             menus::invoke_menu(app, "setup.session", "Setup > Session");
         });
         let before = h.state().engine.session().bit_depth;
-        h.get_by_label("OK").click();
-        h.run_steps(3);
+        tab_to(&mut h, "OK");
+        press(&mut h, Key::Enter);
         assert_eq!(h.state().dialogs.open_name(), None, "OK closes Session Setup");
         assert_eq!(h.state().engine.session().bit_depth, before, "a {depth} session");
     }
@@ -305,8 +337,8 @@ fn new_session_starts_from_the_demo_when_its_box_is_ticked_by_keyboard() {
 
 #[test]
 fn tab_stays_in_an_open_setup_form_and_escape_leaves_it() {
-    let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
-    let inside = |h: &AppHarness| h.get_by_role_and_label(Role::Dialog, "Score Setup").query_by(|n| n.is_focused()).is_some();
+    let mut h = harness(|app| menus::invoke_menu(app, "setup.session", "Setup > Session"));
+    let inside = |h: &AppHarness| h.get_by_role_and_label(Role::Dialog, "Session Setup").query_by(|n| n.is_focused()).is_some();
     assert!(inside(&h), "the form has the focus when it opens");
     // The form is modal (see `setup_forms::hosted`): Tab goes round its controls, and Escape is the way out.
     let mut seen = Vec::new();
@@ -317,7 +349,7 @@ fn tab_stays_in_an_open_setup_form_and_escape_leaves_it() {
     assert!(seen.iter().all(|(_, inside)| *inside), "Tab stays in the modal form: {seen:?}");
     press(&mut h, Key::Escape);
     assert_eq!(h.state().dialogs.open_name(), None, "Escape leaves it");
-    assert!(h.query_by_role_and_label(Role::Dialog, "Score Setup").is_none(), "and the form is gone");
+    assert!(h.query_by_role_and_label(Role::Dialog, "Session Setup").is_none(), "and the form is gone");
 }
 
 #[test]
@@ -355,6 +387,7 @@ fn escape_closes_new_session_and_keeps_the_open_session() {
 #[test]
 fn opening_a_setup_form_again_while_it_is_open_keeps_it_open_with_its_edits() {
     for (cmd, path, name, title) in [
+        ("setup.session", "Setup > Session", "session", "Session Setup"),
         ("file.score_setup", "File > Score Setup...", "score_setup", "Score Setup"),
         ("session.new", "File > New Session...", "new_session", "New Session"),
     ] {

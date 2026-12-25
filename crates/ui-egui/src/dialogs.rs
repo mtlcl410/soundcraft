@@ -211,7 +211,11 @@ pub enum Dialog {
     ExternalOffset {
         value: String,
     },
-    Session(session_setup::SessionSetup),
+    Session {
+        frame_rate: String,
+        bit_depth: String,
+        timecode: session_setup::Timecode,
+    },
     MidiInputFilter {
         mode: String,
         kinds: [bool; 8],
@@ -418,7 +422,7 @@ impl Dialogs {
             Dialog::Synchronization => "synchronization",
             Dialog::Counter { .. } => "counter",
             Dialog::ExternalOffset { .. } => "external_offset",
-            Dialog::Session(_) => "session",
+            Dialog::Session { .. } => "session",
             Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::MidiBeatClock(_) => "midi_beat_clock",
             Dialog::Loop { .. } => "clip_looping",
@@ -774,7 +778,7 @@ impl Dialogs {
                 self.open_group(e, &e.session().edit.selected_tracks);
                 return true;
             }
-            "setup.session" => Dialog::Session(session_setup::SessionSetup::new(e)),
+            "setup.session" => session_setup::open(e),
             "setup.midi_input_filter" => {
                 let (mode, kinds) = midi_filter_selection(e.session());
                 Dialog::MidiInputFilter { mode: mode.into(), kinds, opened: (mode, kinds), document_epoch: self.document_epoch }
@@ -1173,7 +1177,7 @@ fn external_offset_label(session: &soundcraft_model::Session) -> String {
     soundcraft_engine::cmd::signed_offset(session.edit.value("sync.external_offset", 0.) as i64, session.frame_rate, session.sample_rate)
 }
 
-/// The counter, Synchronization, External Timecode Offset and Session Setup dialogs: the command
+/// The counter, Synchronization and External Timecode Offset dialogs: the command
 /// OK asks for, and whether the dialog stays open.
 fn timecode_dialog(app: &mut SoundApp, ui: &mut egui::Ui, d: &mut Dialog, first_frame: bool, enter: bool) -> (Option<(String, Value)>, bool) {
     match d {
@@ -1194,7 +1198,6 @@ fn timecode_dialog(app: &mut SoundApp, ui: &mut egui::Ui, d: &mut Dialog, first_
             }
             (Some(("setup.external_timecode_offset".into(), json!({"timecode": value}))), true)
         }
-        Dialog::Session(setup) => (setup.show(app, ui, enter).map(|params| ("setup.session".into(), params)), true),
         _ => (None, true),
     }
 }
@@ -1366,7 +1369,7 @@ fn dialog_title(d: &Dialog) -> &str {
         Dialog::Counter { field, .. } => field.label(),
         Dialog::Synchronization => "Synchronization",
         Dialog::ExternalOffset { .. } => "External Timecode Offset",
-        Dialog::Session(_) => "Session Setup",
+        Dialog::Session { .. } => "Session Setup",
         Dialog::MidiBeatClock(_) => "MIDI Beat Clock",
         Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
         Dialog::Loop { .. } => "Clip Looping",
@@ -1621,6 +1624,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Number { .. }
                 | Dialog::TempoChange { .. }
                 | Dialog::Fades { .. }
+                | Dialog::Session { .. }
                 | Dialog::MidiInputFilter { .. }
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
@@ -1692,7 +1696,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::MidiBeatClock(clock) => action = clock.show(ui, enter, app).map(|params| ("setup.midi_beat_clock".into(), params)),
-                Dialog::Counter { .. } | Dialog::Synchronization | Dialog::ExternalOffset { .. } | Dialog::Session(_) => {
+                Dialog::Counter { .. } | Dialog::Synchronization | Dialog::ExternalOffset { .. } => {
                     (action, keep) = timecode_dialog(app, ui, &mut d, first_frame, enter);
                 }
                 Dialog::Loop { by, count, length, format, start, filled } => {
@@ -2353,16 +2357,17 @@ mod tests {
                 h.get_by_label("Use received position").click();
             }
             h.run_steps(2);
-            let Some(Dialog::Session(setup)) = &h.state().dialogs.open else { panic!("Session Setup closed") };
-            assert_eq!(setup.start, "00:00:05:00");
-            assert_eq!(h.state().engine.session().timecode_start, 172_800_000);
-            h.get_by_label(if use_keyboard { "Cancel" } else { "OK" }).click();
-            h.run_steps(3);
+            let Some(Dialog::Session { timecode, .. }) = &h.state().dialogs.open else { panic!("Session Setup closed") };
+            assert_eq!(timecode.start, "00:00:05:00");
+            assert_eq!(h.state().engine.session().timecode_start, 172_800_000, "nothing changes before OK");
             if !use_keyboard {
-                assert_eq!(h.state().engine.session().timecode_start, 172_800_000);
+                // With tracks and a new start, the form asks how the clips move.
                 h.get_by_label("Keep clips' distance from the session start").click();
                 h.run_steps(3);
+                assert_eq!(h.state().engine.session().timecode_start, 172_800_000);
             }
+            h.get_by_label(if use_keyboard { "Cancel" } else { "OK" }).click();
+            h.run_steps(3);
             assert_eq!(h.state().engine.session().timecode_start, if use_keyboard { 172_800_000 } else { 240000 });
         }
     }

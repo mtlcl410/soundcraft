@@ -600,6 +600,7 @@ mod located_start;
 
 /// Chases 30 fps code for 3 s over a click every half second. Returns how many samples after its
 /// place in the code the first and the last click are heard.
+#[allow(clippy::unwrap_used)]
 fn clicks_late_by(insert: &str, locate_first: bool) -> (i64, i64) {
     use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
     let rate = FrameRate::Fps30;

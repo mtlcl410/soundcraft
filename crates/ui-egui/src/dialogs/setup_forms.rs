@@ -1,4 +1,4 @@
-//! The setup forms: MIDI Input Filter, Score Setup and New Session, the memory-location dialog and the
+//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, the memory-location dialog and the
 //! rename forms ([`rename_forms`](super::rename_forms)), as craft-ui's shared parameter dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients
 //! see and set their fields (`json_fields`, `set_json_field`). The dialog's values stay in [`Dialog`]: each pass copies
 //! the host's fields back into it, so automation, the tests and the rest of `dialogs` read them as before.
@@ -117,13 +117,16 @@ fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
 
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_))
-        || rename_forms::handles(d)
+    matches!(
+        d,
+        Dialog::Session { .. } | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
+    ) || rename_forms::handles(d)
 }
 
 /// The command a form answers for: the key of its shared dialog.
 fn command(d: &Dialog) -> &'static str {
     match d {
+        Dialog::Session { .. } => "setup.session",
         Dialog::MidiInputFilter { .. } => "setup.midi_input_filter",
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
@@ -142,6 +145,14 @@ fn ok_word(d: &Dialog) -> &'static str {
 fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
     let text = |s: &str| crate::localization::text(s).to_owned();
     match d {
+        Dialog::Session { frame_rate, bit_depth, timecode } => {
+            let rates = soundcraft_time::FrameRate::ALL.iter().map(|r| (r.label().to_owned(), text(r.label()).into())).collect();
+            let depths = ["16", "24", "32f"].iter().map(|b| ((*b).to_owned(), text(b).into())).collect();
+            let mut rows = super::session_setup::params(timecode);
+            rows.push(Param::new("frame_rate", text("Timecode Rate"), ParamKind::choice(rates, Some(frame_rate.clone()))));
+            rows.push(Param::new("bit_depth", text("Bit Depth"), ParamKind::choice(depths, Some(bit_depth.clone()))));
+            rows
+        }
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             let modes = [("all", "All"), ("only", "Only"), ("all_except", "All Except")]
                 .iter()
@@ -205,6 +216,11 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
 /// The dialog's values as the form's fields.
 fn fields(d: &Dialog) -> DialogFields {
     match d {
+        Dialog::Session { frame_rate, bit_depth, timecode } => {
+            let mut pairs = super::session_setup::fields(timecode);
+            pairs.extend([("frame_rate", FieldValue::Text(frame_rate.clone())), ("bit_depth", FieldValue::Text(bit_depth.clone()))]);
+            DialogFields::from_pairs(pairs)
+        }
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             let mut pairs = vec![("mode", FieldValue::Text(mode.clone()))];
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
@@ -243,6 +259,11 @@ fn store_text(into: &mut String, fields: &DialogFields, key: &str) {
 /// follows a change of Type, which needs the session.
 fn store(d: &mut Dialog, fields: &DialogFields) {
     match d {
+        Dialog::Session { frame_rate, bit_depth, timecode } => {
+            store_text(frame_rate, fields, "frame_rate");
+            store_text(bit_depth, fields, "bit_depth");
+            super::session_setup::store(timecode, fields);
+        }
         Dialog::MidiInputFilter { mode, kinds, .. } => {
             store_text(mode, fields, "mode");
             for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
@@ -274,6 +295,11 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 /// dialog's OK is held and answered in [`finish`], since the values it filed may be refused.
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
+        Dialog::Session { frame_rate, bit_depth, timecode } => {
+            let mut params = json!({"frame_rate": frame_rate, "bit_depth": bit_depth});
+            super::session_setup::action(timecode, &mut params);
+            Some(("setup.session".into(), params))
+        }
         Dialog::MidiInputFilter { mode, kinds, .. } => Some(("setup.midi_input_filter".into(), {
             let selected: Vec<&str> =
                 super::MIDI_FILTER_CHOICES.iter().zip(kinds).filter_map(|((name, _), enabled)| enabled.then_some(*name)).collect();
@@ -468,6 +494,9 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
         // Already open, opened again from a menu or set in its own place: it stays as it is, with its edits. Opening it
         // anew would replace it under the same host id, which a close of the old one would then cancel.
         Some(Hosted(id, open_key, n)) if open_key == key && n == instance(d, ids_epoch) => {
+            if matches!(d, Dialog::Session { .. }) {
+                received_timecode(app, ctx, id);
+            }
             if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id)
                 && !matches!(d, Dialog::MemoryLocation(_))
             {
@@ -680,6 +709,24 @@ fn take_closed(app: &mut SoundApp) {
     app.dialogs
         .closing
         .retain(|&id| Some(id) != current && host.take_by_id::<HostedParamDialog>(id).is_none() && host.get_by_id::<HostedParamDialog>(id).is_some());
+}
+
+/// Session Setup's received timecode and its rate warning, from the MIDI Time Code reader, into
+/// the open form `id`; repainted while chase is online, so the readout follows the code.
+fn received_timecode(app: &mut SoundApp, ctx: &egui::Context, id: DialogId) {
+    let incoming = app.midi_inputs.as_ref().and_then(|m| m.feed().mtc_input_status().0).map(|p| p.label()).unwrap_or_default();
+    let warning = app.mtc_rate_warning().unwrap_or_default();
+    if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
+        if form.fields().text(super::session_setup::RECEIVED) != Some(incoming.as_str()) {
+            form.set_field(super::session_setup::RECEIVED, FieldValue::Text(incoming));
+        }
+        if form.fields().text(super::session_setup::WARNING) != Some(warning.as_str()) {
+            form.set_field(super::session_setup::WARNING, FieldValue::Text(warning));
+        }
+    }
+    if app.mtc_online {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
 }
 
 #[cfg(test)]
