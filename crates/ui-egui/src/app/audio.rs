@@ -497,12 +497,12 @@ mod audio_input_tests {
         let s = app.engine.session_mut();
         let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         s.track_mut(id).unwrap().mixer.record_arm = true;
-        app.start_recording();
+        app.start_recording(None);
         assert_eq!(app.ui.status, "Cannot record: no audio input device");
         app.input_back();
         assert_eq!(app.ui.status, "", "the input is there now");
         app.input_back();
-        app.start_recording();
+        app.start_recording(None);
         app.ui.status = "Saved".into();
         app.input_back();
         assert_eq!(app.ui.status, "Saved", "a newer status stays");
