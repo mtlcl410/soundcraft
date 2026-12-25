@@ -127,6 +127,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     let _ = app.run("transport.stop", json!({}));
     // A punch still in its tail is placed first, so its live plan isn't kept as one still waiting.
     app.settle_take_tail();
+    let waiting_take = app.take_plan.clone();
     let Ok((keep_take, take_note)) = app.preserve_unplaced_take() else { return };
     match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
@@ -137,7 +138,11 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
             app.document_replaced();
             app.ui.say(opened(&name, missing.len(), take_note));
         }
-        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+        Err(e) => {
+            // The open session stays, and so does the take waiting to be placed in it.
+            app.take_plan = waiting_take;
+            app.ui.status = crate::localization::error_text(&e.to_string());
+        }
     }
 }
 
