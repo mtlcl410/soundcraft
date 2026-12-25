@@ -561,21 +561,14 @@ impl SoundApp {
         let plan = self.take_plan.take();
         self.punch = None;
         self.autosaved_rev = 0;
-        let files: Vec<std::path::PathBuf> = match (&mut self.recorder, &plan) {
-            (Some(r), _) => r.finish().0.into_iter().map(|(_, path)| path).collect(),
-            (None, Some(plan)) => plan.takes.iter().map(|t| t.path.clone()).collect(),
-            (None, None) => Vec::new(),
-        };
+        let recorded = self.recorder.as_mut().map(|r| r.finish().0).unwrap_or_default();
+        let files = cancelled_take_files(plan.as_ref(), recorded.into_iter().map(|(_, path)| path));
         // The audio engine still answers for the pass, so the next one does not wait on it.
         let _ = self.await_midi_capture(midi_pass);
         self.discard_midi_take();
-        let left: Vec<String> = files
-            .iter()
-            .filter_map(|f| match std::fs::remove_file(f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!("{}: {e}", f.display())),
-                _ => None,
-            })
-            .collect();
+        // A file a source names (a finished part of a long take linked into the session while
+        // the take went on) stays, as after Stop.
+        let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
         (!left.is_empty()).then(|| crate::localized_format!("could not delete {files}", files = left.join("; ")))
     }
 
@@ -1468,6 +1461,22 @@ const TOUCH_RETURN: f64 = 0.25;
 fn send_lane(slot: usize) -> String {
     let letter = u8::try_from(slot).ok().and_then(|s| b'a'.checked_add(s)).map_or('?', char::from);
     format!("send_{letter}_level")
+}
+
+/// The files a cancelled take leaves to delete: every file the plan made, and those the recorder
+/// names, once each. The recorder names the later parts of a long take, but not a file it got no
+/// input for: it removes that one itself and says nothing when it can't.
+fn cancelled_take_files(
+    plan: Option<&soundcraft_engine::io::Recording>,
+    recorded: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<std::path::PathBuf> = plan.into_iter().flat_map(|p| &p.takes).map(|t| t.path.clone()).collect();
+    for path in recorded {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files
 }
 
 #[cfg(test)]
@@ -2622,6 +2631,33 @@ mod tests {
         assert!(app.engine.transport.recording && app.is_playing(), "the take goes on");
         assert!(take.exists());
         assert!(app.ui.status.contains("Destructive Record"), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// Cancel goes through every file the plan made as well as those the recorder names: an empty
+    /// take file the recorder could not remove is not named by it, and is then still reported.
+    #[test]
+    fn a_cancelled_take_tries_the_planned_files_and_the_recorded_parts() {
+        let (a, a2, b) = (std::path::PathBuf::from("A_01.wav"), std::path::PathBuf::from("A_01-2.wav"), std::path::PathBuf::from("B_01.wav"));
+        let take = |track, path: &std::path::PathBuf| soundcraft_engine::io::Take { track: TrackId(track), path: path.clone(), channels: 1 };
+        let plan = soundcraft_engine::io::Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![take(1, &a), take(2, &b)] };
+        // B got no input: the recorder names only A and its second part.
+        assert_eq!(cancelled_take_files(Some(&plan), [a.clone(), a2.clone()]), [a.clone(), b.clone(), a2.clone()]);
+        assert_eq!(cancelled_take_files(None, [a.clone()]), [a]);
+        assert!(cancelled_take_files(None, []).is_empty());
+    }
+
+    /// A long take goes on in a new file when one is full, and the finished file can be linked
+    /// into the session while the take goes on: Cancel leaves a file a source names, as Stop does.
+    #[test]
+    fn a_cancelled_take_leaves_a_file_the_session_links() {
+        let take = take_file("cancel-linked", 48_000);
+        let (mut app, _) = recording_into(&take, None);
+        app.run("file.import_audio", json!({"path": take, "link": true})).unwrap();
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        assert!(!app.engine.transport.recording);
+        assert!(take.exists(), "a clip plays this file");
+        assert!(!app.ui.status.contains("could not delete"), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
