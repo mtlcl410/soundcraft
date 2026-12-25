@@ -1,5 +1,5 @@
-//! In realtime use the delay lines of sends to the main mix and to output paths, and the engine's tables of output
-//! paths, come from the control thread ([`PartsMaker`]): an edit during playback makes none of them on the audio thread.
+//! In realtime use the delay lines of sends to the main mix and to output paths come from the control thread
+//! ([`PartsMaker`]): an edit during playback makes none of them on the audio thread, nor does adding an output path.
 
 use soundcraft_dsp::Plugin;
 use soundcraft_model::{Insert, OutputPath, SendSlot};
@@ -171,12 +171,12 @@ fn named_output_paths_created_during_playback_take_no_memory_there() {
     }
 }
 
-/// An aux output and a send to a path that shares the main mix's channels wait for the master inserts.
+/// An aux output and a send to a path on channels of its own wait for the master inserts, as the main mix does.
 #[test]
-fn an_aux_and_a_send_on_a_path_sharing_the_main_mix_take_no_memory_there() {
+fn an_aux_and_a_send_on_a_path_take_no_memory_there() {
     let (mut s, _, bus) = session(1);
     s.outputs.push(path("Main", 0));
-    s.outputs.push(path("Alt", 1));
+    s.outputs.push(path("Alt", 2));
     let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
     s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);

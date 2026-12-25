@@ -64,10 +64,6 @@ struct Larger {
     work: Vec<(usize, Strip)>,
     solo_muted: Vec<bool>,
     aux_fed: Vec<BusId>,
-    aux_fed_outputs: Vec<usize>,
-    main_outputs: Vec<usize>,
-    spans: Vec<(usize, usize, usize)>,
-    member: Vec<bool>,
 }
 
 /// Moves `map` into `larger` and swaps the two. Frees nothing, and allocates nothing when `larger` has the room.
@@ -125,7 +121,7 @@ impl Parts {
             out.extend(line.bufs.iter().map(place));
         }
         if let Some(l) = &self.larger {
-            out.extend([place(&l.work), place(&l.aux_fed), place(&l.aux_fed_outputs), place(&l.main_outputs), place(&l.spans), place(&l.member)]);
+            out.extend([place(&l.work), place(&l.aux_fed)]);
         }
         out
     }
@@ -220,10 +216,6 @@ impl MixEngine {
             swap_larger_vec(&mut self.work, &mut l.work);
             swap_larger_vec(&mut self.solo_muted, &mut l.solo_muted);
             swap_larger_vec(&mut self.aux_fed, &mut l.aux_fed);
-            swap_larger_vec(&mut self.aux_fed_outputs, &mut l.aux_fed_outputs);
-            swap_larger_vec(&mut self.main_outputs, &mut l.main_outputs);
-            swap_larger_vec(&mut self.overlaps.spans, &mut l.spans);
-            swap_larger_vec(&mut self.overlaps.member, &mut l.member);
         }
         self.offered.offers.push(parts);
         None
@@ -263,8 +255,6 @@ struct Room {
     tracks: usize,
     busses: usize,
     slots: usize,
-    /// Named output paths.
-    paths: usize,
 }
 
 impl Room {
@@ -363,7 +353,6 @@ impl PartsMaker {
             tracks: Room::larger(had.room.tracks, now.tracks.len()),
             busses: Room::larger(had.room.busses, now.busses.len().saturating_add(had.busses.len())),
             slots: Room::larger(had.room.slots, now.slots.len()),
-            paths: Room::larger(had.room.paths, s.outputs.len()),
         };
         let larger = Larger::new(had.room, now.room);
         let parts = Parts {
@@ -411,8 +400,7 @@ impl Larger {
     fn new(had: Room, room: Room) -> Option<Self> {
         let grown = |had: usize, room: usize| if room > had { room } else { 0 };
         let (tracks, busses, slots) = (grown(had.tracks, room.tracks), grown(had.busses, room.busses), grown(had.slots, room.slots));
-        let paths = grown(had.paths, room.paths);
-        (tracks > 0 || busses > 0 || slots > 0 || paths > 0).then(|| Larger {
+        (tracks > 0 || busses > 0 || slots > 0).then(|| Larger {
             strips: HashMap::with_capacity(tracks),
             meters: HashMap::with_capacity(tracks),
             busses: HashMap::with_capacity(busses),
@@ -420,10 +408,6 @@ impl Larger {
             work: Vec::with_capacity(tracks),
             solo_muted: Vec::with_capacity(tracks),
             aux_fed: Vec::with_capacity(busses),
-            aux_fed_outputs: Vec::with_capacity(paths),
-            main_outputs: Vec::with_capacity(paths),
-            spans: Vec::with_capacity(paths),
-            member: Vec::with_capacity(paths),
         })
     }
 }

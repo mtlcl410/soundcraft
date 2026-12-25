@@ -2078,48 +2078,8 @@ fn delay_compensation_aligns_an_aux_return_on_a_named_output() {
     assert!(latent[at[0]] > 0.26, "both paths sum at one frame: {}", latent[at[0]]);
 }
 
-/// The overlap closure runs on every block: a chain of paths each overlapping the next, listed
-/// from the far end, still takes one look at each path, not a pass per link (#1768 review).
-#[test]
-fn the_overlap_closure_looks_at_each_path_once() {
-    use std::cell::Cell;
-    let n = 512;
-    // Path 0 is the main mix at [0, 2); path i (from 1) is stereo at channel n + 1 - i, so path n
-    // at [1, 3) links to the main mix and each earlier path to the next.
-    let range = |i: usize| if i == 0 { Some(0..2) } else { Some(n + 1 - i..n + 3 - i) };
-    let looks = Cell::new(0usize);
-    let mut paths = vec![0];
-    crate::Overlaps::default().close(
-        n + 1,
-        |i| {
-            looks.set(looks.get() + 1);
-            range(i)
-        },
-        &mut paths,
-    );
-    paths.sort_unstable();
-    assert_eq!(paths, (0..=n).collect::<Vec<_>>(), "the whole chain joins");
-    assert!(looks.get() <= 2 * (n + 1), "{} range lookups for {} paths", looks.get(), n + 1);
-    // Paths that only touch (end == start) share no channel; a path without a range links none.
-    let range = |i: usize| [Some(0..2), Some(2..4), None, Some(1..3), Some(5..5)][i].clone();
-    let mut paths = vec![0];
-    crate::Overlaps::default().close(5, range, &mut paths);
-    paths.sort_unstable();
-    assert_eq!(paths, [0, 1, 3], "1 joins through 3");
-    let mut paths = vec![1];
-    crate::Overlaps::default().close(2, range, &mut paths);
-    assert_eq!(paths, [1], "touching is not sharing");
-    // An empty range inside a longer one shares no channel with it either way.
-    let range = |i: usize| [Some(0..4), Some(2..2)][i].clone();
-    for start in [0, 1] {
-        let mut paths = vec![start];
-        crate::Overlaps::default().close(2, range, &mut paths);
-        assert_eq!(paths, [start], "an empty range links none");
-    }
-}
-
-/// A track routed to a path that shares a physical channel with an aux-fed path waits for the aux
-/// returns too, even through a chain of overlapping paths; with no aux latency nothing is delayed.
+/// Paths that share physical channels with an aux-fed path, directly or through a chain of
+/// overlaps, sum there in step with the aux return; with no aux latency nothing is delayed.
 #[test]
 fn delay_compensation_aligns_overlapping_named_outputs() {
     let mut s = Session::default();
@@ -2208,62 +2168,33 @@ fn lookahead() -> Insert {
     comp
 }
 
-/// When the main mix's path does not fit the device, playback puts it on channel 0
-/// ([`main_first_channel`]): a path on channel 0 then shares its channel and waits for the aux
-/// returns as the main mix does.
+/// Every path waits for the aux returns as the main mix does, wherever its channels are: one on the
+/// main mix's channels, one on channels of its own, whether the device fits a third path or not.
 #[test]
-fn delay_compensation_uses_the_main_mix_channels_playback_uses() {
+fn delay_compensation_lines_every_path_up_with_the_aux_returns() {
     let mut s = Session::default();
     let n = 4096;
-    s.outputs[0].first_channel = 2;
     s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
-    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
-    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
-    impulse_tracks(&mut s, n, 904, vec![Route::Main, Route::Hardware("Cue".into())]);
-    assert_eq!(main_first_channel(&s, 2), 0);
-    assert_eq!(main_first_channel(&s, 4), 2);
-
-    let (main, physical) = render_device(&s, n, 2);
-    let at = impulse_at(&main);
-    assert_eq!(at.len(), 1, "{at:?}");
-    assert!(at[0] > 1000);
-    assert_eq!(impulse_at(&physical[0]), at, "the cue path shares channel 0 with the main mix");
-
-    // On a device the main mix fits, it stays on channels 2-3 and the cue path does not wait.
-    let (main, physical) = render_device(&s, n, 4);
-    assert_eq!(impulse_at(&main), at);
-    assert_eq!(impulse_at(&physical[0]), vec![1000]);
-}
-
-/// A path that does not fit the device plays nothing, so it links no paths: one that overlaps it
-/// but not the main mix does not wait for the aux returns. Once it fits, it does.
-#[test]
-fn delay_compensation_skips_paths_that_do_not_fit_the_device() {
-    let mut s = Session::default();
-    let n = 4096;
-    s.outputs.push(soundcraft_model::OutputPath { name: "Wide".into(), first_channel: 1, format: ChannelFormat::Surround51 });
     s.outputs.push(soundcraft_model::OutputPath { name: "Far".into(), first_channel: 3, format: ChannelFormat::Mono });
+    s.outputs.push(soundcraft_model::OutputPath { name: "Wide".into(), first_channel: 1, format: ChannelFormat::Surround51 });
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
     s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
-    impulse_tracks(&mut s, n, 906, vec![Route::Main, Route::Hardware("Far".into())]);
-
-    // "Wide" (channels 1-6) does not fit 4 channels.
-    let (main, physical) = render_device(&s, n, 4);
-    let at = impulse_at(&main);
-    assert_eq!(at.len(), 1, "{at:?}");
-    assert!(at[0] > 1000);
-    assert_eq!(impulse_at(&physical[3]), vec![1000], "no played path links the far path to the main mix");
-
-    // On 8 channels "Wide" plays and shares channel 1 with the main mix and channel 3 with "Far".
-    let (main, physical) = render_device(&s, n, 8);
-    assert_eq!(impulse_at(&main), at);
-    assert_eq!(impulse_at(&physical[3]), at, "a path chained through a played overlap waits");
+    impulse_tracks(&mut s, n, 904, vec![Route::Main, Route::Hardware("Cue".into()), Route::Hardware("Far".into())]);
+    // "Wide" (channels 1-6) does not fit 4 channels; it does fit 8.
+    for channels in [4, 8] {
+        let (main, physical) = render_device(&s, n, channels);
+        let at = impulse_at(&main);
+        assert_eq!(at.len(), 1, "{at:?}");
+        assert!(at[0] > 1000);
+        assert_eq!(impulse_at(&physical[0]), at, "{channels} channels: the cue path on the main mix's channel");
+        assert_eq!(impulse_at(&physical[3]), at, "{channels} channels: the path on a channel of its own");
+    }
 }
 
-/// A path that shares a channel with the main mix waits for the master faders' inserts too, both
-/// for tracks and for an aux routed to it; a path apart from the main mix does not.
+/// Every path waits for the master faders' inserts too, both for tracks and for an aux routed to
+/// it, on the main mix's channels or apart from them.
 #[test]
-fn delay_compensation_lines_paths_on_the_main_channels_up_with_master_inserts() {
+fn delay_compensation_lines_every_path_up_with_master_inserts() {
     let mut s = Session::default();
     let n = 4096;
     s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
@@ -2287,7 +2218,7 @@ fn delay_compensation_lines_paths_on_the_main_channels_up_with_master_inserts() 
     assert!(at[0] > 1000);
     assert_eq!(impulse_at(&physical[0]), at, "the cue track and the cue return line up with the main mix");
     assert!(physical[0][at[0]] > 0.26, "both cue signals sum at one frame: {}", physical[0][at[0]]);
-    assert_eq!(impulse_at(&physical[3]), vec![1000], "a path apart from the main mix does not wait");
+    assert_eq!(impulse_at(&physical[3]), at, "a path apart from the main mix waits as well");
 }
 
 /// Tracks carrying an impulse at frame 1000 with no output of their own, each sending at 0 dB to
@@ -2359,6 +2290,80 @@ fn sends_to_the_main_channels_line_up_with_the_main_mix() {
     let at = impulse_at(&main);
     assert_eq!(at.len(), 1, "the send and the track output reach the main mix together: {at:?}");
     assert!(at[0] > 1000);
+}
+
+/// A cue on channels of its own (outputs 3-4), with 5 ms of look-ahead on the master fader or on an
+/// aux returning to the main mix: what reaches the cue, routed or sent pre- or post-fader, arrives
+/// with the main mix, so a performer listening there plays in time with the session a take lines
+/// up with (#1768 review: the cue was 240 samples ahead at 48 kHz, and a take landed that early).
+#[test]
+fn a_cue_on_its_own_channels_lines_up_with_the_main_mix() {
+    let n = 4096;
+    for on_master in [true, false] {
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Stereo });
+        let latent = if on_master {
+            s.add_track(TrackKind::Master, ChannelFormat::Stereo, None)
+        } else {
+            s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"))
+        };
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(lookahead());
+        let cue = Route::Hardware("Cue".into());
+        impulse_tracks(&mut s, n, 910, vec![Route::Main, cue.clone()]);
+        impulse_senders(&mut s, n, 910, vec![(cue.clone(), false), (cue, true)]);
+        let (main, physical) = render_device(&s, n, 4);
+        let at = impulse_at(&main);
+        assert_eq!(at, vec![1000 + 240], "on the master: {on_master}");
+        assert_eq!(impulse_at(&physical[2]), at, "on the master: {on_master}: the cue's left channel");
+        assert_eq!(impulse_at(&physical[3]), at, "on the master: {on_master}: the cue's right channel");
+    }
+}
+
+/// A track that hears its live input plays it on a path at once, routed or sent, while playback
+/// there waits for the master's look-ahead; after a punch-out, whose block plays clips again while
+/// the track still listens, the wait resumes without playing the heard input a second time.
+#[test]
+fn a_monitored_input_on_a_path_does_not_wait() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    s.edit.set_flag(MONITOR_ARMED_INPUT, true);
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    let cue = Route::Hardware("Cue".into());
+    impulse_tracks(&mut s, 4096, 911, vec![cue.clone()]);
+    for sends in [false, true] {
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let m = &mut s.track_mut(t).unwrap().mixer;
+        m.input = Route::Hardware("In 1".into());
+        m.record_arm = true;
+        if sends {
+            let mut send = soundcraft_model::SendSlot::new(cue.clone());
+            send.level_db = 0.0;
+            m.sends[0] = Some(send);
+            m.output = Route::None;
+        } else {
+            m.output = cue.clone();
+        }
+    }
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_hardware_channels(4);
+    eng.recording = true;
+    eng.punch = Some(Range::new(1536, 2048));
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let mut heard = Vec::new();
+    for pos in (0..4096).step_by(512) {
+        let mut input = vec![0.0f32; 512];
+        if pos == 1536 {
+            // The last frames of the punch.
+            input[500] = 0.25;
+        }
+        eng.input = vec![input];
+        eng.render(&s, pos as i64, 512, &mut out);
+        heard.extend_from_slice(&eng.hardware_output()[2][..512]);
+    }
+    assert_eq!(impulse_at(&heard), vec![1000 + 240, 2036], "playback waits; the input, routed and sent, does not, and plays once");
+    assert!(heard[2036] > 0.26, "the routed and the sent input sum at one frame: {}", heard[2036]);
 }
 
 #[test]
@@ -2905,7 +2910,6 @@ pub(crate) fn places(eng: &MixEngine) -> Vec<(usize, usize)> {
     let mut meters: Vec<_> = eng.meters.iter().collect();
     meters.sort_by_key(|(id, _)| **id);
     let mut out = vec![place(&eng.work), place(&eng.order), place(&eng.aux_fed), place(&eng.main), place(&eng.main_meter.peaks)];
-    out.extend([place(&eng.aux_fed_outputs), place(&eng.main_outputs), place(&eng.overlaps.spans), place(&eng.overlaps.member)]);
     out.extend(eng.main.iter().map(place));
     out.extend(strips.iter().flat_map(|(_, st)| st.places()));
     out.extend(busses.iter().flat_map(|(_, b)| b.buf.iter().map(place)));

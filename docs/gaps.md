@@ -74,7 +74,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   selector lists the output paths in I/O Setup as the track output selector does, then the
   busses, and `mix.send` takes `output` (a path's name; no path is made). A send to a path plays on that path's
   hardware channels in the path's width (a mono path's send has no panner). It waits for delay
-  compensation as a track output to that path does. I/O Setup's Default
+  compensation as a track output to that path does. Whatever reaches a path waits as the main mix
+  does, aux returns and master fader inserts included, wherever the path's channels are, so a cue
+  mix lines up with the main mix; a track monitoring its live input is heard there without that
+  wait. I/O Setup's Default
   deletes unused output paths, restores default names and the main path on channels 1-2, and makes
   a path for every pair of the device's outputs.
 - **Done (2026-10-25):** Window › System Usage shows the audio callback's load (render time over
@@ -355,7 +358,7 @@ missing. Out of scope unless the owner decides otherwise.
 | 2026-12-23 | trivial | G-03 shrunk: embedded AAF import keeps clip gain lines, linear fades and markers; marker colours, other transition curves and everything for AAFs with external media remain; estimates unchanged |
 | 2026-12-23 | trivial | G-01: Window › System Usage also shows the dropouts the audio device reported (xruns), or says the audio system does not report them (WASAPI playback); `ui.audio_load` returns them as `xruns`; estimates unchanged |
 | 2026-12-21 | trivial | G-19: the shared UI layer's state: palette, sixteen theme colours, close buttons, Undo History and four dialog groups are shared; menu bar (#2860), shortcuts, toolbar, the other dialogs and most widgets are still own; ≈ 65–100 h left; G-19 estimate unchanged |
-| 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses and wait for delay compensation as track outputs to them do; I/O Setup's Default restores the default output paths |
+| 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses; what reaches a path waits for delay compensation as the main mix does, except a monitored input; I/O Setup's Default restores the default output paths |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-17 | minor | G-03: OMF import of embedded PCM through the embedded AAF import (#1503); OMF external media, sources over 16 MiB (craft-libs#7189) and export remain; estimates unchanged |
 | 2026-12-12 | minor | G-07: phase-1 mix-engine verification harness (summing, pan, fader, block-size; f64 oracle, known-bad case); Pro Tools comparison and wider cases remain. Estimate 20–30 → 15–25 h remaining |
