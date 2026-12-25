@@ -217,6 +217,11 @@ pub(crate) const MAX_LATENCY: usize = 1 << 20;
 /// go and change during playback without allocating on the audio thread.
 pub(crate) const DELAY_ROOM: usize = 1 << 12;
 
+/// The length of the rings [`DelayLine::reserve_for`] makes for a delay of `wait` samples.
+pub(crate) fn room_for(wait: usize) -> usize {
+    (wait.min(MAX_LATENCY) + 1).next_power_of_two().clamp(DELAY_ROOM, MAX_LATENCY + 1)
+}
+
 /// A multichannel delay line (samples). A line with room ([`DelayLine::reserve`]) also takes in
 /// what passes while its delay is zero, so a delay that comes up during playback starts from the
 /// audio before it instead of a gap. The rings only grow (keeping their contents), so a delay
@@ -237,6 +242,15 @@ impl DelayLine {
     /// Room for delays below [`DELAY_ROOM`] on `ch` channels. Allocates the first time.
     pub(crate) fn reserve(&mut self, ch: usize) {
         self.make_room(DELAY_ROOM, ch);
+    }
+    /// Room for a delay of `wait` samples on `ch` channels, and at least what [`DelayLine::reserve`] makes. Allocates
+    /// when the line has less.
+    pub(crate) fn reserve_for(&mut self, ch: usize, wait: usize) {
+        self.make_room(room_for(wait), ch);
+    }
+    /// The length of the rings: a delay below it needs no more room.
+    pub(crate) fn capacity(&self) -> usize {
+        self.bufs.first().map_or(0, Vec::len)
     }
     /// Whether the line has the room [`DelayLine::reserve`] makes for `ch` channels.
     pub(crate) fn has_room(&self, ch: usize) -> bool {
@@ -335,13 +349,6 @@ impl DelayLine {
     /// Forget what the line holds. Costs nothing however long the rings are.
     pub(crate) fn clear(&mut self) {
         self.held = 0;
-    }
-    /// After a zero delay: forget what went through when it was a live input `heard` at once (a
-    /// monitored input skips the wait), or it would play a second time once the line waits again.
-    pub(crate) fn forget_if_heard(&mut self, heard: bool) {
-        if heard {
-            self.clear();
-        }
     }
 }
 

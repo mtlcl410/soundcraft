@@ -237,6 +237,8 @@ pub struct MixEngine {
     aux_fed: Vec<BusId>,
     /// Latency of the master faders' inserts.
     master_latency: usize,
+    /// The longest wait of a route or send to an output path, for the control thread ([`PartsMaker`]).
+    path_wait: parts::PathWait,
     aux_latency: usize,
     /// Live input for the next block (planar), set by the audio host for input monitoring.
     pub input: Vec<Vec<f32>>,
@@ -332,6 +334,7 @@ impl MixEngine {
             track_latency: 0,
             aux_fed: Vec::new(),
             master_latency: 0,
+            path_wait: parts::PathWait::default(),
             aux_latency: 0,
             input: Vec::new(),
             midi: Vec::new(),
@@ -683,6 +686,11 @@ impl MixEngine {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
             sync_send_lines(strip, t, ch, &mut cx);
+            if let Some(made) = cx.offered.out_line(t.id, ch) {
+                // Made ahead with the room the output's wait needs: kept when it has more than the line in use.
+                let keep = if made.capacity() > strip.out_extra.capacity() { std::mem::replace(&mut strip.out_extra, made) } else { made };
+                cx.offered.hand_back_line(keep);
+            }
             // Room for the delays that line this strip up with the others, before a plugin asks for
             // any: the session's latency can then change in a playing block without allocating, and
             // so can delay compensation and a send's pre-fader switch. A track that is left out of
@@ -1004,6 +1012,7 @@ impl MixEngine {
         // to that bus wait as well (as the ones routed to the main mix do) and the bus lines up.
         self.aux_latency = lmax_a;
         self.master_latency = lmax_m;
+        self.path_wait.set(lmax_a + lmax_m);
         self.aux_fed.clear();
         if pdc {
             for t in s.tracks.iter().filter(|t| is_aux(t) && is_live(t)) {
@@ -1028,7 +1037,7 @@ impl MixEngine {
                 // Nothing goes in: what it holds is no longer the audio just before.
                 st.align_pre.clear();
             }
-            st.out_extra.set(self.route_wait(s, t, st.listening, &t.mixer.output), ch);
+            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
@@ -1063,7 +1072,7 @@ impl MixEngine {
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(self.route_wait(s, t, st.listening, &t.mixer.output), ch);
+            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
             self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
@@ -1173,14 +1182,18 @@ impl MixEngine {
     /// bus an aux returns onto (an aux is aligned with the other auxes already). A named output
     /// path is heard as the main mix is, wherever its channels are, so what reaches it waits for
     /// the aux returns and the master faders' inserts too: a performer listening there hears the
-    /// session where a take lines up. Not a track that hears its live input (`listening`): the
-    /// input it monitors on a path is heard at once.
-    fn route_wait(&self, s: &Session, t: &Track, listening: bool, route: &Route) -> usize {
+    /// session where a take lines up. The main mix's own path, named, is the main mix: the master
+    /// faders process it after.
+    fn route_wait(&self, s: &Session, t: &Track, route: &Route) -> usize {
         let aux_wait = if is_aux(t) { 0 } else { self.aux_latency };
         match route {
             Route::Main => aux_wait,
             Route::Bus(b) if self.aux_fed.contains(b) => aux_wait,
-            Route::Hardware(name) if !listening && output_index(s, name).is_some() => aux_wait + self.master_latency,
+            Route::Hardware(name) => match output_index(s, name) {
+                Some(0) => aux_wait,
+                Some(_) => aux_wait + self.master_latency,
+                None => 0,
+            },
             _ => 0,
         }
     }
@@ -1231,7 +1244,7 @@ impl MixEngine {
             // line is fed while the send is silent too, so it never plays out older audio. The
             // copy goes through `outbuf`, which the track output below refills.
             let wait = match &snd.target {
-                Route::Main | Route::Hardware(_) => self.route_wait(s, t, strip.listening, &snd.target),
+                Route::Main | Route::Hardware(_) => self.route_wait(s, t, &snd.target),
                 _ => 0,
             };
             let delayed = match strip.send_extra.get_mut(i) {
@@ -1244,7 +1257,6 @@ impl MixEngine {
                 }
                 Some(line) => {
                     line.follow(tap, frames);
-                    line.forget_if_heard(strip.listening);
                     false
                 }
                 None => false,
@@ -1334,7 +1346,6 @@ impl MixEngine {
             }
             Route::Main | Route::Bus(_) | Route::Hardware(_) => {
                 strip.out_extra.pass(&strip.buf, frames);
-                strip.out_extra.forget_if_heard(strip.listening);
                 &strip.buf
             }
             _ => {
@@ -1468,15 +1479,19 @@ fn sync_send_lines(strip: &mut Strip, t: &Track, ch: usize, cx: &mut SlotCtx) {
     for (i, (line, send)) in strip.send_extra.iter_mut().zip(&t.mixer.sends).enumerate() {
         if !parts::waits(send.as_ref()) {
             cx.offered.hand_back_line(std::mem::take(line));
-        } else if !line.has_room(ch) {
-            if let Some(made) = cx.offered.line(t.id, i, ch) {
-                cx.offered.hand_back_line(std::mem::replace(line, made));
-            } else {
+            continue;
+        }
+        // One made ahead replaces the line in use when that has no room, or less than it (a longer path wait).
+        match cx.offered.line(t.id, i, ch) {
+            Some(made) if !line.has_room(ch) || made.capacity() > line.capacity() => cx.offered.hand_back_line(std::mem::replace(line, made)),
+            Some(made) => cx.offered.hand_back_line(made),
+            None if !line.has_room(ch) => {
                 if cx.external {
                     cx.offered.made_here();
                 }
                 line.reserve(ch);
             }
+            None => {}
         }
     }
 }
