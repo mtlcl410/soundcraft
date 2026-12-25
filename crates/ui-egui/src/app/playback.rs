@@ -567,6 +567,12 @@ impl SoundApp {
         if let Some(p) = kept {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
+            // A file of the take is still there: the autosave must stop naming it now, not up to a
+            // second later, or a crash in between brings the take back on the next launch.
+            self.autosave_changes();
+            if let Some(Err(e)) = self.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush) {
+                self.ui.status = format!("{} {}", self.ui.status, crate::localized_format!("Autosave failed: {e}", e = e));
+            }
         }
     }
 
@@ -2688,6 +2694,37 @@ mod tests {
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
+    }
+
+    /// A cancelled take whose file couldn't be deleted is gone from the autosave by the time Cancel
+    /// returns: a crash right after must not bring the take back on the next launch.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_that_leaves_a_file_takes_the_plan_out_of_the_autosave_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let take = take_file("cancel-autosave", 48_000);
+        let dir = take.parent().unwrap().to_path_buf();
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.autosave_dir = Some(root.path().to_path_buf());
+        app.queue_autosave(root.path().to_path_buf());
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = || std::fs::read_dir(root.path()).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans(), 1, "the take is in the autosave while it records");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes in a read-only folder all the same: then there is nothing to test here.
+        let probe = dir.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(take.exists() && app.ui.status.contains("take.wav"), "{}", app.ui.status);
+        assert_eq!(plans(), 0, "no take plan is left in the autosave");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A take file that cannot be removed is reported, not passed over: the take is still not
