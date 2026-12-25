@@ -1,5 +1,5 @@
 //! Options menu toggles and Setup › Session settings.
-use super::{CommandSpec, always, bad, bool_or, position_param, str_param};
+use super::{CommandSpec, always, bad, position_param, str_param};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -16,15 +16,31 @@ macro_rules! toggle {
     };
 }
 
+/// What the `flags` and `values` keys of settings that `setup.reset_edit_state` resets start with. A
+/// key not listed is kept: losing content has no undo, a setting left as it was can be changed.
+const EDIT_SETTINGS: &[&str] = &[
+    "edit.",
+    "edit_view.",
+    "view.",
+    "expanded_send.",
+    "options.",
+    "waveform.",
+    "click.",
+    "midi.filter.",
+    "midi.input_quantize",
+    "midi.editor_",
+    "midi_editor.reference.",
+];
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "loop")),
-        cmd!(noundo "options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), "{value?: bool} — punch audio in and out during playback; one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "quickpunch")),
+        cmd!(noundo "options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "quickpunch")),
         toggle!("options.pre_post_roll", "Pre/Post-Roll", ["Options"], Some("Cmd+K"), pre_post_roll),
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
         toggle!("options.link_track_edit", "Link Track and Edit Selection", ["Options"], None, link_track_edit),
-        toggle!("options.insertion_follows_playback", "Insertion Follows Playback", ["Options"], None, insertion_follows_playback),
+        toggle!("options.insertion_follows_playback", "Insertion Follows Playback", ["Options"], Some("Ctrl+N"), insertion_follows_playback),
         toggle!("options.tab_to_transient", "Tab to Transient", ["Options"], Some("Cmd+Alt+Tab"), tab_to_transient),
         toggle!("options.mirrored_midi", "Mirrored MIDI Editing", ["Options"], None, mirrored_midi),
         toggle!("options.automation_follows_edit", "Automation Follows Edit", ["Options"], None, automation_follows_edit),
@@ -42,13 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.scrolling = m.clone();
             Ok(json!({"mode": m}))
         }),
-        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode: sip|afl|pfl, latch?: bool, xor?: bool}", always, |e, p| {
-            let m = str_param(p, "mode").unwrap_or("sip").to_string();
-            let mut v = m.clone();
-            if bool_or(p, "xor", false) { v.push_str("+xor") }
-            e.session_mut().edit.solo_mode = v.clone();
-            Ok(json!({"mode": v}))
-        }),
+        cmd!(noundo "options.solo_mode", "Solo Mode", ["Options", "Solo Mode"], None, "{mode?: sip, xor?: bool} — what is left out keeps its value; AFL, PFL and Momentary are not available", always, solo_mode),
         cmd!(noundo "options.keyboard_focus", "Keyboard Focus", [], None, "{focus?: commands|clips|groups|none} — toggles Commands Keyboard Focus when omitted", always, |e, p| {
             let s = e.session_mut();
             let f = match str_param(p, "focus") {
@@ -81,13 +91,36 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.preferences", "Preferences...", ["Setup"], None, "{}", always, |e, _| Ok(json!({"edit": e.session().edit.clone()}))),
         cmd!(noundo "setup.reset_edit_state", "Reset Edit Settings", [], None, "{}", always, |e, _| {
             let s = e.session_mut();
-            let keep = (s.edit.selection, s.edit.selected_tracks.clone());
-            s.edit = EditState::default();
-            s.edit.selection = keep.0;
-            s.edit.selected_tracks = keep.1;
+            // `flags` and `values` also hold the session's content: clip effects, track offsets, the
+            // song start, what "no input" means, a group suspension and the groups it will bring back.
+            // Only the settings in them are reset.
+            let setting = |key: &str| EDIT_SETTINGS.iter().any(|p| key.starts_with(p));
+            let old = std::mem::take(&mut s.edit);
+            s.edit.selection = old.selection;
+            s.edit.selected_tracks = old.selected_tracks;
+            s.edit.flags.extend(old.flags.into_iter().filter(|key| !setting(key)));
+            s.edit.values.extend(old.values.into_iter().filter(|(key, _)| !setting(key)));
             Ok(json!({}))
         }),
     ]
+}
+
+/// Solo Mode: Solo In Place, the only mode there is, with Latch (`xor: false`) or X-OR. Each call
+/// changes only what it names. AFL and PFL need a listen path the mixer doesn't have, and Momentary
+/// a held Solo key, so they are refused rather than stored as if they worked.
+fn solo_mode(e: &mut Engine, p: &Value) -> Result<Value> {
+    if let Some(m) = str_param(p, "mode").filter(|m| *m != "sip") {
+        return Err(match m {
+            "afl" | "pfl" | "momentary" => {
+                bad("options.solo_mode", format!("the `{m}` solo mode isn't available yet: solos are heard in place (sip)"))
+            }
+            _ => bad("options.solo_mode", format!("unknown solo mode `{m}`")),
+        });
+    }
+    let s = e.session_mut();
+    let xor = p.get("xor").and_then(Value::as_bool).unwrap_or(s.edit.solo_mode.contains("xor"));
+    s.edit.solo_mode = if xor { "sip+xor".into() } else { "sip".into() };
+    Ok(json!({"mode": s.edit.solo_mode}))
 }
 
 /// The flag behind Options › DestructivePunch.
@@ -112,14 +145,6 @@ pub fn record_mode_name(edit: &EditState) -> &'static str {
     }
 }
 
-/// Whether one of the manual punch modes is on: QuickPunch (Options › Punch Recording), TrackPunch
-/// or DestructivePunch. Only these punch audio tracks in and out during playback; in Normal, Loop
-/// and Destructive Record an audio punch is a record range set before recording (Reference Guide
-/// p.772, 796, 833).
-pub fn punches_audio_on_the_fly(edit: &EditState) -> bool {
-    edit.quickpunch || edit.record_mode == "trackpunch" || edit.flag(DESTRUCTIVE_PUNCH)
-}
-
 /// Whether `mode`'s own stored field is on.
 fn mode_on(edit: &EditState, mode: &str) -> bool {
     match mode {
@@ -131,9 +156,9 @@ fn mode_on(edit: &EditState, mode: &str) -> bool {
 }
 
 /// Options › Loop Record, Punch Recording (QuickPunch), Destructive Record, TrackPunch and
-/// DestructivePunch. Pro Tools has one Record mode at a time, and with none chosen it is in Normal
-/// (Reference Guide p.771): turning a mode on turns the others off; turning it off (the same item
-/// again, or `{value: false}`) clears that mode only and leaves Normal when it was the one on.
+/// DestructivePunch. Only one Record mode is on at a time, and with none chosen the mode is Normal:
+/// turning a mode on turns the others off; turning it off (the same item again, or
+/// `{value: false}`) clears that mode only and leaves Normal when it was the one on.
 pub(crate) fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
     let edit = &mut e.session_mut().edit;
     let on = p.get("value").and_then(Value::as_bool).unwrap_or(!mode_on(edit, mode));
@@ -186,7 +211,7 @@ fn session_setup(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+mod record_mode_tests {
     use super::*;
 
     const MODES: [(&str, &str); 5] = [
@@ -197,8 +222,8 @@ mod tests {
         ("options.destructive_punch", "destructive_punch"),
     ];
 
-    /// Pro Tools has one Record mode at a time (Reference Guide p.771): choosing a mode turns the
-    /// one before it off, from the menu, the Transport and the CLI alike.
+    /// Only one Record mode is on at a time: choosing a mode turns the one before it off, from the
+    /// menu, the Transport and the CLI alike.
     #[test]
     fn record_modes_are_exclusive() {
         let mut e = Engine::default();
@@ -218,18 +243,6 @@ mod tests {
         }
     }
 
-    /// Audio punches in during playback in the three manual punch modes only (Reference Guide p.833).
-    #[test]
-    fn only_the_punch_modes_punch_audio_on_the_fly() {
-        let mut e = Engine::default();
-        assert!(!punches_audio_on_the_fly(&e.session().edit), "normal");
-        for (id, mode) in MODES {
-            e.execute(id, &json!({"value": true})).unwrap();
-            let punch = matches!(mode, "quickpunch" | "trackpunch" | "destructive_punch");
-            assert_eq!(punches_audio_on_the_fly(&e.session().edit), punch, "{mode}");
-        }
-    }
-
     /// `{value: false}` turns off that mode only; it never switches another mode off.
     #[test]
     fn turning_a_mode_off_leaves_the_others_alone() {
@@ -242,5 +255,27 @@ mod tests {
         let r = e.execute("options.quickpunch", &json!({"value": true})).unwrap();
         assert_eq!((r["value"].clone(), r["record_mode"].clone()), (json!(true), json!("quickpunch")));
         assert!(!e.session().edit.loop_record, "QuickPunch turns Loop Record off");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    /// Solo Mode holds two choices: the mode (only Solo In Place exists) and Latch or X-OR. Each
+    /// call changes what it names and keeps the other; AFL and PFL are refused, not stored.
+    #[test]
+    fn solo_mode_keeps_the_other_choice_and_refuses_listen_modes() {
+        let mut e = Engine::default();
+        let mode = |e: &Engine| e.session().edit.solo_mode.clone();
+        assert_eq!(e.execute("options.solo_mode", &json!({"xor": true})).unwrap()["mode"], "sip+xor");
+        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip"})).unwrap()["mode"], "sip+xor", "the mode alone keeps X-OR");
+        for listen in ["afl", "pfl", "momentary", "nonsense"] {
+            assert!(e.execute("options.solo_mode", &json!({"mode": listen})).is_err(), "{listen}");
+            assert_eq!(mode(&e), "sip+xor", "{listen}: nothing stored");
+        }
+        assert_eq!(e.execute("options.solo_mode", &json!({"xor": false})).unwrap()["mode"], "sip");
+        assert_eq!(e.execute("options.solo_mode", &json!({"mode": "sip", "xor": true})).unwrap()["mode"], "sip+xor");
     }
 }
