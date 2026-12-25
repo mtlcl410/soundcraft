@@ -244,8 +244,10 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    let gone = |path: &&PathBuf| super::file_found(path) && !used.contains(&super::resolved(path));
-    files.iter().filter(gone).filter_map(|path| super::remove_file(path).err()).map(|err| err.to_string()).collect()
+    // A file that is gone already is passed over; one that can't be reached is reported, as it may
+    // still be there.
+    let unused = |path: &&PathBuf| !used.contains(&super::resolved(path));
+    files.iter().filter(unused).filter_map(|path| super::remove_file_if_present(path).err()).map(|err| err.to_string()).collect()
 }
 
 /// Makes the header of each take file that holds more audio than its header says cover all of it, as
@@ -665,6 +667,31 @@ mod record_tests {
     use super::super::{plan_takes, track_beyond_input};
     use super::*;
     use serde_json::json;
+
+    /// A take file in a folder that can't be searched any more is still there: it is reported, not
+    /// passed over as missing. One that is gone already is passed over.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_file_that_cannot_be_reached_is_reported_not_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Takes");
+        std::fs::create_dir(&folder).unwrap();
+        let take = folder.join("Vox_01.wav");
+        std::fs::write(&take, b"RIFF").unwrap();
+        let e = Engine::default();
+        assert!(delete_takes(&e, &[folder.join("gone.wav")]).is_empty(), "a file that is gone is not a failure");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Root reaches it all the same: then there is nothing to test here.
+        let reachable = std::fs::metadata(&take).is_ok();
+        let left = if reachable { Vec::new() } else { delete_takes(&e, std::slice::from_ref(&take)) };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if reachable {
+            return;
+        }
+        assert!(take.exists());
+        assert!(left.len() == 1 && left[0].contains("Vox_01.wav"), "{left:?}");
+    }
 
     fn armed(e: &mut Engine, name: &str, format: &str, input: &str) -> TrackId {
         let id = e.execute("track.new", &json!({"name": name, "format": format})).unwrap()["tracks"][0].as_u64().unwrap();
