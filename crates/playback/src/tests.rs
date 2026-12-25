@@ -4877,6 +4877,63 @@ fn a_pass_punched_in_just_before_the_loop_goes_round_goes_on_in_a_line_from_the_
     assert_eq!(shared.position.load(Ordering::Relaxed), 4096 + 3072);
 }
 
+/// The device output of a 997 Hz clip played from 0 (looped over `looped` if any), with `punch`
+/// sent before the eleventh of 30 callbacks of 512 device frames.
+fn played_with_a_punch(device_rate: u32, looped: Option<Range>, punch: Cmd) -> Vec<f32> {
+    let (mut st, tx) = clip_on_a_device(48_000, device_rate, tone(997.0, 48_000));
+    tx.send(Cmd::Play { from: 0, end: None, looped }).unwrap();
+    let mut out = vec![0.0f32; 30 * 512];
+    let mut punch = Some(punch);
+    for (i, callback) in out.chunks_mut(512).enumerate() {
+        if i == 10
+            && let Some(c) = punch.take()
+        {
+            tx.send(c).unwrap();
+        }
+        st.fill(callback, 1);
+    }
+    out
+}
+
+/// The largest difference between two outputs, and the device frame it is at.
+fn worst_difference(a: &[f32], b: &[f32]) -> (usize, f32) {
+    a.iter().zip(b).enumerate().map(|(n, (a, b))| (n, (a - b).abs())).fold((0, 0.0), |m, x| if x.1 > m.1 { x } else { m })
+}
+
+/// A punch-in in a line that finds nothing to undo (no loop, or a loop that has not gone round)
+/// leaves what is heard as it was, also on a device at another rate than the session, where the
+/// output is resampled: what waits is not rendered again, so no seek, no lost filter history, no
+/// click.
+#[test]
+fn a_punch_in_in_a_line_that_has_nothing_to_undo_is_seamless() {
+    for device_rate in [48_000, 44_100] {
+        let plain = played_with_a_punch(device_rate, None, Cmd::Recording(true, 0));
+        let in_line = played_with_a_punch(device_rate, None, Cmd::RecordingInLine(5000));
+        let (at, worst) = worst_difference(&plain, &in_line);
+        assert!(worst < 1e-6, "{device_rate} Hz, no loop: {worst} at device frame {at}");
+        // A loop of 20 000 session frames (about 18 375 device frames at 44.1 kHz) that has not
+        // gone round when the command comes: the same up to its end.
+        let l = Some(Range::new(0, 20_000));
+        let plain = played_with_a_punch(device_rate, l, Cmd::Recording(true, 0));
+        let in_line = played_with_a_punch(device_rate, l, Cmd::RecordingInLine(5000));
+        let (at, worst) = worst_difference(&plain[..15_000], &in_line[..15_000]);
+        assert!(worst < 1e-6, "{device_rate} Hz, inside a loop: {worst} at device frame {at}");
+    }
+}
+
+/// A punch-in read with the playhead standing at the loop end (it stands there until a frame of
+/// the next round is heard) goes on in a line from there.
+#[test]
+fn a_punch_in_at_the_loop_end_goes_on_in_a_line() {
+    let (mut st, tx, shared) = playing_a_loop();
+    let mut out = vec![0.0f32; 2048];
+    (0..4).for_each(|_| st.fill(&mut out, 2));
+    let at = shared.position.load(Ordering::Relaxed);
+    tx.send(Cmd::RecordingInLine(at)).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.position.load(Ordering::Relaxed), at + 1024);
+}
+
 /// A pass that records MIDI only goes on round the loop that plays, as before, as MIDI loop
 /// recording with Loop Playback does when no audio track is record-enabled.
 #[test]

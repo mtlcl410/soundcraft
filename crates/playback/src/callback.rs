@@ -499,8 +499,11 @@ impl AudioState {
                 Cmd::RecordingInLine(at) => {
                     // In the callback recording starts in: no wrap can fall between the two.
                     // The UI punched in at the playhead it last read, `at`. If the loop went
-                    // round since, the playhead moves on by those rounds, to where it would be
-                    // had the loop not gone round: the take is laid out in a line from `at`.
+                    // round since, the playhead moves on by a round, to where it would be had
+                    // the loop not gone round: the take is laid out in a line from `at`. A loop
+                    // that went round more than once since (shorter than the time from that read
+                    // to here) is put right by one round only.
+                    let mut moved = false;
                     if let Some(l) = self.looped
                         && (l.start..=l.end).contains(&at)
                         && (l.start..at).contains(&self.pos)
@@ -508,11 +511,15 @@ impl AudioState {
                         let len = l.len().max(1);
                         self.pos = self.pos.saturating_add((at - self.pos).saturating_add(len - 1) / len * len);
                         self.heard_from = self.pos;
+                        moved = true;
                     }
                     self.looped = None;
-                    // What was rendered ahead may have gone round the loop already: the render goes
-                    // on in a line from the playhead.
-                    self.drop_waiting();
+                    // What waits is re-rendered only when it is not in a line from the playhead:
+                    // the playhead moved, or the render already went round the loop. Otherwise
+                    // the render goes on as it was, so nothing changes in what is heard.
+                    if moved || self.rounds_ahead > 0 {
+                        self.drop_waiting();
+                    }
                     self.set_recording(true, 0);
                 }
                 Cmd::Recording(r, pass) => self.set_recording(r, pass),
