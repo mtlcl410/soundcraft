@@ -469,7 +469,14 @@ impl SyncEncoder for TrackMidi {
         self.play(b, now, s, at, send);
         let rate = b.sample_rate.as_f64();
         let horizon = at.saturating_add((rate * LOOKAHEAD) as i64);
-        let next = self.next_event(s, at, horizon).unwrap_or(horizon);
+        let mut next = self.next_event(s, at, horizon).unwrap_or(horizon);
+        // The events of the next round are not looked for past the loop end: wake there, where
+        // the next round's block takes over, so its first note goes out on time.
+        if let Some(l) = b.looped
+            && at < l.end
+        {
+            next = next.min(l.end);
+        }
         let due = b.instant_for(next as f64);
         if next as f64 > b.limit && due <= now {
             // The next event lies past the rendered audio and its time has come: poll for the

@@ -713,3 +713,21 @@ fn a_program_from_an_arriving_track_is_followed_by_the_channels_other_values() {
     let sent = after_change(&mut s, |s| s.track_mut(late).unwrap().mixer.mute = false);
     assert_eq!(sent, [vec![0xc0, 9], vec![0xb0, 7, 100]], "{sent:?}");
 }
+
+/// In a loop with no event at its end, the worker is woken at the loop end, not up to a lookahead
+/// past it: the first note of the next round goes out on time.
+#[test]
+fn a_loop_with_no_event_at_its_end_wakes_the_worker_at_the_loop_end() {
+    let base = Instant::now();
+    let mut s = session();
+    add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 0, 2)], vec![], "DIN", 0);
+    let end = 4_800;
+    let b = Presentation { looped: Some(crate::Range::new(0, end)), limit: end as f64, ..rolling(base, 1, 0) };
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    // 75 ms into the 100 ms round: the next event is the loop start's note of the next round.
+    run(&mut enc, &s, b, Duration::ZERO, Duration::from_millis(75), &mut wire);
+    let now = base + Duration::from_millis(75);
+    let wake = enc.update(b, now, &s, &mut |at, m| wire.push((at, m.to_vec()))).expect("a wake while playing");
+    assert!(wake <= b.instant_for(end as f64), "woken {:?} after the loop end", wake.saturating_duration_since(b.instant_for(end as f64)));
+}
