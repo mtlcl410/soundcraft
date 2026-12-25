@@ -606,8 +606,8 @@ struct TakeTail {
     /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
     /// record offset changed during the tail cannot place the take earlier than its input covers.
     record_offset: Samples,
-    /// Where a locate ended the pass, and whether it played at full speed (see
-    /// `SoundApp::end_record_pass`): the take is cut there once the tail is in.
+    /// Where the pass ended, and whether a locate ended it at full speed (see
+    /// `SoundApp::end_record_pass`): the take is laid out by that once the tail is in.
     ended_at: Option<(Samples, bool)>,
 }
 
@@ -643,6 +643,9 @@ pub struct SoundApp {
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
+    /// The recording pass plays at half speed: the input takes in more than the playhead moves, so
+    /// neither a punch-out nor a locate cuts its take where the playhead is.
+    half_speed_pass: bool,
     /// Where the playing pass stops by itself: the end of its play range, `None` without one.
     play_end: Option<Samples>,
     /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
