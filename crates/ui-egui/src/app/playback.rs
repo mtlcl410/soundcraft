@@ -2635,6 +2635,14 @@ mod tests {
         let dir = take.parent().unwrap().to_path_buf();
         let (mut app, track) = recording_into(&take, None);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes in a read-only folder all the same: then there is nothing to test here.
+        let probe = dir.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(app.engine.session().track(track).unwrap().clips().is_empty());
