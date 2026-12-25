@@ -507,8 +507,12 @@ impl AudioState {
                     {
                         let len = l.len().max(1);
                         self.pos = self.pos.saturating_add((at - self.pos).saturating_add(len - 1) / len * len);
+                        self.heard_from = self.pos;
                     }
                     self.looped = None;
+                    // What was rendered ahead may have gone round the loop already: the render goes
+                    // on in a line from the playhead.
+                    self.drop_waiting();
                     self.set_recording(true, 0);
                 }
                 Cmd::Recording(r, pass) => self.set_recording(r, pass),
