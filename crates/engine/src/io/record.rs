@@ -153,8 +153,8 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 }
 
 /// What [`place_recording`] and [`finish_recording`] placed: the clips, and what went wrong reading
-/// or decoding a take file (each also goes to the engine's messages). A take whose file failed ends
-/// at that file.
+/// or decoding a take file, or bringing its header up to date at Stop (each also goes to the
+/// engine's messages). A take whose file couldn't be read ends at that file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PlacedRecording {
     pub clips: Vec<soundcraft_model::ClipId>,
@@ -173,11 +173,15 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
     add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, &[]).recording()
 }
 
-/// A take file that couldn't be read as its take was placed, which ended that take there.
+/// A take file that couldn't be read as its take was placed, which ended that take there, or whose
+/// header Stop couldn't bring up to date.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Unread {
+    pub track: TrackId,
     /// The take was recorded into a Media Folder.
     pub managed: bool,
+    /// The file, where it was then: one of its [`take_names`].
+    pub path: PathBuf,
     /// What went wrong, naming the file.
     pub error: String,
 }
@@ -201,9 +205,10 @@ pub(crate) fn place_recording_reporting(
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
 /// file on. A take that keeps nothing only because of the record offset keeps its files
-/// ([`PlacedRecording::kept_for_offset`]). A take with a file that couldn't be read (that is
-/// reported) is kept, and so is a file a source names, in the session, in a document Undo or Redo
-/// can bring back, or in the session as last saved.
+/// ([`PlacedRecording::kept_for_offset`]). A take with a file that couldn't be read, or whose
+/// header couldn't be brought up to date (both are reported), is kept, and so is a file a source
+/// names, in the session, in a document Undo or Redo can bring back, or in the session as last
+/// saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
     finish_recording_keeping(e, plan, takes).0
 }
@@ -214,7 +219,18 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// from because the pre-roll, a punch or a loop keeps none of it isn't one of them, nor is one
 /// whose placed files recovery couldn't tell from the rest (one kept in memory, or a loop pass).
 pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> (PlacedRecording, Option<Recording>) {
+    let not_covered = cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, plan.pass, plan.punch, &[]);
+    for take in not_covered {
+        // What a pass or the punch keeps of it isn't known: none of its files is unused for certain.
+        placed.unused.retain(|(track, _)| *track != take.track);
+        // (a file that couldn't be read either is reported already, by the name it had by then)
+        let names = take_names(&take.path);
+        if !placed.unread.iter().any(|u| names.contains(&u.path)) {
+            e.message(take.error.clone());
+            placed.unread.push(take);
+        }
+    }
     let unused = std::mem::take(&mut placed.unused);
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
@@ -237,7 +253,7 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    for path in unused {
+    for (_, path) in unused {
         if !used.contains(&super::resolved(&path))
             && let Err(err) = super::remove_file(&path)
         {
@@ -245,6 +261,26 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
         }
     }
     (placed, kept)
+}
+
+/// Makes the header of each take file that holds more audio than its header says cover all of it, as
+/// recovery does: the take writer hit a bug before it wrote the last one. Placed by the old length,
+/// the take would lose its end, and a file no pass or punch keeps any of would be removed with
+/// that audio in it. Returns the files this couldn't be done for, or couldn't be told for.
+fn cover_unfinished(plan: &Recording, takes: &[(TrackId, PathBuf)]) -> Vec<Unread> {
+    let mut not_covered = Vec::new();
+    for (track, path) in takes {
+        let Some(take) = plan.takes.iter().find(|t| t.track == *track) else { continue };
+        let (file, managed) = take_file(path);
+        let covered = probe_file(&file)
+            .map_err(|err| err.to_string())
+            .and_then(|info| crate::autosave::cover_take(path, &file, info.frames, take.channels, plan.rate).map_err(|err| err.to_string()));
+        if let Err(err) = covered {
+            let error = format!("{}: the end of this take may be missing from the session, so its file is kept: {err}", file.display());
+            not_covered.push(Unread { track: *track, managed, path: file, error });
+        }
+    }
+    not_covered
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
@@ -264,7 +300,7 @@ struct Placed {
     /// The files of the takes nothing was placed from because the pre-roll, a punch or a loop kept
     /// none of them, whose files could all be read, and that would have kept none without the
     /// record offset either.
-    unused: Vec<PathBuf>,
+    unused: Vec<(TrackId, PathBuf)>,
     /// The first file of each take kept on disk because only the record offset made it keep
     /// nothing (see [`PlacedRecording::kept_for_offset`]).
     kept_for_offset: Vec<PathBuf>,
@@ -339,7 +375,7 @@ fn add_recording_in(
                 match measure_take_file(&file, hz) {
                     Ok(file) => files.push(TakeFile { placed: true, ..file }),
                     Err(err) => {
-                        problems.push(err.to_string());
+                        problems.push((file, err.to_string()));
                         break;
                     }
                 }
@@ -364,7 +400,7 @@ fn add_recording_in(
                     files.push(TakeFile { name, link, unsaved: file.unsaved || !in_place, ..file });
                 }
                 Err(err) => {
-                    problems.push(err.to_string());
+                    problems.push((path, err.to_string()));
                     break;
                 }
             }
@@ -385,9 +421,9 @@ fn add_recording_in(
         if managed && failed && linked && (pass.is_none() || clips.is_empty()) {
             retry.push(tid);
         }
-        for problem in problems.into_iter().chain(placing) {
-            e.message(problem.clone());
-            unread.push(Unread { managed, error: problem });
+        for (path, error) in problems.into_iter().chain(placing) {
+            e.message(error.clone());
+            unread.push(Unread { track: tid, managed, path, error });
         }
         // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
         // that keeps none of a take makes them unused.
@@ -397,7 +433,7 @@ fn add_recording_in(
         }
         out.extend(clips);
         if all_read && !thrown_away {
-            unused.extend(skipped);
+            unused.extend(skipped.into_iter().map(|path| (tid, path)));
         }
     }
     if !out.is_empty() {
@@ -526,8 +562,8 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
 /// holds a kept span and isn't loaded yet is loaded now; one that can't be ends the take there,
-/// as an unreadable file does, and what went wrong is returned beside the clips, after the take's
-/// files when nothing at all was placed from it.
+/// as an unreadable file does, and that file and what went wrong are returned beside the clips, after
+/// the take's files when nothing at all was placed from it.
 #[allow(clippy::too_many_arguments)]
 fn place_take(
     s: &mut Session,
@@ -538,7 +574,7 @@ fn place_take(
     pass: Option<Samples>,
     punch: Option<Range>,
     stream: bool,
-) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<String>) {
+) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<(PathBuf, String)>) {
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
     if s.track(tid).is_none() {
@@ -576,7 +612,7 @@ fn place_take(
         let audio = match read {
             Ok(audio) => audio,
             Err(err) => {
-                problems.push(err.to_string());
+                problems.push((file.path, err.to_string()));
                 break;
             }
         };
@@ -680,7 +716,7 @@ pub fn live_span(start: Samples, pass: Option<Samples>, punch: Option<Range>, le
 
 #[cfg(test)]
 mod record_tests {
-    use super::super::plan_takes;
+    use super::super::{plan_takes, track_beyond_input};
     use super::*;
     use serde_json::json;
 
@@ -775,6 +811,31 @@ mod record_tests {
         bytes.extend((0..frames).flat_map(|i| (i as f32 / frames as f32 - 0.5).to_le_bytes()));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A replacement input (a fallback) must be refused for a track on a channel it does not have,
+    /// which `plan_takes` would wrap into the device's range (a mono input records its one channel
+    /// for a track on "In 3").
+    #[test]
+    fn a_track_on_a_channel_the_input_lacks_is_found() {
+        let mut e = Engine::default();
+        assert_eq!(track_beyond_input(&e, 1), None, "no track is armed");
+        let vox = armed(&mut e, "Vox", "mono", "In 3");
+        assert_eq!(plan_takes(&e, &std::env::temp_dir(), 1).unwrap()[0].1, vec![0], "wrapped onto the one channel");
+        assert_eq!(track_beyond_input(&e, 1), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 2), Some(("Vox".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None, "exactly the channels it needs");
+        // A stereo track on In 2-3 needs three channels too.
+        e.execute("mix.record_arm", &json!({"tracks": [vox.0], "value": false})).unwrap();
+        armed(&mut e, "Gtr", "stereo", "In 2-3");
+        assert_eq!(track_beyond_input(&e, 2), Some(("Gtr".to_string(), 3)));
+        assert_eq!(track_beyond_input(&e, 3), None);
+        // A track with no input records silence and needs no channel.
+        let silent = armed(&mut e, "Quiet", "mono", "In 1");
+        let gtr = e.session().tracks[1].id;
+        e.execute("mix.record_arm", &json!({"tracks": [gtr.0], "value": false})).unwrap();
+        e.execute("track.input", &json!({"tracks": [silent.0], "input": "none"})).unwrap();
+        assert_eq!(track_beyond_input(&e, 1), None);
     }
 
     #[test]
@@ -1553,7 +1614,7 @@ mod record_tests {
         let mut take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[2]).unwrap();
         let (clips, _, problems) = place_take(e.session_mut(), vox, std::mem::take(&mut take), 0, 0, None, Some(Range::new(100, 500)), true);
-        assert_eq!((clips.len(), problems), (2, Vec::<String>::new()), "the third file is outside the punch: never read");
+        assert_eq!((clips.len(), problems), (2, Vec::new()), "the third file is outside the punch: never read");
         assert_eq!(heard(&e, vox), [vec![0.1, 0.2]]);
 
         let mut e = Engine::default();
@@ -1563,7 +1624,7 @@ mod record_tests {
         std::fs::remove_file(&files[1]).unwrap();
         let (clips, _, problems) = place_take(e.session_mut(), vox, take, 0, 0, None, Some(Range::new(100, 800)), true);
         assert_eq!(clips.len(), 1, "the take ends at the file that can't be decoded");
-        assert!(problems.len() == 1 && problems[0].contains("Vox_01-2.wav"), "{problems:?}");
+        assert!(problems.len() == 1 && problems[0].0 == files[1] && problems[0].1.contains("Vox_01-2.wav"), "{problems:?}");
         assert_eq!(heard(&e, vox), [vec![0.1]]);
         let _ = std::fs::remove_dir_all(&dir);
     }
