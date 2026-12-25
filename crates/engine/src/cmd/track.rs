@@ -1120,6 +1120,8 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some(midi) = soundcraft_model::MidiOutput::of(&s.edit, t).map(|o| (o.device.to_string(), o.channel)) {
             soundcraft_model::MidiOutput::store(&mut s.edit, nt.id, Some(soundcraft_model::MidiOutput { device: &midi.0, channel: midi.1 }));
         }
+        let safe = crate::record_safe::is_on(s, t);
+        crate::record_safe::set(s, nt.id, safe);
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
