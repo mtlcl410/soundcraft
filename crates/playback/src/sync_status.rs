@@ -9,6 +9,10 @@ pub enum OutputLeadSource {
     Reported,
     Retained,
     Unknown,
+    /// The audio system's output report is not taken as the lead (WASAPI): compensated output
+    /// has no lead to wait for.
+    #[serde(rename = "not_taken")]
+    NotTaken,
 }
 
 impl OutputLeadSource {
@@ -18,6 +22,7 @@ impl OutputLeadSource {
             Self::Reported => "reported",
             Self::Retained => "retained",
             Self::Unknown => "unknown",
+            Self::NotTaken => "not_taken",
         }
     }
 }
@@ -25,8 +30,12 @@ impl OutputLeadSource {
 /// The latest hardware callback had no usable presentation timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputTimingIssue {
-    Retained { lead_us: u64 },
+    Retained {
+        lead_us: u64,
+    },
     Unknown,
+    /// The audio system's output report is not taken (WASAPI).
+    NotTaken,
 }
 
 /// Host-side delivery measurements of the shared MIDI output worker. Time values use

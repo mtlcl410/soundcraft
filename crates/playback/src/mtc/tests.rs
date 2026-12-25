@@ -16,7 +16,14 @@ fn session(rate: FrameRate) -> Session {
     s
 }
 fn callback(s: Session, device_rate: f64) -> (AudioState, Sender<Cmd>, View) {
-    let shared = Arc::new(Shared { position: 0.into(), playing: false.into(), speed: 1000.into(), meters: Default::default() });
+    let shared = Arc::new(Shared {
+        position: 0.into(),
+        playing: false.into(),
+        speed: 1000.into(),
+        meters: Default::default(),
+        output_latency: Default::default(),
+        audition: Default::default(),
+    });
     let (commands, rx) = channel();
     let state = AudioState::new(rx, shared, Arc::new(s), device_rate, channel().0);
     let view = View::default();

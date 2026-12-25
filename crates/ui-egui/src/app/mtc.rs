@@ -98,7 +98,7 @@ impl SoundApp {
             return;
         }
         let queued = self.engine.transport_requests.len();
-        self.engine.transport_requests.retain(|r| !matches!(r, TransportRequest::Record));
+        self.engine.transport_requests.retain(|r| !matches!(r, TransportRequest::Record | TransportRequest::RecordInto(_)));
         if self.engine.transport_requests.len() != queued {
             self.ui.status = crate::localization::text("Take MTC chase offline before recording").into();
         }
@@ -292,9 +292,8 @@ mod tests {
         host.mtc_command(&json!({"online":false})).unwrap();
         host.run("transport.record", json!({})).unwrap();
         host.handle_transport(0.);
-        assert!(host.midi_connected() && host.player.is_none());
-        assert!(!host.engine.transport.recording, "a MIDI-only take needs a running audio callback");
-        assert!(host.ui.status.contains("Playback Engine"));
+        assert!(host.engine.transport.recording, "offline, the same take starts: {}", host.ui.status);
+        host.stop_play();
     }
 
     #[test]

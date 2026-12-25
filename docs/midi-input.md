@@ -3,12 +3,13 @@
 SoundCraft plays MIDI keyboards and pads through its instruments and records what is played into
 MIDI clips.
 
-**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
-played and recorded on Linux only; on macOS and Windows the code builds but has not been tried
-with a device yet. There is no MIDI input on FreeBSD or in the web version. To play external
-synths from MIDI and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to
-external gear and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
-See [Send MIDI Beat Clock to external hardware](#send-midi-beat-clock-to-external-hardware) for clock output and [Generate or follow MIDI Time Code](#generate-or-follow-midi-time-code) for MTC.
+**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
+See [MIDI input verification](#midi-input-verification) for which paths were tested.
+There is no MIDI input on FreeBSD or in the web version. To play external synths from MIDI
+and instrument tracks, see [midi-output.md](midi-output.md). MIDI Thru to external gear and
+loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02). For clock output, see
+[Send MIDI Beat Clock to external hardware](#send-midi-beat-clock-to-external-hardware), and for MTC,
+[Generate or follow MIDI Time Code](#generate-or-follow-midi-time-code).
 
 ## 1. Switch a device on
 
@@ -20,6 +21,8 @@ To see the devices, or to switch one off, open **Setup › Playback Engine…** 
 window.
 
 - Each device has a checkbox with its name. Untick it and SoundCraft stops listening to that device.
+  On Linux the ports SoundCraft itself makes to send MIDI out are not listed: listening to them
+  would bring back everything SoundCraft sends.
 - Next to it is the state: *connected*, *off*, or *could not be opened*.
 - **Test** shows the last message that arrived from the device, to check that a keyboard gets
   through. Press a key and it reads, for example, *note C3 on, velocity 100, channel 1*.
@@ -56,7 +59,9 @@ Scripts and agents set the same thing with the `track.input` command. The input 
 ```
 
 The device name is the one shown in Setup › Playback Engine. A channel outside 1–16 means every
-channel.
+channel. An audio input or a bus is refused on these tracks, and they keep the input they had. To
+hear a hardware synth, put the audio input it is plugged into on an audio track and switch that
+track's input monitor on.
 
 ## 3. Play
 
@@ -78,11 +83,48 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop.
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
+pressed before a punch range (during the pre-roll) and still held when it starts is recorded
+from the start of the range.
 One **Undo** removes the take.
 
+Each event goes where the player heard the music when it arrived. The audio engine renders ahead of
+what comes out of the speakers by the output latency the audio driver reports with each buffer (the
+buffer plus the device's own output delay), and that is taken off, so a take played in time with
+the click lands on the beat at any buffer size. A key played before the first sound of a pass from
+stop goes to the start of the pass; in loop recording, a key heard just before the loop went round
+belongs to that round. Without a reported output latency, the position the engine was rendering is
+used. That includes WASAPI on Windows: the figure it gives (through cpal) counts the stream latency
+twice and was not the same from one launch to the next, so it is not taken, and MIDI recorded over
+WASAPI stays where it was rendered, as before. What the instrument plays live is not delayed by
+this. An audio callback that runs late takes what arrived meanwhile as that much older, so it can
+place it up to its lateness early, but never before what was played ahead of it: the take keeps the
+order things were played in.
+
 **Setup › MIDI › MIDI Input Filter…** keeps kinds of messages (for example aftertouch) out of
-recordings.
+recordings. Choose **All** to record every recordable kind, **Only** to record only the checked
+kinds, or **All Except** to record every recordable kind except those checked. The choice is saved
+with the session. System Exclusive and real-time messages are not currently recorded, so their
+filter settings do not change a take. A filter change during recording applies to the next pass,
+so it cannot remove notes already played in this one.
+Opening the dialog and cancelling it leaves the current filter unchanged. MIDI Thru continues to
+play incoming messages independently of this recording filter.
+
+With **Input Quantize** on, the notes of a take go to the nearest line of its grid when the pass ends,
+or part of the way when its strength is under 100. The grid counts from the start of the session,
+wherever the recording starts. Controllers stay where they were played, and so do a key held into the
+recording and a note that would leave the clip. Repeats of one pitch played one after another stay
+apart: when several would go to the same line only the nearest does, and a note ends by the time the
+next one starts. Notes of one pitch that sounded together may still share a line. **Event › MIDI
+Operations › Restore Performance…** puts the notes of the take back as they were played; do that
+before you trim or split the clip or record over part of it. As with any clip that keeps its
+performance, Duplicate and Repeat refuse a selection that covers only part of it, and Heal Separation
+doesn't join its pieces again. Input Quantize has no window yet
+([#1818](https://github.com/storytold/soundcraft/issues/1818)): switch it on with
+`event.input_quantize {"enabled": true, "grid": "1/16", "strength": 100, "swing": 0}`. It is saved
+with the session, and a change during recording applies to the next pass.
 
 ## Send MIDI Beat Clock to external hardware
 
@@ -90,16 +132,20 @@ In **Setup › MIDI › MIDI Beat Clock**, enable the clock and check each desti
 
 At the session origin SoundCraft sends Start. A locate during playback sends Stop, Song Position Pointer and Continue in sequence. The first subsequent clock aligns to the encoded sixteenth. Moving the stopped playhead sends its Song Position Pointer immediately. Clock and Continue wait until playback resumes. Position Pointer covers 0 through 16,383 sixteenths; a continuous pass can run beyond that range. The worker notices an unplugged port within about a second (it checks the ports it has open against the port list once a second) and opens it again when it is listed again. When several outputs fail, the status line and the `output.error` field of `setup.midi_sync_status` name each one, separated by semicolons. Identically named outputs appear as separate destinations (for example, DIN and DIN (2)), each with its own calibration. Existing name-only settings select the first occurrence. Once a device ID is saved, unplugging that device leaves its destination unavailable until the same ID returns, or until a port of that name returns under a new ID while no other port or saved destination has that name (see [midi-output.md](midi-output.md)).
 
-**Preferences › MIDI › Delay Compensation for External Devices** controls the use of the audio device’s reported output lead and, while Delay Compensation is enabled, the mixer’s compensated plug-in delay for Beat Clock and generated MIDI Time Code. A plug-in delay change during playback takes effect with the audio callback that renders the new session revision. MIDI already delivered to a device keeps its original timing. Per-port calibration applies in addition. **MIDI Notes and Controllers** does the same for the tracks' external note output (see [midi-output.md](midi-output.md)). Beat Clock, MIDI Time Code and the track output share one connection per port.
+**Preferences › MIDI › Delay Compensation for External Devices** controls the use of the audio device’s reported output lead and, while Delay Compensation is enabled, the mixer’s compensated plug-in delay for Beat Clock and generated MIDI Time Code. A plug-in delay change during playback takes effect with the audio callback that renders the new session revision. MIDI already delivered to a device keeps its original timing. Per-port calibration applies in addition. On WASAPI the reported output lead is not taken (see above for recorded MIDI), so Beat Clock and MIDI Time Code go out uncompensated there and a port offset measured with a loopback lines it up. **MIDI Notes and Controllers** does the same for the tracks' external note output (see [midi-output.md](midi-output.md)). Beat Clock, MIDI Time Code and the track output share one connection per port.
 
-Use `setup.midi_beat_clock` to read settings or apply a patch, for example `{"enabled":true,"ports":{"USB MIDI":{"enabled":true,"offset_samples":-200}}}`. Supplying `ports` replaces the active Beat Clock destinations. Omitted ports stop sending Beat Clock and retain their saved sample offsets for other sync outputs. Passing `{"ports":{}}` disables every Beat Clock destination and preserves calibrated offsets. Passing `{}` alone reads the settings. Use `{"ports":{"Old name":null}}` to remove a saved port. The desktop control channel’s `setup.midi_sync_status` and the dialog’s **Copy diagnostics** report host-side send timing, callback gaps and port offsets. USB buffering and wire latency require an external measurement.
+Use `setup.midi_beat_clock` to read settings or apply a patch, for example `{"enabled":true,"ports":{"USB MIDI":{"enabled":true,"offset_samples":-200}}}`. Supplying `ports` replaces the active Beat Clock destinations. Omitted ports stop sending Beat Clock and retain their saved sample offsets for other sync outputs. Passing `{"ports":{}}` disables every Beat Clock destination and preserves calibrated offsets. Passing `{}` alone reads the settings. Use `{"ports":{"Old name":null}}` to remove a saved port. Without the window (`soundcraft-cli run`, a headless MCP session) the command reads and changes the same settings: it answers `saved: true` once a change is saved with the preferences for the next window, or `saved: false` with a `note` when it holds only for that run (no settings folder, or an agent kept to its own folders). Nothing plays Beat Clock there, since there is no audio device. The desktop control channel’s `setup.midi_sync_status` and the dialog’s **Copy diagnostics** report host-side send timing, callback gaps and port offsets. USB buffering and wire latency require an external measurement.
 
 ## If something is lost
 
-The path from a device to the engine has a fixed size. If a device sends more than it holds
-(thousands of messages in a few milliseconds), SoundCraft drops the excess and then ends every
-note that device is holding, so nothing is left sounding. Press the keys again to go on. The
-same happens when a device is unplugged with keys down.
+The path from a device to the engine has a fixed size. From all MIDI inputs together it plays about
+24 messages a millisecond without a gap at 48 kHz with a buffer of 512 to 2048 samples, about 15
+with 3072, fewer with a larger one, and more with 256 or less. A short burst above that is played
+late, by up to about a tenth of a second, as long as no more than about 1,000 messages arrive
+during one buffer and no more than about 2,000 are waiting at once. Input that stays above that
+rate fills the waiting list in the end. When either limit is passed, SoundCraft drops the excess
+and then ends every note that device is holding, so nothing is left sounding. Press the keys again
+to go on. The same happens when a device is unplugged with keys down.
 
 If that happens during a record pass, the status line says the take is incomplete, and the notes
 that were held end at that point in the clip. The status line also says so when the audio engine
@@ -111,6 +157,35 @@ shows how many messages were dropped.
 
 `ui.inspect` reports `midi_inputs` (name, enabled, open), `midi_events` (messages received so far)
 and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
+
+`setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
+checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+## MIDI input verification
+
+- Linux: live play was checked with an Akai MPK mini 3; recording used a virtual input.
+- The original macOS timing reproducer in
+  [#1893](https://github.com/storytold/soundcraft/issues/1893#current-behaviour) lists a CoreMIDI
+  virtual source for MIDI input and a Fireface UFX hardware loopback for audio.
+  [#1994](https://github.com/storytold/soundcraft/pull/1994#platforms) reports the macOS
+  loopback follow-up without naming its MIDI source, and explicitly names teVirtualMIDI
+  for the Windows runs. Physical controller results in
+  [#1475](https://github.com/storytold/soundcraft/issues/1475) were reported on candidate builds.
+- **2026-12-14, macOS 27.2.1 (Apple silicon):** native desktop build of
+  [`54ea9b82`](https://github.com/storytold/soundcraft/commit/54ea9b8283bc3ddcc6136bcdfc749b9b648cdb4d).
+  Audio output was Dolby Audio Bridge at 48 kHz and 512 frames. A virtual CoreMIDI source sent
+  nine MIDI 1.0 messages to an instrument track set to channel 1: three note-on/off pairs,
+  CC1, and a channel-2 note-on/off pair as a control. SoundCraft reported nine messages
+  received and zero dropped. The take and its MIDI export kept only notes 60, 64 and 67,
+  their velocities (96, 84 and 72), their note-offs, and CC1 value 50. A disarmed track
+  recorded nothing. After disconnecting the source, disarming the track and reopening the
+  session, the saved clip drove the built-in subtractive synth during transport playback.
+  The Mix meter showed signal only with the clip unmuted; a separate offline bounce was
+  silent when muted and non-silent when unmuted.
+
+This macOS check verifies record, save, reopen and playback through a virtual input. It does
+not retest a physical controller, drivers, or Windows playback on the same revision. The
+[alpha gate](roadmap.md#alpha-gate) remains open.
 
 
 ## Generate or follow MIDI Time Code

@@ -37,6 +37,11 @@ impl SessionSetup {
         }
     }
 
+    /// The timecode rate the form holds.
+    pub fn frame_rate(&self) -> &str {
+        &self.frame_rate
+    }
+
     fn params(&self, session: &Session, keep: &str) -> Value {
         let mut params = json!({
             "frame_rate": self.frame_rate, "bit_depth": self.bit_depth,

@@ -36,7 +36,7 @@ impl SoundApp {
                 .and_then(|status| status.ports.get(name))
                 .filter(|p| p.advance_limited && p.requested_offset_samples == offset)
                 .and_then(|p| p.device_lead_us);
-            if ui.horizontal(|ui| crate::dialogs::port_offset_field(ui, &mut offset, self.engine.session().sample_rate, limited_lead)).inner
+            if ui.horizontal(|ui| crate::dialogs::port_offset_field(ui, name, &mut offset, self.engine.session().sample_rate, limited_lead)).inner
                 && let Err(err) = self.mtc_output_command(&json!({"offset_samples":offset}))
             {
                 self.ui.status = crate::localization::error_text(&err);
@@ -49,7 +49,9 @@ impl SoundApp {
         let port =
             self.ui.mtc_output_port.as_ref().filter(|_| self.ui.gen_mtc && !self.mtc_online && mtc::supported(self.engine.session().frame_rate));
         let desired = port.map(|name| (name.as_str(), self.ui.midi_sync.ports.get(name).map_or(0, |p| p.offset_samples)));
-        let compensate = self.ui.midi_sync.compensation.mtc;
+        // As Beat Clock: without output timing to wait for (the silent clock, a device that
+        // reports none, WASAPI), the code goes uncompensated instead of not at all.
+        let compensate = self.ui.midi_sync.compensation.mtc && !player.silent && !player.output_timing_unknown();
         apply_mtc_route(&mut self.applied_mtc_output, desired, compensate, |route, compensation| {
             player.restore_sync_output_ids(&self.ui.midi_sync.port_ids);
             player.try_set_mtc_generator(route, compensation)

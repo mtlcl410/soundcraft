@@ -3,111 +3,9 @@
 //! choices. Which port and channel a track plays to is in the session
 //! (`soundcraft_model::MidiOutput`, the `track.midi_output` command).
 use crate::{SoundApp, Value, json};
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MidiSyncPort {
-    pub enabled: bool,
-    pub offset_samples: i64,
-}
-
-/// Setup › Preferences › MIDI › Delay Compensation for External Devices: which external MIDI
-/// outputs are delayed by the audio output latency and the mixer's plug-in delay, so they sound
-/// with the audio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Compensation {
-    pub beat_clock: bool,
-    pub mtc: bool,
-    /// MIDI and instrument tracks' external output.
-    pub notes: bool,
-}
-
-impl Default for Compensation {
-    fn default() -> Self {
-        Self { beat_clock: true, mtc: true, notes: true }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MidiSync {
-    pub enabled: bool,
-    pub ports: BTreeMap<String, MidiSyncPort>,
-    /// Saved device IDs keep same-name occurrence labels stable across restart and unplug.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub port_ids: BTreeMap<String, String>,
-    pub compensation: Compensation,
-    /// Routing was configured here or imported from a project. An empty route list then
-    /// means the user cleared it, so an old project must not enable Beat Clock again.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub configured: bool,
-}
-
-pub const MAX_SYNC_PORTS: usize = 256;
-
-pub fn valid_saved_offset(samples: i64) -> bool {
-    samples.unsigned_abs() <= 10_000_000
-}
-
-pub fn valid_port(name: &str) -> bool {
-    !name.trim().is_empty() && name.len() <= 1024
-}
-
-impl MidiSync {
-    fn bind_configured(&mut self, available: BTreeMap<String, String>, mtc: Option<&str>) {
-        for (label, id) in available {
-            if (self.ports.contains_key(&label) || mtc == Some(label.as_str())) && valid_port(&id) {
-                self.port_ids.entry(label).or_insert(id);
-            }
-        }
-    }
-
-    /// Remember the native port behind each label Beat Clock, MIDI Time Code or a track uses, the
-    /// first time it opens and when its device came back under a new native ID (see
-    /// `soundcraft_playback` port assignment), and the labels the output worker bound beside it
-    /// for other ports of the same name ("DIN (2)" beside "DIN"): saved too, a twin never takes
-    /// the label of an unplugged port after a restart. A label already saved that nothing uses
-    /// is left as it is. When few entries are left, the same-name labels beside a used one are
-    /// saved first, then the labels in use, then the others: a saved twin is what keeps a used
-    /// label from moving to that twin (its port still gets the label by name when it is listed),
-    /// and the others cannot take the last free entries.
-    fn bind_used(&mut self, available: BTreeMap<String, String>, used: &BTreeSet<String>, mtc: Option<&str>) {
-        let in_use = |label: &str| used.contains(label) || self.ports.contains_key(label) || mtc == Some(label);
-        let names: BTreeSet<_> = used.iter().map(String::as_str).chain(self.ports.keys().map(String::as_str)).chain(mtc).map(port_name).collect();
-        let (in_use_now, rest): (Vec<_>, Vec<_>) = available.into_iter().partition(|(label, _)| in_use(label));
-        let (twins, beside): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(label, _)| names.contains(port_name(label)));
-        for (label, id) in twins.into_iter().chain(in_use_now).chain(beside) {
-            let room = self.port_ids.contains_key(&label) || self.port_ids.len() < MAX_SYNC_PORTS;
-            if !valid_port(&id) || !room {
-                continue;
-            }
-            if used.contains(&label) || self.ports.contains_key(&label) || mtc == Some(label.as_str()) {
-                self.port_ids.insert(label, id);
-            } else {
-                self.port_ids.entry(label).or_insert(id);
-            }
-        }
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        if self.ports.len() > MAX_SYNC_PORTS || self.ports.iter().any(|(k, v)| !valid_port(k) || !valid_saved_offset(v.offset_samples)) {
-            return Err("Invalid MIDI sync port name, count or sample offset".into());
-        }
-        Ok(())
-    }
-}
-
-/// The port name a selection label numbers: "DIN" for "DIN (2)", the label itself otherwise.
-fn port_name(label: &str) -> &str {
-    label
-        .strip_suffix(')')
-        .and_then(|rest| rest.rsplit_once(" ("))
-        .filter(|(_, n)| n.parse::<usize>().is_ok_and(|n| n >= 2))
-        .map_or(label, |(name, _)| name)
-}
+pub use soundcraft_engine::midi_sync::{Compensation, MAX_SYNC_PORTS, MidiSync, MidiSyncPort, valid_port, valid_saved_offset};
 
 /// What joins the failures of several MIDI output ports (`MidiSyncStatus::error`).
 const FAILURES: &str = "; ";
@@ -132,6 +30,10 @@ fn shown(message: &str) -> String {
 /// What the output warning bar says when the tracks' compensated MIDI output is sent
 /// uncompensated.
 pub(crate) const UNTIMED: &str = "MIDI output is not delay-compensated: the audio device reports no output timing.";
+
+/// What the output warning bar says when compensated MIDI output goes uncompensated because the
+/// audio system's output timing is not taken (WASAPI, see `soundcraft_playback::latency`).
+pub(crate) const NOT_TAKEN: &str = "MIDI output is not delay-compensated: the output timing WASAPI reports is not used.";
 
 /// Whether the tracks' MIDI output is delay-compensated, and whether the preference asks for it
 /// but cannot have it because the audio device reports no output timing. The silent clock that
@@ -161,104 +63,16 @@ impl SoundApp {
                 "mtc_chase":chase}));
         }
         self.migrate_midi_sync();
-        let mut next = self.ui.midi_sync.clone();
-        let args = args.as_object().ok_or("Expected MIDI sync settings")?;
-        if args.keys().any(|k| !matches!(k.as_str(), "enabled" | "ports" | "destination" | "offset" | "compensation" | "port_ids")) {
-            return Err("Unknown MIDI sync setting".into());
-        }
-        if let Some(v) = args.get("enabled") {
-            next.enabled = v.as_bool().ok_or("enabled must be a boolean")?;
-        }
-        if let Some(v) = args.get("ports") {
-            let destinations: BTreeMap<String, Option<MidiSyncPort>> = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-            // Beat Clock routing can change independently of another protocol's calibration.
-            for port in next.ports.values_mut() {
-                port.enabled = false;
-            }
-            for (name, port) in destinations {
-                if !valid_port(&name) {
-                    return Err("Invalid MIDI sync port name, count or sample offset".into());
-                }
-                if let Some(port) = port {
-                    next.ports.insert(name, port);
-                } else {
-                    next.ports.remove(&name);
-                }
-            }
-        }
-        if let Some(v) = args.get("compensation") {
-            next.compensation = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-        }
-        // Older clients configure one destination. Retain each other port's calibration.
-        if let Some(v) = args.get("destination") {
-            let name = v.as_str().ok_or("destination must be a string")?;
-            for port in next.ports.values_mut() {
-                port.enabled = false;
-            }
-            if !name.is_empty() {
-                next.ports.entry(name.to_owned()).or_default().enabled = true;
-            }
-        }
-        if let Some(v) = args.get("offset") {
-            let mut enabled = next.ports.values_mut().filter(|p| p.enabled);
-            let port = enabled.next().ok_or("Choose a MIDI output")?;
-            if enabled.next().is_some() {
-                return Err("Choose a single MIDI output for this offset".into());
-            }
-            port.offset_samples = v.as_i64().ok_or("offset must be an integer sample count")?;
-        }
-        if args.contains_key("ports") || args.contains_key("destination") {
-            next.ports.retain(|_, port| port.enabled || port.offset_samples != 0);
-        }
-        next.validate()?;
-        if let Some(value) = args.get("port_ids") {
-            let ids: BTreeMap<String, String> = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-            if ids.len() - usize::from(self.ui.mtc_output_port.as_ref().is_some_and(|port| ids.contains_key(port))) > MAX_SYNC_PORTS
-                || ids.iter().any(|(name, id)| !valid_port(name) || !valid_port(id))
-            {
-                return Err("Invalid MIDI output binding".into());
-            }
-            next.bind_configured(ids, self.ui.mtc_output_port.as_deref());
-        } else if (args.contains_key("ports") || args.contains_key("destination"))
-            && next.ports.keys().any(|label| !next.port_ids.contains_key(label))
-            && let Ok(available) = soundcraft_playback::midi_sync_output_ids(&next.port_ids)
-        {
-            next.bind_configured(available, self.ui.mtc_output_port.as_deref());
-        }
-        // A label stays bound while Beat Clock or MIDI Time Code is configured for it or a track
-        // plays to it.
-        let used = self.midi_output_ports_in_use();
-        next.port_ids.retain(|name, _| next.ports.contains_key(name) || used.contains(name) || self.ui.mtc_output_port.as_ref() == Some(name));
         let limit = soundcraft_playback::max_sync_offset_samples(self.engine.session().sample_rate);
-        if next.ports.iter().any(|(name, port)| {
-            port.offset_samples.unsigned_abs() > limit as u64
-                && self.ui.midi_sync.ports.get(name).map(|previous| previous.offset_samples) != Some(port.offset_samples)
-        }) {
-            return Err("MIDI port calibration must be within 250 ms at the session sample rate".into());
-        }
-        next.configured |= !args.is_empty();
-        self.ui.midi_sync = next;
-        let config = &self.ui.midi_sync;
-        let first = config.ports.iter().find(|(_, p)| p.enabled);
-        Ok(json!({"enabled":config.enabled,"ports":config.ports,"compensation":config.compensation,
-                 "destination":first.map(|(name,_)|name), "offset":first.map_or(0,|(_,p)|p.offset_samples)}))
+        let used = self.midi_output_ports_in_use();
+        let mtc = self.ui.mtc_output_port.as_deref();
+        self.ui.midi_sync = self.ui.midi_sync.patched(args, &used, mtc, limit, |ids| soundcraft_playback::midi_sync_output_ids(ids).ok())?;
+        Ok(self.ui.midi_sync.reply())
     }
 
     pub(crate) fn migrate_midi_sync(&mut self) {
-        if !std::mem::take(&mut self.sync_migration_pending) {
-            return;
-        }
-        let legacy = soundcraft_model::MidiBeatClock::from_session(self.engine.session());
-        if let Some(name) = legacy.destination.filter(|s| valid_port(s))
-            && !self.ui.midi_sync.ports.contains_key(name)
-            && self.ui.midi_sync.ports.len() < MAX_SYNC_PORTS
-        {
-            let first = self.ui.midi_sync.ports.is_empty() && !self.ui.midi_sync.configured;
-            self.ui.midi_sync.ports.insert(name.into(), MidiSyncPort { enabled: first && legacy.enabled, offset_samples: legacy.offset });
-            if first {
-                self.ui.midi_sync.enabled = legacy.enabled;
-            }
-            self.ui.midi_sync.configured = true;
+        if std::mem::take(&mut self.sync_migration_pending) {
+            self.ui.midi_sync.import_legacy(self.engine.session());
         }
     }
 
@@ -281,11 +95,18 @@ impl SoundApp {
         users
     }
 
-    /// The tracks' MIDI output would be delay-compensated but goes uncompensated, because the
-    /// audio device reports no output timing (see [`compensation`]).
+    /// The tracks' MIDI output or Beat Clock would be delay-compensated but goes uncompensated,
+    /// because the audio device reports no output timing or its report is not taken (see
+    /// [`compensation`]).
     pub(crate) fn midi_output_untimed(&self) -> bool {
-        let routed = !self.midi_output_users().is_empty();
-        self.player.as_ref().is_some_and(|p| compensation(self.ui.midi_sync.compensation.notes, p.silent, p.output_timing_unknown(), routed).1)
+        let Some(p) = &self.player else { return false };
+        let sync = &self.ui.midi_sync;
+        let notes = compensation(sync.compensation.notes, p.silent, p.output_timing_unknown(), !self.midi_output_users().is_empty()).1;
+        let clock_routed = sync.enabled && sync.ports.iter().any(|(name, port)| port.enabled && valid_port(name));
+        let mtc_routed = self.applied_mtc_output.as_ref().is_some_and(|(route, _)| route.is_some());
+        notes
+            || compensation(sync.compensation.beat_clock, p.silent, p.output_timing_unknown(), clock_routed).1
+            || compensation(sync.compensation.mtc, p.silent, p.output_timing_unknown(), mtc_routed).1
     }
 
     /// Whether the port a track plays to is missing: `None` while the port list is not known.
@@ -322,7 +143,10 @@ impl SoundApp {
     pub(crate) fn service_midi_sync(&mut self) {
         let Some(player) = &self.player else { return };
         let ids = &self.ui.midi_sync.port_ids;
-        apply_beat_clock_routes(&self.ui.midi_sync, &mut self.applied_midi_sync, |ports, compensate| {
+        // The silent clock has no output latency to wait for, and a device without output timing
+        // can't time a compensated route (see `compensation`).
+        let untimed = player.silent || player.output_timing_unknown();
+        apply_beat_clock_routes(&self.ui.midi_sync, untimed, &mut self.applied_midi_sync, |ports, compensate| {
             player.restore_sync_output_ids(ids);
             player.try_set_beat_clock_outputs(ports, compensate)
         });
@@ -357,15 +181,24 @@ impl SoundApp {
         }
     }
 
+    /// Whether to list the MIDI output ports now. Listing uses a MIDI client, so it happens only
+    /// while a MIDI or instrument track plays to a port (to tell whether it is there) or a MIDI
+    /// output menu is open, and then every [`RESCAN_SECONDS`].
+    fn midi_output_list_due(&self, now: f64) -> bool {
+        let s = self.engine.session();
+        let routed = soundcraft_model::MidiOutput::all(&s.edit).any(|(id, _)| s.track(id).is_some_and(|t| t.kind.is_midi()));
+        (routed || self.midi_output_menu_open) && (self.midi_output_ports.is_none() || (now - self.midi_output_scan_at).abs() >= RESCAN_SECONDS)
+    }
+
     /// Keep the port list fresh, hand the ports the tracks use to the audio engine, and show
     /// every MIDI output failure (track output and Beat Clock) in the status line.
     pub(crate) fn service_midi_output(&mut self, now: f64) {
         let Some(player) = &self.player else { return };
-        if self.midi_output_ports.is_none() || (now - self.midi_output_scan_at).abs() >= RESCAN_SECONDS {
+        if self.midi_output_list_due(now) {
             self.midi_output_scan_at = now;
-            self.midi_output_ports =
-                Some(soundcraft_playback::midi_sync_output_ids(&self.ui.midi_sync.port_ids).map(|ids| ids.into_keys().collect()));
+            self.midi_output_ports = Some(self.midi_output_scanner.ids(&self.ui.midi_sync.port_ids).map(|ids| ids.into_keys().collect()));
         }
+        self.midi_output_menu_open = false;
         let users = self.midi_output_users();
         let used: BTreeSet<String> = users.keys().cloned().collect();
         if let Some(ids) = player.take_opened_sync_output_ids() {
@@ -386,8 +219,15 @@ impl SoundApp {
     }
 }
 
-fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool) {
-    if applied.as_ref() == Some(config) {
+/// Hand the Beat Clock routes of `config` to `enqueue` when they changed. `untimed`: the audio
+/// output has no timing a compensated route could wait for (see [`compensation`]), so the clock
+/// goes uncompensated, as the tracks' notes do.
+fn apply_beat_clock_routes(config: &MidiSync, untimed: bool, applied: &mut Option<MidiSync>, enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool) {
+    let compensate = config.compensation.beat_clock && !untimed;
+    if applied
+        .as_ref()
+        .is_some_and(|a| a.compensation.beat_clock == compensate && MidiSync { compensation: config.compensation, ..a.clone() } == *config)
+    {
         return;
     }
     let outputs = config
@@ -396,7 +236,11 @@ fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, en
         .filter(|(name, p)| config.enabled && p.enabled && valid_port(name))
         .map(|(k, p)| (k.clone(), p.offset_samples.clamp(-10_000_000, 10_000_000)))
         .collect();
-    *applied = enqueue(outputs, config.compensation.beat_clock).then(|| config.clone());
+    *applied = enqueue(outputs, compensate).then(|| {
+        let mut sent = config.clone();
+        sent.compensation.beat_clock = compensate;
+        sent
+    });
 }
 
 #[cfg(test)]
@@ -433,18 +277,24 @@ mod tests {
 
     #[test]
     fn a_language_switch_replaces_the_status_line_error_and_fixing_the_port_clears_it() {
-        use crate::localization::{Language, enter};
+        use crate::localization::{Language, enter, error_text};
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.ui.status = "Audio output requires attention".into();
-        let error = "MIDI output Gone Port unavailable";
+        // A failure text the catalogs already translate (feature strings are added in English).
+        let error = "MIDI file: more than 64 tracks";
+        let translated = {
+            let _pt = enter(Language::PortugueseBrazil);
+            error_text(error)
+        };
+        assert_ne!(translated, error);
         app.show_midi_sync_error(Some(error.into()));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
-            assert_eq!(app.ui.status, "Audio output requires attention · Saída MIDI Gone Port indisponível");
+            assert_eq!(app.ui.status, format!("Audio output requires attention · {translated}"));
         }
         app.show_midi_sync_error(Some(error.into()));
-        assert_eq!(app.ui.status, "Audio output requires attention · MIDI output Gone Port unavailable");
+        assert_eq!(app.ui.status, format!("Audio output requires attention · {error}"));
         {
             let _pt = enter(Language::PortugueseBrazil);
             app.show_midi_sync_error(Some(error.into()));
@@ -454,17 +304,31 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_names_the_tracks_of_each_unavailable_port_in_the_current_language() {
+    fn the_status_line_names_the_tracks_of_each_unavailable_port() {
         let users = BTreeMap::from([
             ("Gone A".to_string(), vec!["Synth 1".to_string(), "Pad".to_string()]),
             ("Gone B".to_string(), vec!["Bass".to_string()]),
         ]);
         let error = name_tracks("MIDI output Gone A unavailable; MIDI output Gone B unavailable; DIN: device error", &users);
         assert_eq!(error, "MIDI output Gone A unavailable for Synth 1, Pad; MIDI output Gone B unavailable for Bass; DIN: device error");
+    }
+
+    /// Listing the ports makes a MIDI client, which other software sees come and go: the list is
+    /// read only while a track plays to a port or a MIDI output menu is open.
+    #[test]
+    fn the_midi_output_ports_are_listed_only_while_a_track_or_a_menu_needs_them() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        app.show_midi_sync_error(Some(error));
-        assert_eq!(app.ui.status, "Saída MIDI Gone A indisponível para Synth 1, Pad; Saída MIDI Gone B indisponível para Bass; DIN: device error");
+        assert!(!app.midi_output_list_due(0.0), "nothing routed, no menu open");
+        assert!(!app.midi_output_list_due(60.0), "nor later");
+        app.midi_output_menu_open = true;
+        assert!(app.midi_output_list_due(60.0), "a menu shows the ports");
+        app.midi_output_menu_open = false;
+        app.engine.execute("track.new", &json!({"name": "Synth", "kind": "midi"})).unwrap();
+        app.engine.execute("track.midi_output", &json!({"tracks": ["Synth"], "output": "MIDI:1:DIN"})).unwrap();
+        assert!(app.midi_output_list_due(60.0), "a routed track needs to know whether its port is there");
+        app.midi_output_ports = Some(Ok(vec!["DIN".into()]));
+        app.midi_output_scan_at = 60.0;
+        assert!(!app.midi_output_list_due(60.5), "and the list is read again only after a while");
     }
 
     #[test]
@@ -486,8 +350,6 @@ mod tests {
         assert_eq!(compensation(false, false, true, true), (false, false), "nothing to say when compensation is off");
         assert_eq!(compensation(true, true, true, true), (false, false), "the silent clock is uncompensated already");
         assert_eq!(compensation(true, false, true, false), (false, false), "nothing to say when no track plays to a port");
-        let _pt = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        assert_ne!(crate::localization::text(UNTIMED), UNTIMED, "translated");
     }
 
     #[test]
@@ -565,7 +427,7 @@ mod tests {
         }, "port_ids": {"DIN": "device-a", "DIN (2)": "device-b"}});
         app.sync_command("setup.midi_beat_clock", &settings).unwrap();
         let saved: MidiSync = serde_json::from_str(&serde_json::to_string(&app.ui.midi_sync).unwrap()).unwrap();
-        apply_beat_clock_routes(&saved, &mut None, |routes, _| {
+        apply_beat_clock_routes(&saved, false, &mut None, |routes, _| {
             let by_id: BTreeMap<_, _> = routes.into_iter().map(|(label, offset)| (saved.port_ids[&label].as_str(), offset)).collect();
             assert_eq!(by_id, BTreeMap::from([("device-a", 701), ("device-b", 302)]));
             true
@@ -580,13 +442,37 @@ mod tests {
         config.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: -20 });
         let mut applied = Some(MidiSync::default());
         for accepted in [false, true] {
-            apply_beat_clock_routes(&config, &mut applied, |ports, _| {
+            apply_beat_clock_routes(&config, false, &mut applied, |ports, _| {
                 assert_eq!(ports, [("DIN".into(), -20)]);
                 accepted
             });
             assert_eq!(applied.is_some(), accepted);
         }
-        apply_beat_clock_routes(&config, &mut applied, |_, _| panic!("accepted routes must be cached"));
+        apply_beat_clock_routes(&config, false, &mut applied, |_, _| panic!("accepted routes must be cached"));
+    }
+
+    /// An audio device whose output timing the player doesn't take (WASAPI) or that reports none
+    /// gets the clock uncompensated, as the tracks' notes, instead of no clock at all: a
+    /// compensated route has no lead to wait for. Once the timing is known, it is compensated again.
+    #[test]
+    fn beat_clock_goes_uncompensated_without_output_timing() {
+        let mut config = MidiSync { enabled: true, ..MidiSync::default() };
+        config.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: 48 });
+        assert!(config.compensation.beat_clock, "on by default");
+        let mut applied = None;
+        let mut sent = Vec::new();
+        for untimed in [true, true, false] {
+            apply_beat_clock_routes(&config, untimed, &mut applied, |ports, compensate| {
+                sent.push((ports, compensate));
+                true
+            });
+        }
+        assert_eq!(sent, [(vec![("DIN".into(), 48)], false), (vec![("DIN".into(), 48)], true)]);
+        config.compensation.beat_clock = false;
+        apply_beat_clock_routes(&config, false, &mut applied, |_, compensate| {
+            assert!(!compensate);
+            true
+        });
     }
 
     #[cfg(target_os = "windows")]

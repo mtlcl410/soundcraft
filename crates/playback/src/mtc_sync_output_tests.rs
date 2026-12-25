@@ -298,7 +298,14 @@ fn generator_and_slave_agree_on_heard_time_after_acquisition() {
     port.link = Some(Cable { input: input.clone(), epoch: now });
     let master = View::default();
     let slave = View::default();
-    let shared = Arc::new(Shared { position: 0.into(), playing: false.into(), speed: 1000.into(), meters: Default::default() });
+    let shared = Arc::new(Shared {
+        position: 0.into(),
+        playing: false.into(),
+        speed: 1000.into(),
+        meters: Default::default(),
+        output_latency: Default::default(),
+        audition: Default::default(),
+    });
     let (tx, rx) = channel();
     let mut audio = AudioState::new(rx, shared, session.clone(), 48_000., channel().0);
     tx.send(Cmd::Midi(input.clone())).unwrap();
