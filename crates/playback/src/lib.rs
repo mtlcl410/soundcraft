@@ -95,7 +95,6 @@ mod load;
 pub mod midi;
 pub mod mtc;
 pub mod mtc_input;
-mod mtc_preroll;
 pub mod record;
 pub mod sync_input;
 

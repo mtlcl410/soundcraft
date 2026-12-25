@@ -84,9 +84,16 @@ impl Position {
     pub fn frame_samples(self, sr: SampleRate) -> Samples {
         self.rate.samples_at_frame(1, sr)
     }
-    /// A positive external offset advances the local transport against incoming code.
+    /// A positive external offset advances the local transport against incoming code. The code
+    /// is read on the day nearest the session start (within half a day either way): wire hours
+    /// wrap at midnight, so 23:59:50 is ten seconds before a session that starts at midnight, and
+    /// 01:00 is two hours into one that starts at 23:00.
     pub fn session_sample(self, session_rate: FrameRate, sr: SampleRate, start: Samples, external_offset_samples: i64) -> Samples {
-        self.in_session_rate(session_rate).samples(sr).saturating_sub(start).saturating_add(external_offset_samples)
+        let code = self.in_session_rate(session_rate);
+        let day = Self { quarter: code.quarters_per_day(), ..code }.samples(sr).max(1);
+        let from_start = code.samples(sr).saturating_sub(start);
+        let nearest = (from_start.saturating_add(day / 2)).rem_euclid(day) - day / 2;
+        nearest.saturating_add(external_offset_samples)
     }
 }
 
@@ -615,6 +622,23 @@ mod tests {
         let sr = SampleRate::default();
         let p = Position::decode(0x60, 0, 0, 2).unwrap();
         assert_eq!(p.session_sample(rate, sr, rate.samples_at_frame(2, sr), 0), 0);
+    }
+
+    /// A located code is read on the day nearest the session start: a pre-roll from just before
+    /// midnight is before a session that starts at midnight, and code past midnight is in a session
+    /// that starts before it.
+    #[test]
+    fn a_locate_across_midnight_is_read_on_the_session_start_day() {
+        let (rate, sr) = (FrameRate::Fps30, SampleRate::default());
+        let at = |h: i64| Timecode { negative: false, hours: h, minutes: 0, seconds: 0, frames: 0 }.to_samples(rate, sr);
+        // 23:59:50:00 (wire hours 0x60 | 23, the 30 fps code) against a session at 00:00:00:00.
+        let pre_roll = Position::decode(0x60 | 23, 59, 50, 0).unwrap();
+        assert_eq!(pre_roll.session_sample(rate, sr, 0, 0), -sr.samples(10.0), "ten seconds before the start, not almost a day in");
+        // 01:00:00:00 against a session at 23:00:00:00: two hours in.
+        let past = Position::decode(0x60 | 1, 0, 0, 0).unwrap();
+        assert_eq!(past.session_sample(rate, sr, at(23), 0), at(2));
+        // Within the day nothing changes.
+        assert_eq!(past.session_sample(rate, sr, 0, 0), at(1));
     }
 
     #[test]

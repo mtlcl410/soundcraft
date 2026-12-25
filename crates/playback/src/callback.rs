@@ -834,14 +834,22 @@ impl AudioState {
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let delay: Option<f64> = None;
         let live = position.saturating_add(sr.samples(now.saturating_sub(stamp) as f64 / 1e6));
-        let presentation = delay.map(|seconds| live.saturating_add(sr.samples(seconds)));
+        // The code is heard when the audio leaves the device: after its lead, and after the mixer's
+        // plug-in delay. A start from stop has mixed nothing yet, so it asks the mixer ahead.
+        let starting = !self.chasing || !self.playing;
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        let mixer = if starting { self.mix.planned_latency(&self.session) } else { self.system_delay() } as i64;
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        let mixer = 0;
+        let presentation = delay.map(|seconds| live.saturating_add(sr.samples(seconds)).saturating_add(mixer));
         let source_seek = seek_generation != self.chase_seek_generation;
-        if !self.chasing || !self.playing {
-            // A corroborated stopped locate protects its first attack for one start.
-            // Without a presentation estimate an unanchored start can still follow the incoming transport.
-            let anchor = anchor.map(|p| p.session_sample(rate, sr, start, offset)).filter(|at| *at >= 0);
-            let anchor = anchor
-                .filter(|&at| self.playing || presentation.is_none_or(|target| !crate::mtc_preroll::silent_pcm_prefix(&self.session, at, target)));
+        if starting {
+            // With the device's timing the start is where the code is heard (`presentation`): a
+            // start at the located place would be late by the time the code took to lock, and the
+            // drift check would jump a second later. Without it, a corroborated stopped locate
+            // protects its first attack for one start, and an unanchored start follows the
+            // incoming transport.
+            let anchor = anchor.map(|p| p.session_sample(rate, sr, start, offset)).filter(|at| *at >= 0 && presentation.is_none());
             if anchor.is_some() && !self.playing {
                 // Present the stopped locate one render block after lock. The callback that
                 // consumes the lock may already be partway through that interval. Render the

@@ -240,7 +240,7 @@ fn locked_device_tracks_and_stops_during_a_ui_stall() {
     commands.send(Cmd::Midi(feed.clone())).unwrap();
     let now = Instant::now();
     let lead = Duration::from_millis(25);
-    // Two groups establish lock. The first audio block starts exactly at the locate.
+    // Two groups establish lock. With the device's timing the chase starts where the code is heard.
     feed.set_clock(0);
     feed.receive(0, &locate(150, FrameRate::Fps30));
     let mut piece = 0;
@@ -283,17 +283,19 @@ fn locked_device_tracks_and_stops_during_a_ui_stall() {
         }
     }
     assert!(phase.unwrap().unsigned_abs() <= 480, "17 s phase: {phase:?} samples");
-    assert_eq!(attacks.len(), 2, "unexpected rendered attacks: {attacks:?}");
-    assert!((attacks[0] - started.unwrap()).abs() < 50_000);
-    let interval = attacks[1] - attacks[0];
-    assert!((interval - 500_000).abs() < 15_000, "interval {interval} us");
-    assert_eq!(feed.mtc_diagnostics().hard_relocates, 1, "the protected anchor caused exactly one relaunch after sustained drift");
+    // The onset at the locate (240 000) is passed while the code locks. The one at 264 000 is
+    // heard on its code: frame 152 (243 200) is heard at 0, so it is rendered one lead before 433 ms.
+    assert_eq!(attacks.len(), 1, "unexpected rendered attacks: {attacks:?}");
+    let on_code = (264_000 - 243_200) * 1_000_000 / 48_000 - 25_000;
+    assert!((attacks[0] - on_code).abs() <= 50, "attack at {} us, on its code at {on_code} us", attacks[0]);
+    assert!(started.is_some());
+    assert_eq!(feed.mtc_diagnostics().hard_relocates, 0, "a start on the code needs no relocation");
     assert_eq!(shared.speed.load(Ordering::Relaxed), 1000);
     feed.set_clock(12_301_000);
     audio.fill(&mut buffer, 2);
     assert!(!shared.playing.load(Ordering::Relaxed));
     assert_eq!(shared.speed.load(Ordering::Relaxed), 1000);
-    println!("MTC callback-only phase={} samples, first-to-second interval={} us", phase.unwrap(), interval);
+    println!("MTC callback-only phase={} samples", phase.unwrap());
 }
 
 #[test]
@@ -594,6 +596,50 @@ fn first_integer_sample_of_an_even_fractional_frame_emits_its_quarter_group() {
 }
 
 #[cfg(test)]
-mod anchored_start;
-#[cfg(test)]
-mod silent_preroll;
+mod located_start;
+
+/// Chases 30 fps code for 3 s over a click every half second. Returns how many samples after its
+/// place in the code the first and the last click are heard.
+fn clicks_late_by(insert: &str, locate_first: bool) -> (i64, i64) {
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    let rate = FrameRate::Fps30;
+    let mut s = session(rate);
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let wave = (0..240_000).map(|i| if i % 24_000 == 0 { 0.9 } else { 0. }).collect();
+    s.pool.insert(SourceId(1), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48000, channels: vec![wave] })));
+    let clip = Clip::audio(s.new_clip_id(), "clicks", SourceId(1), 0, 0, 240_000);
+    let track = s.track_mut(t).unwrap();
+    track.playlist_mut().unwrap().clips.push(clip);
+    track.mixer.inserts[0] = Some(Insert::new(insert));
+    let (mut audio, tx, _) = callback(s, 48000.);
+    let feed = Arc::new(crate::midi::MidiFeed::default());
+    feed.set_mtc_source(Some(0));
+    tx.send(Cmd::Midi(feed.clone())).unwrap();
+    if locate_first {
+        feed.set_clock(0);
+        feed.receive(0, &locate(0, rate));
+    }
+    // Frame 0 of the code is at 100 ms; the device plays a buffer 15 ms after its callback.
+    let (base, mut piece, mut late) = (Instant::now(), 0, vec![]);
+    for now in (0..3_000_000).step_by(5_000) {
+        while 100_000 + piece * 1_000_000 / 120 <= now {
+            feed.set_clock(100_000 + piece * 1_000_000 / 120);
+            feed.receive(0, &quarters(2 * (piece / 8), rate)[piece as usize % 8]);
+            piece += 1;
+        }
+        feed.set_clock(now);
+        audio.device_timing = Some(DeviceTiming::new(base + Duration::from_micros(now as u64), Some(Duration::from_millis(15)), 0));
+        let mut pcm = [0.; 480];
+        audio.fill(&mut pcm, 2);
+        if let Some(i) = pcm.as_chunks::<2>().0.iter().position(|p| p[0].abs() > 0.1) {
+            late.push(((now - 85_000) * 48 / 1000 + i as i64 + 12_000).rem_euclid(24_000) - 12_000);
+        }
+    }
+    (late[0], late[late.len() - 1])
+}
+
+#[test]
+fn chased_audio_is_heard_on_its_code() {
+    let cases = [("gain", false), ("gain", true), ("pitch_shifter", false)];
+    assert_eq!(cases.map(|(insert, located)| clicks_late_by(insert, located)), [(0, 0); 3]);
+}

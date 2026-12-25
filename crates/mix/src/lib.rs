@@ -744,6 +744,22 @@ impl MixEngine {
     /// Re-syncs plugin instances and the routing order when the session's structure changed
     /// since the last sync (or instances were adopted). `render` calls it; a realtime host may
     /// also call it right after swapping sessions so slots are filled before playback starts.
+    /// The mixer's delay ([`MixEngine::latency`]) as the plugin instances give it now, for `s`,
+    /// before a block was mixed with them: what a start from stop needs to know ahead. 0 when the
+    /// session does not compensate delay.
+    pub fn planned_latency(&mut self, s: &Session) -> usize {
+        if !s.edit.delay_compensation {
+            return 0;
+        }
+        self.ensure_synced(s);
+        let of = |t: &Track| self.strips.get(&t.id).map_or(0, |st| strip::insert_latency(t, st));
+        let live = s.tracks.iter().filter(|t| !t.inactive);
+        let tracks = live.clone().filter(|t| !is_aux(t) && t.kind != TrackKind::Master).map(of).max().unwrap_or(0);
+        let aux = live.clone().filter(|t| is_aux(t)).map(of).max().unwrap_or(0);
+        let master: usize = live.filter(|t| t.kind == TrackKind::Master).map(of).sum();
+        tracks + aux + master
+    }
+
     pub fn ensure_synced(&mut self, s: &Session) {
         let key = structure_key(s);
         if key != self.synced {

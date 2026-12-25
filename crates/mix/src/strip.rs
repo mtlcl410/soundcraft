@@ -994,6 +994,22 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 
 /// Record insert latency without processing audio, so this block can compensate for it. `age` is how
 /// late the sound is that the inserts will get.
+/// The latency the active inserts of `t` give on `strip` now, as [`note_insert_latency`] notes
+/// it, without applying their parameters.
+pub(crate) fn insert_latency(t: &Track, strip: &Strip) -> usize {
+    let mut latency = 0usize;
+    for (ins, slot) in t.mixer.inserts.iter().zip(&strip.plugins) {
+        if let (Some(ins), Some(slot)) = (ins, slot)
+            && ins.active
+            && !ins.bypass
+            && !slot.failed
+        {
+            latency = latency.saturating_add(slot.plugin.latency());
+        }
+    }
+    latency.min(MAX_LATENCY)
+}
+
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, blk: Block, age: SignalAge) {
     let mut latency = 0usize;
     for (i, ins) in t.mixer.inserts.iter().enumerate() {

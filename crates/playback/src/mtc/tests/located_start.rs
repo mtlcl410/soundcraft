@@ -46,14 +46,15 @@ fn replay(rate: FrameRate, locate_frame: i64, at: usize, score: usize, events: &
             loud = high;
         }
     }
-    assert_eq!(hits.len(), 3, "unexpected attacks at locate {at}: {hits:?}");
-    assert_eq!(hits[2].1 - hits[0].1, 24000, "anchor and half-second interval");
-    assert_eq!(hits[1].1 - hits[0].1, (score - at) as i64);
     hits
 }
 
+/// After a stopped locate the chase starts where the code is heard: every marker is heard on its
+/// code (the device plays 15 166 us after its callback), at any buffer size and phase, and the
+/// one before the locate is not heard. The downbeat at the locate itself is passed while the code
+/// locks.
 #[test]
-fn anchored_start_preserves_attack_phase_across_device_buffers() {
+fn a_located_start_plays_each_marker_on_its_code_across_device_buffers() {
     let rate = FrameRate::Fps30;
     let events: Vec<_> = (0..120usize)
         .map(|piece| {
@@ -61,22 +62,20 @@ fn anchored_start_preserves_attack_phase_across_device_buffers() {
             (stamp, quarters(60 + 2 * (piece / 8) as i64, rate)[piece % 8][1])
         })
         .collect();
-    let mut all = Vec::new();
+    // Frame 60 (sample 96 000) of the code starts at 100 ms.
+    let heard = |sample: i64| 100_000 + (sample - 96_000) * 1_000_000 / 48_000;
     for buffer in [128, 256, 512, 2048] {
-        let first: Vec<_> = (0..buffer)
-            .step_by(buffer / 8)
-            .map(|phase| {
-                let times: Vec<_> = (phase..48_000).step_by(buffer).map(|sample| sample as i64 * 1_000_000 / 48_000).collect();
-                replay(rate, 60, 96_000, 108_000, &events, &times, buffer)[0].0
-            })
-            .collect();
-        let spread = first.iter().max().unwrap() - first.iter().min().unwrap();
-        eprintln!("buffer={buffer} first={first:?} spread={spread} us");
-        assert!(spread <= 21, "buffer {buffer}: first attacks {first:?}");
-        // The stopped locate is presented one device buffer after lock (`follow_mtc`): less that
-        // buffer, every size starts the attack at the same moment.
-        all.extend(first.iter().map(|us| us - buffer as i64 * 1_000_000 / 48_000));
+        for phase in (0..buffer).step_by(buffer / 8) {
+            let times: Vec<_> = (phase..48_000).step_by(buffer).map(|sample| sample as i64 * 1_000_000 / 48_000).collect();
+            let hits = replay(rate, 60, 96_000, 108_000, &events, &times, buffer);
+            let late: Vec<_> = [108_000, 120_000]
+                .map(|marker| hits.iter().map(|&(us, _)| us + 15_166 - heard(marker)).min_by_key(|d| d.abs()).unwrap_or(i64::MAX))
+                .into();
+            assert!(late.iter().all(|d| d.abs() <= 21), "buffer {buffer} phase {phase}: markers late by {late:?} us ({hits:?})");
+            assert!(
+                hits.iter().all(|&(us, _)| us + 15_166 > heard(96_000) - 1_000),
+                "buffer {buffer}: a marker before the locate was heard: {hits:?}"
+            );
+        }
     }
-    let spread = all.iter().max().unwrap() - all.iter().min().unwrap();
-    assert!(spread <= 21, "first attacks less one device buffer, across sizes: {all:?}");
 }

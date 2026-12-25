@@ -341,7 +341,7 @@ fn generator_and_slave_agree_on_heard_time_after_acquisition() {
         }
     }
     assert_eq!(input.mtc_diagnostics().locks, 1);
-    assert_eq!(input.mtc_diagnostics().hard_relocates, 1);
+    assert_eq!(input.mtc_diagnostics().hard_relocates, 0, "the slave starts where the code is heard: no relocation");
     assert!(worst <= 48., "master/slave heard position varies by {worst} samples at 48 kHz");
 }
 #[test]
