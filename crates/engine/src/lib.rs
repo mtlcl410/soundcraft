@@ -156,6 +156,40 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// The folders a request queued for the host may write in, taken when its command ran
+/// ([`file_access::current`]): `None` without roots in force, as for the person at the keyboard.
+/// Two are equal when they hold the same roots.
+#[derive(Debug, Clone, Default)]
+pub struct WriteAuthority(pub Option<std::sync::Arc<file_access::AutomationRoots>>);
+
+impl WriteAuthority {
+    /// The roots in force on this thread now.
+    pub fn current() -> WriteAuthority {
+        WriteAuthority(file_access::current())
+    }
+
+    /// `Err` with the reason when `path` may not be written (or deleted) under this authority.
+    pub fn check(&self, path: &std::path::Path) -> std::result::Result<(), String> {
+        self.0.as_ref().map_or(Ok(()), |roots| roots.check(path, file_access::Access::Write))
+    }
+}
+
+impl PartialEq for WriteAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl serde::Serialize for WriteAuthority {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_some(&self.0.as_ref().map(|roots| roots.describe()))
+    }
+}
+
 /// Requests for the transport/audio engine, drained by the host app each frame.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum TransportRequest {
@@ -168,8 +202,9 @@ pub enum TransportRequest {
     TogglePlay,
     Record,
     /// Cmd+. (Ctrl+. off macOS): while recording, stop and discard the take (in Loop Record every
-    /// pass of it), leaving no clip, file or undo step; otherwise Stop.
-    CancelTake,
+    /// pass of it), leaving no clip, file or undo step; while only playing, Stop. It carries the
+    /// folders its command ran under: an agent may discard only a take whose files it may write.
+    CancelTake(WriteAuthority),
     /// Record, into this edit selection: the one the Record had when it was asked. A command
     /// after it (Return to Zero) moved the selection before the host started the pass.
     RecordInto(soundcraft_time::Range),

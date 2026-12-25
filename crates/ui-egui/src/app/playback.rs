@@ -521,7 +521,11 @@ impl SoundApp {
     /// the disk, no clip or playlist is added and nothing reaches the undo history; in Loop Record
     /// every pass of it goes. Destructive Record does not allow it. While only playing it is Stop;
     /// stopped, it changes nothing (Stop would move the insertion point to the playhead).
-    fn cancel_take(&mut self) {
+    ///
+    /// `authority`: the folders the command ran under. An agent may cancel only a take whose files
+    /// all lie in its write folders: otherwise it is refused as in Destructive Record, and the
+    /// take goes on.
+    fn cancel_take(&mut self, authority: &soundcraft_engine::WriteAuthority) {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
@@ -532,8 +536,14 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
             return;
         }
+        // The later parts of a long take go in the folder of its first file.
+        let refused = self.take_plan.iter().flat_map(|p| &p.takes).find_map(|t| authority.check(&t.path).err());
+        if let Some(why) = refused {
+            self.ui.say(crate::localized_format!("Cannot cancel the take: the agent may not delete its files ({why})", why = why));
+            return;
+        }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
-        let kept = self.discard_recording();
+        let kept = self.discard_recording(authority);
         self.stop_play();
         self.ui.status = if looped {
             crate::localization::text("Loop record cancelled: every take of the pass was discarded")
@@ -549,8 +559,9 @@ impl SoundApp {
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
     /// [`Self::finish_recording`], then the take's files are deleted and its MIDI dropped. Returns
-    /// the files that could not be deleted, if any.
-    fn discard_recording(&mut self) -> Option<String> {
+    /// the files that could not be deleted, if any. They are deleted under `authority` (the folders
+    /// the request ran under).
+    fn discard_recording(&mut self, authority: &soundcraft_engine::WriteAuthority) -> Option<String> {
         let midi_pass = self.end_capture();
         self.engine.transport.recording = false;
         // A selection made during the pass stays, as after Stop.
@@ -568,7 +579,7 @@ impl SoundApp {
         self.discard_midi_take();
         // A file a source names (a finished part of a long take linked into the session while
         // the take went on) stays, as after Stop.
-        let left = soundcraft_engine::io::delete_takes(&self.engine, &files);
+        let left = soundcraft_engine::file_access::confine(authority.0.as_ref(), || soundcraft_engine::io::delete_takes(&self.engine, &files));
         (!left.is_empty()).then(|| crate::localized_format!("could not delete {files}", files = left.join("; ")))
     }
 
@@ -1356,7 +1367,7 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake => self.cancel_take(),
+                TransportRequest::CancelTake(authority) => self.cancel_take(&authority),
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -2658,6 +2669,28 @@ mod tests {
         assert!(!app.engine.transport.recording);
         assert!(take.exists(), "a clip plays this file");
         assert!(!app.ui.status.contains("could not delete"), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// An agent may cancel only a take whose files it may write: one confined to another folder is
+    /// refused, the take goes on and its file stays; one whose write folder holds the take cancels it.
+    #[test]
+    fn an_agent_cancels_only_a_take_in_its_write_folder() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let take = take_file("cancel-agent", 48_000);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        let outside = AutomationRoots::new(&[], &[elsewhere.path()]).unwrap();
+        confine(outside.as_ref(), || app.run("transport.cancel_take", json!({}))).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "the take goes on");
+        assert!(take.exists());
+        assert!(app.ui.status.contains("Cannot cancel the take"), "{}", app.ui.status);
+        let inside = AutomationRoots::new(&[], &[take.parent().unwrap()]).unwrap();
+        confine(inside.as_ref(), || app.run("transport.cancel_take", json!({}))).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(!app.engine.transport.recording);
+        assert!(!take.exists(), "{}", app.ui.status);
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 

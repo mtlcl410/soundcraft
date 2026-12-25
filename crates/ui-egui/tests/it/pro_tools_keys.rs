@@ -412,7 +412,7 @@ fn cmd_period_cancels_the_take_and_does_not_nudge() {
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
         app.engine.transport_requests.clear();
         press(&ctx, &mut app, Key::Period, cmd);
-        assert_eq!(app.engine.transport_requests, [TransportRequest::CancelTake], "{os:?}");
+        assert_eq!(app.engine.transport_requests, [TransportRequest::CancelTake(Default::default())], "{os:?}");
         assert_eq!(start(&app), 48_000, "{os:?}: the chord nudged the selection");
     }
 }
