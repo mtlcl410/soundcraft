@@ -336,6 +336,13 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.held = 0;
     }
+    /// After a zero delay: forget what went through when it was a live input `heard` at once (a
+    /// monitored input skips the wait), or it would play a second time once the line waits again.
+    pub(crate) fn forget_if_heard(&mut self, heard: bool) {
+        if heard {
+            self.clear();
+        }
+    }
 }
 
 impl Strip {

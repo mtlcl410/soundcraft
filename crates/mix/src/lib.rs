@@ -154,7 +154,7 @@ pub fn main_channels(s: &Session) -> usize {
 
 /// The device channel the main mix starts on in a stream of `channels`: its path's first channel,
 /// or channel 0 when the main mix does not fit the device from there. Playback places the main
-/// mix by this, and delay compensation finds the paths that share its channels by it.
+/// mix by this.
 pub fn main_first_channel(s: &Session, channels: usize) -> usize {
     let first = s.outputs.first().map_or(0, |path| usize::from(path.first_channel));
     if first + main_channels(s) <= channels { first } else { 0 }
@@ -235,16 +235,6 @@ pub struct MixEngine {
     /// Busses an aux returns onto, and the latency of the slowest aux return: audio written onto
     /// such a bus waits for it, so a bounce of the bus drops it as well.
     aux_fed: Vec<BusId>,
-    /// Named output paths (indices into `Session::outputs`) that share a physical channel with
-    /// the main mix's path or with a path an aux returns onto, directly or through other such
-    /// paths: tracks routed to one wait for the aux returns as the main mix does.
-    aux_fed_outputs: Vec<usize>,
-    /// Named output paths other than the main mix's that share a physical channel with it,
-    /// directly or through other paths: what is routed to one waits for the master faders' inserts
-    /// as well, as the main mix does.
-    main_outputs: Vec<usize>,
-    /// Scratch space for the two closures above.
-    overlaps: Overlaps,
     /// Latency of the master faders' inserts.
     master_latency: usize,
     aux_latency: usize,
@@ -341,9 +331,6 @@ impl MixEngine {
             latency: 0,
             track_latency: 0,
             aux_fed: Vec::new(),
-            aux_fed_outputs: Vec::new(),
-            main_outputs: Vec::new(),
-            overlaps: Overlaps::default(),
             master_latency: 0,
             aux_latency: 0,
             input: Vec::new(),
@@ -1018,33 +1005,14 @@ impl MixEngine {
         self.aux_latency = lmax_a;
         self.master_latency = lmax_m;
         self.aux_fed.clear();
-        self.aux_fed_outputs.clear();
-        self.main_outputs.clear();
         if pdc {
-            // The first path is the main mix's, where playback puts it.
-            let main_first = main_first_channel(s, self.device_channels);
-            if !s.outputs.is_empty() {
-                self.main_outputs.push(0);
-                close_overlaps(s, main_first, self.device_channels, &mut self.main_outputs, &mut self.overlaps);
-                self.main_outputs.retain(|&i| i != 0);
-                self.aux_fed_outputs.push(0);
-            }
             for t in s.tracks.iter().filter(|t| is_aux(t) && is_live(t)) {
-                match &t.mixer.output {
-                    Route::Bus(b) if !self.aux_fed.contains(b) => self.aux_fed.push(*b),
-                    Route::Hardware(name) => {
-                        if let Some(path) = output_index(s, name)
-                            && !self.aux_fed_outputs.contains(&path)
-                        {
-                            self.aux_fed_outputs.push(path);
-                        }
-                    }
-                    _ => {}
+                if let Route::Bus(b) = &t.mixer.output
+                    && !self.aux_fed.contains(b)
+                {
+                    self.aux_fed.push(*b);
                 }
             }
-            // Paths that share a physical channel sum there, so a path overlapping a waiting one
-            // waits as well.
-            close_overlaps(s, main_first, self.device_channels, &mut self.aux_fed_outputs, &mut self.overlaps);
         }
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
@@ -1060,7 +1028,7 @@ impl MixEngine {
                 // Nothing goes in: what it holds is no longer the audio just before.
                 st.align_pre.clear();
             }
-            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+            st.out_extra.set(self.route_wait(s, t, st.listening, &t.mixer.output), ch);
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
@@ -1095,7 +1063,7 @@ impl MixEngine {
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
+            st.out_extra.set(self.route_wait(s, t, st.listening, &t.mixer.output), ch);
             self.route_strip(s, t, &mut st, blk);
             self.strips.insert(t.id, st);
         }
@@ -1201,24 +1169,20 @@ impl MixEngine {
     }
 
     /// The extra delay that track `t`'s output or send to `route` waits, on top of the alignment of
-    /// its strip, so it lines up with what else reaches the same channels: the slowest aux return
-    /// on the main mix, on a bus an aux returns onto and on a path that shares channels with either
-    /// (an aux is aligned with the other auxes already), and the master faders' inserts on a path
-    /// that shares the main mix's channels.
-    fn route_wait(&self, s: &Session, t: &Track, route: &Route) -> usize {
-        let path = match route {
-            Route::Hardware(name) => output_index(s, name),
-            _ => None,
-        };
-        let aux_wait = !is_aux(t)
-            && match route {
-                Route::Main => true,
-                Route::Bus(b) => self.aux_fed.contains(b),
-                Route::Hardware(_) => path.is_some_and(|path| self.aux_fed_outputs.contains(&path)),
-                _ => false,
-            };
-        let master_wait = path.is_some_and(|path| self.main_outputs.contains(&path));
-        (if aux_wait { self.aux_latency } else { 0 }) + if master_wait { self.master_latency } else { 0 }
+    /// its strip, so it lines up with the main mix: the slowest aux return on the main mix and on a
+    /// bus an aux returns onto (an aux is aligned with the other auxes already). A named output
+    /// path is heard as the main mix is, wherever its channels are, so what reaches it waits for
+    /// the aux returns and the master faders' inserts too: a performer listening there hears the
+    /// session where a take lines up. Not a track that hears its live input (`listening`): the
+    /// input it monitors on a path is heard at once.
+    fn route_wait(&self, s: &Session, t: &Track, listening: bool, route: &Route) -> usize {
+        let aux_wait = if is_aux(t) { 0 } else { self.aux_latency };
+        match route {
+            Route::Main => aux_wait,
+            Route::Bus(b) if self.aux_fed.contains(b) => aux_wait,
+            Route::Hardware(name) if !listening && output_index(s, name).is_some() => aux_wait + self.master_latency,
+            _ => 0,
+        }
     }
 
     /// Send, meter and pan a processed strip into the busses, the main mix and the output paths.
@@ -1267,7 +1231,7 @@ impl MixEngine {
             // line is fed while the send is silent too, so it never plays out older audio. The
             // copy goes through `outbuf`, which the track output below refills.
             let wait = match &snd.target {
-                Route::Main | Route::Hardware(_) => self.route_wait(s, t, &snd.target),
+                Route::Main | Route::Hardware(_) => self.route_wait(s, t, strip.listening, &snd.target),
                 _ => 0,
             };
             let delayed = match strip.send_extra.get_mut(i) {
@@ -1280,6 +1244,7 @@ impl MixEngine {
                 }
                 Some(line) => {
                     line.follow(tap, frames);
+                    line.forget_if_heard(strip.listening);
                     false
                 }
                 None => false,
@@ -1369,6 +1334,7 @@ impl MixEngine {
             }
             Route::Main | Route::Bus(_) | Route::Hardware(_) => {
                 strip.out_extra.pass(&strip.buf, frames);
+                strip.out_extra.forget_if_heard(strip.listening);
                 &strip.buf
             }
             _ => {
@@ -1496,21 +1462,6 @@ fn fitted_channels(path: &soundcraft_model::OutputPath, channels: usize) -> Opti
     ((1..=MAX_CHANNELS).contains(&width) && first + width <= channels.min(MAX_HARDWARE_CHANNELS)).then_some(first..first + width)
 }
 
-/// Physical channels of output path `i` on a device of `channels` outputs; the main mix's (the
-/// first) starts at `main_first` ([`main_first_channel`]), as playback puts it. `None` for a path
-/// that does not fit the device ([`fitted_channels`]), as nothing is played on it.
-fn path_channels(s: &Session, i: usize, main_first: usize, channels: usize) -> Option<std::ops::Range<usize>> {
-    let path = s.outputs.get(i)?;
-    if i == 0 { Some(main_first..main_first + main_channels(s)) } else { fitted_channels(path, channels) }
-}
-
-/// Add to `paths` (indices into `Session::outputs`) every path that shares a physical channel
-/// with one of them on a device of `channels` outputs, directly or through a chain of such paths:
-/// they sum there. A path that does not fit the device plays nothing, so it links no others.
-fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut Vec<usize>, scratch: &mut Overlaps) {
-    scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
-}
-
 /// The lines of the sends that wait for the slowest path to the main mix or an output path: in realtime use the control
 /// thread made them ahead ([`PartsMaker`]), and takes back the ones no send needs any more.
 fn sync_send_lines(strip: &mut Strip, t: &Track, ch: usize, cx: &mut SlotCtx) {
@@ -1526,57 +1477,6 @@ fn sync_send_lines(strip: &mut Strip, t: &Track, ch: usize, cx: &mut SlotCtx) {
                 }
                 line.reserve(ch);
             }
-        }
-    }
-}
-
-/// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.
-#[derive(Default)]
-pub(crate) struct Overlaps {
-    /// Each path with a range, as (start, end, path), sorted by where it starts.
-    spans: Vec<(usize, usize, usize)>,
-    /// Per path: whether it is in `paths` already.
-    member: Vec<bool>,
-}
-
-impl Overlaps {
-    /// Add to `paths` every one of the `n` paths whose `range` overlaps one of them, directly or
-    /// through a chain of overlapping paths; a path without a range, or with an empty one, links
-    /// none. Paths that overlap that way are the runs of the ranges sorted by start in which each
-    /// starts before the run so far ends, so one sort and two sweeps find them.
-    pub(crate) fn close(&mut self, n: usize, range: impl Fn(usize) -> Option<std::ops::Range<usize>>, paths: &mut Vec<usize>) {
-        self.spans.clear();
-        // An empty range shares no channel, so it links none, as a path without a range.
-        self.spans.extend((0..n).filter_map(|i| range(i).filter(|r| !r.is_empty()).map(|r| (r.start, r.end, i))));
-        self.spans.sort_unstable();
-        self.member.clear();
-        self.member.resize(n, false);
-        for &i in paths.iter() {
-            if let Some(m) = self.member.get_mut(i) {
-                *m = true;
-            }
-        }
-        let mut run = 0;
-        while run < self.spans.len() {
-            // The run that starts here, and whether one of its paths is in `paths`.
-            let (mut end, mut joined, mut next) = (0, false, run);
-            while let Some(&(start, stop, i)) = self.spans.get(next) {
-                if next > run && start >= end {
-                    break;
-                }
-                end = end.max(stop);
-                joined |= self.member.get(i).copied().unwrap_or(false);
-                next += 1;
-            }
-            if joined {
-                for &(_, _, i) in self.spans.get(run..next).unwrap_or(&[]) {
-                    if let Some(m) = self.member.get_mut(i).filter(|m| !**m) {
-                        *m = true;
-                        paths.push(i);
-                    }
-                }
-            }
-            run = next;
         }
     }
 }
