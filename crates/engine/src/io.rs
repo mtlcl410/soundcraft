@@ -2876,6 +2876,16 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
+/// [`remove_file`], except that a file that isn't there is not an error. Any other failure, one
+/// that leaves the file where it may still be (a folder that can't be searched), is.
+pub(crate) fn remove_file_if_present(path: &Path) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done.map_err(|err| EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
 /// Removes the regular files in `dir` (not below it) whose names `is_named` accepts, each as [`remove_file`] does (inside
 /// the automation write root when there is one). What can't be listed or removed is left where it is.
 pub(crate) fn remove_files_named(dir: &Path, is_named: impl Fn(&str) -> bool) {
