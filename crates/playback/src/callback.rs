@@ -1412,8 +1412,17 @@ impl AudioState {
     /// whole frame by it): `next`, less the frames that wait and the rounds that only the render began.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn next_out(&self) -> f64 {
+        let waiting = self.pending_len as f64 - self.read;
+        if let Some(l) = self.looped
+            && self.next > l.end
+            && waiting <= 0.0
+        {
+            // Located past the loop end while looping: the render goes on at the loop start, so
+            // the next frame out is the loop's end, not a place past it that is never played.
+            return l.end as f64;
+        }
         let rounds = self.looped.map_or(0, |l| i64::from(self.rounds_ahead) * l.len());
-        whole((self.next + rounds) as f64 - (self.pending_len as f64 - self.read))
+        whole((self.next + rounds) as f64 - waiting)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

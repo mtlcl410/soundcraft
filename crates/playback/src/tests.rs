@@ -3344,6 +3344,68 @@ fn a_loop_plays_its_first_note_to_a_midi_output_once_a_round_at_another_device_r
     }
 }
 
+/// While a loop plays, a locate to a place past its end (a marker, say): the render goes on at the
+/// loop start, and the MIDI output plays from there too, with no note of the place past the end.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[test]
+fn a_locate_past_the_loop_end_sends_no_note_from_past_the_end() {
+    use crate::sync_clock::{DeviceTiming, Publisher, View};
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    use std::time::{Duration, Instant};
+    let round = 24_000;
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let n = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 48 };
+    // Ticks of 25 samples: a note at the loop start, three at the place located to (29 900) less a
+    // round, and three at that place itself, past the loop end.
+    let notes = vec![n(60, 0), n(70, 237), n(71, 240), n(72, 244), n(73, 1_197), n(74, 1_200), n(75, 1_204)];
+    let seq = soundcraft_midi::Sequence { notes, ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "DIN", channel: 0 }));
+    let (tx, rx) = channel();
+    let mut state = AudioState::new(rx, test_shared(), Arc::new(s.clone()), 48_000.0, channel().0);
+    let view = View::default();
+    tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::default())))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: Some(Range::new(0, round)) }).unwrap();
+    let start = Instant::now();
+    let (frames, callbacks, locate_at) = (256, 200, 40);
+    for k in 0..callbacks {
+        if k == locate_at {
+            tx.send(Cmd::Locate(29_900)).unwrap();
+        }
+        state.device_timing = Some(DeviceTiming::new(start, Some(Duration::ZERO), k * frames));
+        state.fill(&mut vec![0.0; 2 * frames], 2);
+    }
+    let timeline = view.lock().unwrap();
+    let mut encoder = crate::track_midi::TrackMidi::boxed("DIN");
+    let mut struck = Vec::new();
+    let total = Duration::from_secs_f64((callbacks * frames) as f64 / 48_000.0);
+    let mut at = Duration::ZERO;
+    while at < total {
+        let now = start + at;
+        if let Some(block) = timeline.read(now, true, 0).0 {
+            encoder.update(block, now, &s, &mut |_, m| {
+                if m[0] & 0xf0 == 0x90 && m[2] > 0 {
+                    struck.push((at, m[1]));
+                }
+            });
+        }
+        at += Duration::from_micros(250);
+    }
+    let located = Duration::from_secs_f64((locate_at * frames) as f64 / 48_000.0);
+    // The notes at 5 925 to 6 100 are heard 123 ms into each round, never in the first 50 ms after
+    // the locate, and those past the loop end never.
+    let stray: Vec<_> =
+        struck.iter().filter(|&&(at, pitch)| pitch >= 73 || (pitch >= 70 && at >= located && at < located + Duration::from_millis(50))).collect();
+    assert!(stray.is_empty(), "notes from the place past the loop end: {stray:?} of {struck:?}");
+    // The synth joins the audio at the loop start right after the locate.
+    assert!(
+        struck.iter().any(|&(at, pitch)| pitch == 60 && at >= located && at < located + Duration::from_millis(20)),
+        "the loop start after the locate: {struck:?}"
+    );
+}
+
 /// The whole callback at work: a keyboard and an input being recorded over a loop, meters read by
 /// the UI or held by it, the transport, a fader and the speed moved, and device buffers of
 /// several sizes. Once each has happened, the callback's buffers stay where they are.
