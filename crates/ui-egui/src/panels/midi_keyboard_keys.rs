@@ -63,9 +63,10 @@ pub(crate) fn active(app: &SoundApp) -> bool {
     app.ui.show_midi_keyboard && app.ui.midi_keyboard_computer_keys
 }
 
-/// Whether the computer keys play now: they are on, and no widget or dialog has the keyboard.
+/// Whether the computer keys play now: they are on, and no other widget or dialog has the
+/// keyboard. A focused key of the window (Tab, a screen reader) keeps them playing.
 pub(crate) fn listening(app: &SoundApp, ctx: &egui::Context) -> bool {
-    active(app) && !crate::framework::widget_has_keyboard(ctx) && !crate::shortcuts::shortcuts_held(app)
+    active(app) && (!crate::framework::widget_has_keyboard(ctx) || super::windows::keyboard_has_focus(ctx)) && !crate::shortcuts::shortcuts_held(app)
 }
 
 /// Whether the MIDI Keyboard window, while it is [`listening`], takes this key press instead of a

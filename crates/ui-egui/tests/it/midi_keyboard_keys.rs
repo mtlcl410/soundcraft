@@ -475,3 +475,48 @@ fn a_clicked_key_ends_when_the_app_loses_focus() {
     pointer(&mut h, at, false);
     assert_eq!(last(&h).0, sent + 1, "the button coming up plays nothing more");
 }
+
+/// The octave and velocity line is a polite live region: a screen reader announces Z/X and C/V
+/// changes wherever the focus is.
+#[test]
+fn octave_and_velocity_changes_are_announced() {
+    let mut h = harness();
+    let shown = h.get_by_label("Octave: C3 · Velocity: 100");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
+    tap(&mut h, Key::X);
+    tap(&mut h, Key::V);
+    let shown = h.get_by_label("Octave: C4 · Velocity: 110");
+    assert_eq!(shown.accesskit_node().live(), egui::accesskit::Live::Polite);
+}
+
+/// A key of the window with the keyboard focus (Tab, a screen reader) keeps the computer keys
+/// playing, and when Z/X move the drawn keys past it the focus stays on the keys, at the nearest one.
+#[test]
+fn a_focused_key_keeps_the_computer_keys_playing_and_follows_the_octave() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::Button, "C3").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "C3").is_focused());
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h), (2, 0x80, 60, 0), "A played C3 with a key focused");
+    // C3 to C6: the drawn keys start an octave below it then, at C5, above the focused C3.
+    for _ in 0..3 {
+        tap(&mut h, Key::X);
+    }
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "C5").is_focused(), "the focus moved to the nearest key in view");
+    tap(&mut h, Key::A);
+    assert_eq!(last(&h), (4, 0x80, 96, 0), "A plays C6 now");
+}
+
+/// `midi.keyboard_send` without a velocity plays at the window's velocity, the one C/V set.
+#[test]
+fn the_keyboard_send_command_plays_at_the_window_s_velocity() {
+    let mut h = harness();
+    tap(&mut h, Key::C);
+    tap(&mut h, Key::C);
+    let r = h.state_mut().run("midi.keyboard_send", json!({"note": 64})).unwrap();
+    assert_eq!(r, json!({"note": 64, "on": true, "velocity": 80}));
+    assert_eq!(last(&h), (1, 0x90, 64, 80));
+    h.state_mut().run("midi.keyboard_send", json!({"note": 64, "on": false})).unwrap();
+}
