@@ -19,7 +19,7 @@ macro_rules! toggle {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "options.loop_record", "Loop Record", ["Options"], Some("Alt+L"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "loop")),
-        cmd!(noundo "options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), "{value?: bool} — punch audio in and out during playback; one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "quickpunch")),
+        cmd!(noundo "options.quickpunch", "Punch Recording", ["Options"], Some("Cmd+Shift+P"), "{value?: bool} — one Record mode at a time: on turns the others off", always, |e, p| record_mode(e, p, "quickpunch")),
         toggle!("options.pre_post_roll", "Pre/Post-Roll", ["Options"], Some("Cmd+K"), pre_post_roll),
         toggle!("options.loop_playback", "Loop Playback", ["Options"], Some("Cmd+Shift+L"), loop_playback),
         toggle!("options.link_timeline_edit", "Link Timeline and Edit Selection", ["Options"], Some("Shift+/"), link_timeline_edit),
@@ -110,13 +110,6 @@ pub fn record_mode_name(edit: &EditState) -> &'static str {
             _ => "normal",
         }
     }
-}
-
-/// Whether one of the manual punch modes is on: QuickPunch (Options › Punch Recording), TrackPunch
-/// or DestructivePunch. Only these punch audio tracks in and out during playback; in Normal, Loop
-/// and Destructive Record an audio punch is a record range set before recording.
-pub fn punches_audio_on_the_fly(edit: &EditState) -> bool {
-    edit.quickpunch || edit.record_mode == "trackpunch" || edit.flag(DESTRUCTIVE_PUNCH)
 }
 
 /// Whether `mode`'s own stored field is on.
@@ -214,19 +207,6 @@ mod record_mode_tests {
             }
             // The same command again turns the mode off: Normal.
             assert_eq!(e.execute(id, &json!({})).unwrap()["record_mode"], "normal", "{id}");
-        }
-    }
-
-    /// Audio punches in during playback in the three manual punch modes only; the other modes set
-    /// up a punch as a record range before recording.
-    #[test]
-    fn only_the_punch_modes_punch_audio_on_the_fly() {
-        let mut e = Engine::default();
-        assert!(!punches_audio_on_the_fly(&e.session().edit), "normal");
-        for (id, mode) in MODES {
-            e.execute(id, &json!({"value": true})).unwrap();
-            let punch = matches!(mode, "quickpunch" | "trackpunch" | "destructive_punch");
-            assert_eq!(punches_audio_on_the_fly(&e.session().edit), punch, "{mode}");
         }
     }
 

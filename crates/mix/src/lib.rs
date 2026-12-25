@@ -150,12 +150,8 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
-    /// Recording: record-armed tracks hear their input (auto input), except the audio tracks of a
-    /// [`Self::midi_only`] pass.
+    /// Recording: record-armed tracks hear their input (auto input).
     pub recording: bool,
-    /// The record pass records MIDI only (no audio track is punched in): record-armed audio tracks
-    /// play their clips as during playback instead of hearing their input.
-    pub midi_only: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -197,7 +193,6 @@ impl MixEngine {
             midi_lost: 0,
             monitor_only: false,
             recording: false,
-            midi_only: false,
             metronome: false,
             external: false,
             offline: false,
@@ -437,7 +432,6 @@ impl MixEngine {
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
-            midi_only: self.midi_only,
         }
     }
 
