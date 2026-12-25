@@ -51,6 +51,7 @@ impl SoundApp {
             midi_punch: None,
             pass_moved: false,
             pass_ended: false,
+            half_speed_pass: false,
             play_end: None,
             selection_cued: false,
             record_selection: None,
