@@ -646,9 +646,10 @@ impl SoundApp {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
             // A file of the take is still there: the autosave must stop naming it now, not up to a
-            // second later, or a crash in between brings the take back on the next launch.
+            // second later, or a crash in between brings the take back on the next launch. A disk
+            // that stalls is waited on for [`WAITING_TAKE_SAVE_LIMIT`] only, as for Stop.
             self.autosave_changes();
-            if let Some(Err(e)) = self.autosaver.as_ref().map(soundcraft_engine::autosave::Autosaver::flush) {
+            if let Some(Err(e)) = self.autosaver.as_ref().map(|w| w.flush_within(WAITING_TAKE_SAVE_LIMIT)) {
                 self.ui.status = format!("{} {}", self.ui.status, crate::localized_format!("Autosave failed: {e}", e = e));
             }
         }
