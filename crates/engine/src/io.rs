@@ -52,8 +52,8 @@ pub use open::{LoadedSession, OpenProgress, OpenRequest};
 #[cfg(test)]
 pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder,
-    take_file_samples, take_header, take_into, take_part,
+    PlacedRecording, Recording, Take, add_recording, finish_recording, finish_recording_keeping, finish_recording_until, live_span, place_recording,
+    record_folder, take_file_samples, take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file, take_names};
 pub use render::{
