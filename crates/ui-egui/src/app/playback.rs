@@ -525,22 +525,27 @@ impl SoundApp {
     /// `authority`: the folders the command ran under. An agent may cancel only a take whose files
     /// all lie in its write folders: otherwise it is refused as in Destructive Record, and the
     /// take goes on.
-    fn cancel_take(&mut self, authority: &soundcraft_engine::WriteAuthority) {
+    ///
+    /// Returns what it did, for the reply to a control request ([`Self::run`]).
+    pub(super) fn cancel_take(&mut self, authority: &soundcraft_engine::WriteAuthority) -> serde_json::Value {
         if !self.engine.transport.recording {
             if self.is_playing() {
                 self.stop_play();
+                return json!({"result": "stopped", "reason": "no take was recording; playback stopped"});
             }
-            return;
+            return json!({"result": "nothing", "reason": "no take was recording and the transport was stopped"});
         }
         if self.engine.session().edit.record_mode == "destructive" {
-            self.ui.status = crate::localization::text("Cannot cancel the take while Destructive Record is on").into();
-            return;
+            let why = crate::localization::text("Cannot cancel the take while Destructive Record is on");
+            self.ui.status = why.into();
+            return json!({"result": "refused", "reason": why});
         }
         // The later parts of a long take go in the folder of its first file.
         let refused = self.take_plan.iter().flat_map(|p| &p.takes).find_map(|t| authority.check(&t.path).err());
         if let Some(why) = refused {
-            self.ui.say(crate::localized_format!("Cannot cancel the take: the agent may not delete its files ({why})", why = why));
-            return;
+            let said = crate::localized_format!("Cannot cancel the take: the agent may not delete its files ({why})", why = why);
+            self.ui.say(said.clone());
+            return json!({"result": "refused", "reason": said});
         }
         let looped = self.take_plan.as_ref().is_some_and(|p| p.pass.is_some());
         let kept = self.discard_recording(authority);
@@ -551,10 +556,11 @@ impl SoundApp {
             crate::localization::text("Record take cancelled: nothing was kept")
         }
         .to_string();
-        if let Some(p) = kept {
+        if let Some(p) = &kept {
             log::warn!("cancelled take: {p}");
             self.ui.status = format!("{} ({p})", self.ui.status);
         }
+        json!({"result": "cancelled", "status": self.ui.status, "not_deleted": kept})
     }
 
     /// Ends recording without placing anything: the audio input and the MIDI pass stop as for
@@ -1367,7 +1373,9 @@ impl SoundApp {
                         self.start_recording(asked);
                     }
                 }
-                TransportRequest::CancelTake(authority) => self.cancel_take(&authority),
+                TransportRequest::CancelTake(authority) => {
+                    self.cancel_take(&authority);
+                }
                 // Recording goes on: the selection the command moved applies after Stop.
                 TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
@@ -2691,6 +2699,30 @@ mod tests {
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording);
         assert!(!take.exists(), "{}", app.ui.status);
+        let _ = std::fs::remove_dir_all(take.parent().unwrap());
+    }
+
+    /// A control request is told what Cancel Take did: refused with the reason, cancelled, or that
+    /// there was nothing to cancel.
+    #[test]
+    fn a_control_request_is_told_what_cancel_take_did() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let take = take_file("cancel-reply", 48_000);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (mut app, _) = recording_into(&take, None);
+        app.remote_request = true;
+        let outside = AutomationRoots::new(&[], &[elsewhere.path()]).unwrap();
+        let reply = confine(outside.as_ref(), || app.run("transport.cancel_take", json!({}))).unwrap();
+        assert_eq!(reply["result"], "refused", "{reply}");
+        assert!(reply["reason"].as_str().is_some_and(|r| r.contains("may not delete")), "{reply}");
+        assert!(app.engine.transport.recording && take.exists());
+        let inside = AutomationRoots::new(&[], &[take.parent().unwrap()]).unwrap();
+        let reply = confine(inside.as_ref(), || app.run("transport.cancel_take", json!({}))).unwrap();
+        assert_eq!(reply["result"], "cancelled", "{reply}");
+        assert!(!app.engine.transport.recording && !take.exists());
+        assert!(app.engine.transport_requests.is_empty(), "carried out, not left queued");
+        let reply = app.run("transport.cancel_take", json!({})).unwrap();
+        assert_eq!(reply["result"], "nothing", "{reply}");
         let _ = std::fs::remove_dir_all(take.parent().unwrap());
     }
 
