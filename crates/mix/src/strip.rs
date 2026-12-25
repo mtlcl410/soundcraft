@@ -238,6 +238,10 @@ impl DelayLine {
     pub(crate) fn reserve(&mut self, ch: usize) {
         self.make_room(DELAY_ROOM, ch);
     }
+    /// Whether the line has the room [`DelayLine::reserve`] makes for `ch` channels.
+    pub(crate) fn has_room(&self, ch: usize) -> bool {
+        self.bufs.len() == ch && self.bufs.iter().all(|ring| ring.len() >= DELAY_ROOM)
+    }
     pub(crate) fn set(&mut self, len: usize, ch: usize) {
         let len = len.min(MAX_LATENCY);
         self.len = len;
@@ -292,6 +296,13 @@ impl DelayLine {
         }
         self.idx = end;
         self.hold(frames);
+    }
+    /// A zero delay: take in `io` when the line has room for it. A line without (a send to a bus has none) stays so.
+    pub(crate) fn follow(&mut self, io: &[Vec<f32>], frames: usize) {
+        if self.has_room(io.len()) {
+            self.set(0, io.len());
+            self.pass(io, frames);
+        }
     }
     /// Take in `io` without delaying it (a zero delay). Nothing to do for a line without room.
     pub(crate) fn pass(&mut self, io: &[Vec<f32>], frames: usize) {
@@ -397,7 +408,7 @@ impl Strip {
     /// The [`place`] of the strip's own render buffers. Not the LFE feeds, and not what plugins
     /// and clip effects keep inside.
     pub(crate) fn places(&self) -> Vec<(usize, usize)> {
-        let lines = [&self.align, &self.align_pre, &self.out_extra].map(|d| &d.bufs);
+        let lines = [&self.align, &self.align_pre, &self.out_extra].into_iter().chain(&self.send_extra).map(|d| &d.bufs);
         let planar = [&self.buf, &self.pre, &self.clipbuf, &self.outbuf].into_iter().chain(lines);
         let slots = self.plugins.iter().flatten().chain(&self.instrument);
         let mut out = vec![place(&self.scratch), place(&self.held), place(&self.plugins)];

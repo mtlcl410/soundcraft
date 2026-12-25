@@ -695,6 +695,7 @@ impl MixEngine {
             } else if lfe_hz > 0.0 {
                 strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
+            sync_send_lines(strip, t, ch, &mut cx);
             // Room for the delays that line this strip up with the others, before a plugin asks for
             // any: the session's latency can then change in a playing block without allocating, and
             // so can delay compensation and a send's pre-fader switch. A track that is left out of
@@ -704,11 +705,6 @@ impl MixEngine {
             } else {
                 strip.align.reserve(ch);
                 strip.pre.resize_with(ch, || Vec::with_capacity(mb));
-                for (line, send) in strip.send_extra.iter_mut().zip(&t.mixer.sends) {
-                    if send.as_ref().is_some_and(|x| matches!(x.target, Route::Main | Route::Hardware(_))) {
-                        line.reserve(ch);
-                    }
-                }
                 // Made with the track, needed yet or not: the first aux, or a send added to every
                 // track at once, would otherwise make them for the whole session in one block.
                 if !is_aux(t) {
@@ -1283,8 +1279,7 @@ impl MixEngine {
                     true
                 }
                 Some(line) => {
-                    line.set(0, tap.len());
-                    line.pass(tap, frames);
+                    line.follow(tap, frames);
                     false
                 }
                 None => false,
@@ -1516,6 +1511,25 @@ fn close_overlaps(s: &Session, main_first: usize, channels: usize, paths: &mut V
     scratch.close(s.outputs.len(), |i| path_channels(s, i, main_first, channels), paths);
 }
 
+/// The lines of the sends that wait for the slowest path to the main mix or an output path: in realtime use the control
+/// thread made them ahead ([`PartsMaker`]), and takes back the ones no send needs any more.
+fn sync_send_lines(strip: &mut Strip, t: &Track, ch: usize, cx: &mut SlotCtx) {
+    for (i, (line, send)) in strip.send_extra.iter_mut().zip(&t.mixer.sends).enumerate() {
+        if !parts::waits(send.as_ref()) {
+            cx.offered.hand_back_line(std::mem::take(line));
+        } else if !line.has_room(ch) {
+            if let Some(made) = cx.offered.line(t.id, i, ch) {
+                cx.offered.hand_back_line(std::mem::replace(line, made));
+            } else {
+                if cx.external {
+                    cx.offered.made_here();
+                }
+                line.reserve(ch);
+            }
+        }
+    }
+}
+
 /// Scratch space for [`close_overlaps`], kept between blocks so it does not allocate once grown.
 #[derive(Default)]
 pub(crate) struct Overlaps {
@@ -1583,3 +1597,6 @@ mod tests;
 
 #[cfg(test)]
 mod send_age_tests;
+
+#[cfg(test)]
+mod send_line_tests;

@@ -29,8 +29,10 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
             response.hash(&mut h);
             response.and_then(|id| s.pool.get(id)).map(|a| Arc::as_ptr(a) as usize).hash(&mut h);
         }
-        for snd in t.mixer.sends.iter().flatten() {
-            snd.target.hash(&mut h);
+        // By slot: each send to the main mix or an output path has a delay line of its own.
+        t.mixer.sends.len().hash(&mut h);
+        for snd in &t.mixer.sends {
+            snd.as_ref().map(|x| &x.target).hash(&mut h);
         }
         t.instrument.as_ref().map(|x| x.plugin.as_str()).hash(&mut h);
         let sample = t.instrument.as_ref().and_then(|x| x.sample);
@@ -43,6 +45,8 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         b.format.hash(&mut h);
     }
     s.main_format().hash(&mut h);
+    // The engine's tables of output paths have room for this many.
+    s.outputs.len().hash(&mut h);
     h.finish() as usize
 }
 
