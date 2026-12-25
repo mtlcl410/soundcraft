@@ -38,6 +38,7 @@ pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
 mod name_fit;
+pub mod opening;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
@@ -605,6 +606,9 @@ struct TakeTail {
     /// The record offset at the punch-out, which sized the tail: the take is placed by it, so a
     /// record offset changed during the tail cannot place the take earlier than its input covers.
     record_offset: Samples,
+    /// Where a locate ended the pass, and whether it played at full speed (see
+    /// `SoundApp::end_record_pass`): the take is cut there once the tail is in.
+    ended_at: Option<(Samples, bool)>,
 }
 
 pub struct SoundApp {
@@ -633,13 +637,20 @@ pub struct SoundApp {
     punch: Option<Range>,
     /// The punch range as it was before a Stop inside it ended `punch` there, for the MIDI take.
     midi_punch: Option<Range>,
-    /// The transport jumped (PlayFrom, Locate) or started again (Play Edit, Half-Speed Playback)
-    /// while the pass recorded: its position no longer tells where in the take a punch-out falls.
+    /// Playback started again from elsewhere while the pass still recorded: its position no longer
+    /// tells where in the take a punch-out falls. (A locate, Play From, Play Edit and Half-Speed
+    /// Playback end the pass instead.)
     pass_moved: bool,
     /// The recording pass played to its end and stopped by itself: no punch-out ends its range.
     pass_ended: bool,
     /// Where the playing pass stops by itself: the end of its play range, `None` without one.
     play_end: Option<Samples>,
+    /// The edit selection was moved during the record pass (a marker recall, Tab): Stop leaves
+    /// the insertion there instead of where the transport stopped.
+    selection_cued: bool,
+    /// The edit selection when the record pass started. One changed by the end of the pass (a
+    /// drag in the track area) counts as moved: Stop leaves it there too.
+    record_selection: Option<Range>,
     recorder_failed: bool,
     /// The status line has said that the open player's output device has not answered yet.
     output_wait_said: bool,
@@ -878,6 +889,9 @@ pub struct SoundApp {
     write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Plugins whose edit left their editor but whose state the session doesn't hold: the plugin gave
+    /// none, or the session couldn't store it. Opening another session asks about them (see `opening`).
+    editor_states_unread: Vec<(TrackId, usize)>,
     /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
     linked_echoes: app::LinkEchoes,
     /// Source controls updated by the panel since the last editor poll.
@@ -915,6 +929,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    /// The session being read in the background, to open next.
+    pub opening: opening::Opening,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
