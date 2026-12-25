@@ -202,18 +202,8 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
     let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
-    for err in delete_takes(e, &unused) {
-        log::warn!("recording: couldn't remove the unused take: {err}");
-    }
-    (placed, kept)
-}
-
-/// Deletes `files`, take files nothing was placed from, except those a source names: in the
-/// session, in a document Undo or Redo can bring back, or in the session as last saved. A file
-/// that isn't there is passed over. Returns what couldn't be deleted, each with the reason.
-pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
-    if files.is_empty() {
-        return Vec::new();
+    if unused.is_empty() {
+        return (placed, kept);
     }
     // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
     // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
@@ -229,13 +219,14 @@ pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
             used.insert(super::resolved(&d.join(path)));
         }
     }
-    files
-        .iter()
-        .filter(|path| !used.contains(&super::resolved(path)))
-        // One that isn't there is passed over; one outside the write root is refused (and said) by `remove_file`.
-        .filter(|path| crate::file_access::check_write(path).is_err() || super::writable_entry_found(path))
-        .filter_map(|path| super::remove_file(path).err().map(|err| err.to_string()))
-        .collect()
+    for path in unused {
+        if !used.contains(&super::resolved(&path))
+            && let Err(err) = super::remove_file(&path)
+        {
+            log::warn!("recording: couldn't remove the unused take: {err}");
+        }
+    }
+    (placed, kept)
 }
 
 /// Turn recorded take files into clips at `start`, as one undo step ("Record"); each file is the
@@ -614,6 +605,37 @@ fn recording_clips(origin: Samples, len: Samples, pass: Option<Samples>, selecti
         }
     }
     clips
+}
+
+/// Deletes `files`, take files nothing is kept from (a cancelled take), except those a source
+/// names: in the session, in a document Undo or Redo can bring back, or in the session as last
+/// saved, as Stop leaves them ([`finish_recording_keeping`] compares the same way). A file that
+/// isn't there is passed over; one outside the automation write root is refused. Returns what
+/// couldn't be deleted, each with the reason.
+pub fn delete_takes(e: &Engine, files: &[PathBuf]) -> Vec<String> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    // A relative path is taken both ways: a saved source's is relative to the session folder, an
+    // import's since the last save to the working folder.
+    let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+    let mut used = std::collections::HashSet::new();
+    for s in std::iter::once(e.session()).chain(e.kept_docs()) {
+        for src in &s.sources {
+            let path = Path::new(src.path.as_str());
+            used.insert(super::resolved(path));
+            if let Some(d) = dir.as_deref().filter(|_| path.is_relative()) {
+                used.insert(super::resolved(&d.join(path)));
+            }
+        }
+    }
+    files
+        .iter()
+        .filter(|path| !used.contains(&super::resolved(path)))
+        // One that isn't there is passed over; one outside the write root is refused (and said) by `remove_file`.
+        .filter(|path| crate::file_access::check_write(path).is_err() || super::writable_entry_found(path))
+        .filter_map(|path| super::remove_file(path).err().map(|err| err.to_string()))
+        .collect()
 }
 
 /// Where a take recording from `start` shows while it holds `len` samples, as it will be placed:
