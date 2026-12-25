@@ -138,13 +138,13 @@ where
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    let mut stream_lead = super::sync_clock::StreamLead::default();
     let (failed, guard, gone, lost) = (Arc::clone(out.fault), Arc::clone(out.shared), Arc::clone(out.fault), Arc::clone(out.shared));
     let meter = Arc::clone(out.load);
     let xruns = Arc::clone(out.load);
     let mut window = LoadWindow::default();
     let host = device.id().ok().map(|id| id.host().name());
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::for_host(host);
     let hz = config.sample_rate;
     device.build_output_stream(
         config,
@@ -153,9 +153,11 @@ where
             let report = crate::latency::output_report(info);
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            // When this buffer is heard, for the external MIDI outputs' presentation timeline.
-            // It keeps every host's report, WASAPI's too: without one, compensated MIDI output
-            // would go out uncompensated (`compensation` in the UI's `midi_sync`).
+            // When this buffer is heard, for the external MIDI outputs' presentation timeline:
+            // the output latency the player takes (`latency::report_of`), so none on WASAPI.
+            // Without one, compensated MIDI output goes out uncompensated (`compensation` in the
+            // UI's `midi_sync`). Whether the callback reported at all still counts for the stream
+            // recovery and the recovered-output check.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             let now = std::time::Instant::now();
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

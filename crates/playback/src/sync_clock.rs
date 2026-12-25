@@ -15,22 +15,36 @@ pub(crate) struct DeviceTiming {
     pub callback: Instant,
     lead: Option<Duration>,
     pub frame_offset: usize,
+    /// The callback's own report was missing or implausible (for any audio system, including
+    /// one whose report is not taken as the lead).
     pub clamped: bool,
+    /// The stream's audio system gives no output report that can be taken as the lead
+    /// ([`crate::latency::report_of`]): there is never a lead.
+    not_taken: bool,
 }
 
 /// One instance per built output stream, including a fresh instance on reopen.
 #[derive(Default)]
 pub(crate) struct StreamLead {
     last_valid: Option<Duration>,
+    not_taken: bool,
 }
 
 impl StreamLead {
+    /// For a stream of the audio system `host` (cpal's host name). The lead is the output latency
+    /// the player itself takes ([`crate::latency::report_of`]): none on WASAPI, whose report
+    /// counts the stream latency twice and changes from one launch to the next, and none where
+    /// the system is not known. Compensated MIDI output then has no lead to wait for.
+    pub(crate) fn for_host(host: Option<&str>) -> Self {
+        Self { last_valid: None, not_taken: crate::latency::report_of(host, Some(Duration::ZERO)).is_none() }
+    }
+
     pub(crate) fn observe(&mut self, now: Instant, report: Option<Duration>) -> DeviceTiming {
         let valid = report.filter(|&v| v <= Duration::from_secs(1));
-        if valid.is_some() {
+        if valid.is_some() && !self.not_taken {
             self.last_valid = valid;
         }
-        DeviceTiming { callback: now, lead: self.last_valid, frame_offset: 0, clamped: valid.is_none() }
+        DeviceTiming { callback: now, lead: self.last_valid, frame_offset: 0, clamped: valid.is_none(), not_taken: self.not_taken }
     }
 }
 
@@ -288,19 +302,22 @@ impl Timeline {
 #[derive(Default)]
 pub(crate) struct CallbackMetrics {
     // One coherent observation under concurrent status reads. 0 = unobserved,
-    // 1 = unknown; otherwise 2 + 2 * microseconds + retained. Valid lead <= 1 s.
+    // 1 = unknown, NOT_TAKEN = not taken; otherwise 2 + 2 * microseconds + retained. Valid lead <= 1 s.
     lead_reading: AtomicU64,
     pub(crate) fresh_lead_reports: AtomicU64,
     pub max_gap_us: AtomicU64,
     pub late_buffers: AtomicU64,
     pub clamps: AtomicU64,
 }
+/// The lead reading of a stream whose audio system's output report is not taken.
+const NOT_TAKEN: u64 = u64::MAX;
 impl CallbackMetrics {
     pub(crate) fn lead(&self) -> (Option<u64>, crate::OutputLeadSource) {
         use crate::OutputLeadSource::*;
         match self.lead_reading.load(Relaxed) {
             0 => (None, Unobserved),
             1 => (None, Unknown),
+            NOT_TAKEN => (None, NotTaken),
             v => (Some((v - 2) / 2), if v % 2 == 0 { Reported } else { Retained }),
         }
     }
@@ -321,7 +338,8 @@ impl Publisher {
         if timing.frame_offset != 0 {
             return;
         }
-        let reading = timing.lead.map_or(1, |lead| 2 + 2 * lead.as_micros() as u64 + u64::from(timing.clamped));
+        let reading =
+            if timing.not_taken { NOT_TAKEN } else { timing.lead.map_or(1, |lead| 2 + 2 * lead.as_micros() as u64 + u64::from(timing.clamped)) };
         self.metrics.lead_reading.store(reading, Relaxed);
         if !timing.clamped {
             self.metrics.fresh_lead_reports.fetch_add(1, Relaxed);

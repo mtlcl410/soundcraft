@@ -127,6 +127,50 @@ fn timing_is_unknown_only_until_the_device_first_reports_it() {
     assert!(!out.timing_unknown(), "a device that stops reporting keeps its last lead");
 }
 
+/// A stand-in WASAPI output whose callbacks report what cpal 0.18 gives there (#1893, TASCAM
+/// Model 12, shared mode, 480-frame period): 2250 to 2655 frames at 48 kHz, too high (the stream
+/// latency counted twice) and different each launch.
+fn inflated_wasapi_reports() -> impl Iterator<Item = Option<Duration>> {
+    [2_310u64, 2_655, 2_250, 2_620].into_iter().map(|frames| Some(Duration::from_micros(frames * 1_000_000 / 48_000)))
+}
+
+#[test]
+fn on_wasapi_the_clock_lead_is_the_output_latency_the_player_takes_not_the_inflated_report() {
+    let mut out = Output::default();
+    out.routes[RouteKind::BeatClock.index()] = Routes { ports: vec![("DIN".into(), 0)], compensate: true };
+    let mut publisher = Publisher::new(out.view.clone(), out.metrics.clone());
+    // What recorded MIDI and the window use: `latency::report_of` takes nothing on WASAPI.
+    let taken = crate::latency::ReportedLatency::default();
+    let mut stream = crate::sync_clock::StreamLead::for_host(Some("WASAPI"));
+    let base = Instant::now();
+    for report in inflated_wasapi_reports() {
+        taken.observe(crate::latency::report_of(Some("WASAPI"), report), 480, 48_000);
+        let timing = stream.observe(base, report);
+        assert_eq!(timing.lead(), taken.last_report(), "the clock waits for the latency the player takes");
+        assert_eq!(timing.heard_instant(48_000., 0), base, "not the callback plus ~50 ms of report");
+        assert!(!timing.clamped, "the callback did report: the stream recovery still counts it");
+        publisher.observe(timing, 0.01);
+    }
+    assert_eq!(taken.last_report(), None);
+    let status = out.status();
+    assert_eq!((status.reported_lead_us, status.lead_source), (None, crate::OutputLeadSource::NotTaken));
+    assert_eq!(status.ports["DIN"].beat_clock_total_us, None, "a compensated clock has no lead to wait for");
+    assert!(out.timing_unknown() && out.timing_not_taken(), "the UI sends the clock uncompensated");
+    assert_eq!(out.timing_issue(), Some(crate::OutputTimingIssue::NotTaken));
+    assert_eq!(out.reported_timing_count(), 4, "the recovered-output check still sees each report");
+    out.routes[RouteKind::BeatClock.index()] = Routes { ports: vec![("DIN".into(), 48)], compensate: false };
+    assert_eq!(out.status().ports["DIN"].beat_clock_total_us, Some(1_000), "uncompensated: the port offset alone (48 samples)");
+
+    // Core Audio's report is taken, by the player and by the clock alike.
+    let taken = crate::latency::ReportedLatency::default();
+    let mut stream = crate::sync_clock::StreamLead::for_host(Some("CoreAudio"));
+    let report = Some(Duration::from_micros(2_687));
+    taken.observe(crate::latency::report_of(Some("CoreAudio"), report), 64, 48_000);
+    let timing = stream.observe(base, report);
+    assert_eq!(timing.lead(), taken.last_report());
+    assert_eq!(timing.lead(), report);
+}
+
 #[test]
 fn output_stream_lead_is_unknown_for_a_new_output_until_the_first_valid_report() {
     let mut out = Output::default();

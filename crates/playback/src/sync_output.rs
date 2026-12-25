@@ -292,10 +292,14 @@ impl Output {
         let now = Instant::now();
         self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read(now, true, 0).0.map(|b| b.sample_index_at(now))
     }
-    /// The audio device has not reported its output timing since it was opened, so compensated
-    /// output could not be timed.
+    /// The audio device has not reported its output timing since it was opened, or its audio
+    /// system's report is not taken, so compensated output could not be timed.
     pub(crate) fn timing_unknown(&self) -> bool {
-        self.metrics.lead() == (None, crate::OutputLeadSource::Unknown)
+        matches!(self.metrics.lead(), (None, crate::OutputLeadSource::Unknown | crate::OutputLeadSource::NotTaken))
+    }
+    /// The audio system's output report is not taken as the lead (WASAPI).
+    pub(crate) fn timing_not_taken(&self) -> bool {
+        self.metrics.lead().1 == crate::OutputLeadSource::NotTaken
     }
     pub(crate) fn timing_issue(&self) -> Option<crate::OutputTimingIssue> {
         if !self.routes.iter().any(|r| r.compensate && !r.ports.is_empty()) {
@@ -304,6 +308,7 @@ impl Output {
         match self.metrics.lead() {
             (Some(lead_us), crate::OutputLeadSource::Retained) => Some(crate::OutputTimingIssue::Retained { lead_us }),
             (None, crate::OutputLeadSource::Unknown) => Some(crate::OutputTimingIssue::Unknown),
+            (None, crate::OutputLeadSource::NotTaken) => Some(crate::OutputTimingIssue::NotTaken),
             _ => None,
         }
     }

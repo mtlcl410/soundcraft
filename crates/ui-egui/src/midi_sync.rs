@@ -133,6 +133,10 @@ fn shown(message: &str) -> String {
 /// uncompensated.
 pub(crate) const UNTIMED: &str = "MIDI output is not delay-compensated: the audio device reports no output timing.";
 
+/// What the output warning bar says when compensated MIDI output goes uncompensated because the
+/// audio system's output timing is not taken (WASAPI, see `soundcraft_playback::latency`).
+pub(crate) const NOT_TAKEN: &str = "MIDI output is not delay-compensated: the output timing WASAPI reports is not used.";
+
 /// Whether the tracks' MIDI output is delay-compensated, and whether the preference asks for it
 /// but cannot have it because the audio device reports no output timing. The silent clock that
 /// stands in for a missing audio device has no output latency to wait for. A device that reports
@@ -271,11 +275,15 @@ impl SoundApp {
         users
     }
 
-    /// The tracks' MIDI output would be delay-compensated but goes uncompensated, because the
-    /// audio device reports no output timing (see [`compensation`]).
+    /// The tracks' MIDI output or Beat Clock would be delay-compensated but goes uncompensated,
+    /// because the audio device reports no output timing or its report is not taken (see
+    /// [`compensation`]).
     pub(crate) fn midi_output_untimed(&self) -> bool {
-        let routed = !self.midi_output_users().is_empty();
-        self.player.as_ref().is_some_and(|p| compensation(self.ui.midi_sync.compensation.notes, p.silent, p.output_timing_unknown(), routed).1)
+        let Some(p) = &self.player else { return false };
+        let sync = &self.ui.midi_sync;
+        let notes = compensation(sync.compensation.notes, p.silent, p.output_timing_unknown(), !self.midi_output_users().is_empty()).1;
+        let clock_routed = sync.enabled && sync.ports.iter().any(|(name, port)| port.enabled && valid_port(name));
+        notes || compensation(sync.compensation.beat_clock, p.silent, p.output_timing_unknown(), clock_routed).1
     }
 
     /// Whether the port a track plays to is missing: `None` while the port list is not known.
@@ -312,7 +320,10 @@ impl SoundApp {
     pub(crate) fn service_midi_sync(&mut self) {
         let Some(player) = &self.player else { return };
         let ids = &self.ui.midi_sync.port_ids;
-        apply_beat_clock_routes(&self.ui.midi_sync, &mut self.applied_midi_sync, |ports, compensate| {
+        // The silent clock has no output latency to wait for, and a device without output timing
+        // can't time a compensated route (see `compensation`).
+        let untimed = player.silent || player.output_timing_unknown();
+        apply_beat_clock_routes(&self.ui.midi_sync, untimed, &mut self.applied_midi_sync, |ports, compensate| {
             player.restore_sync_output_ids(ids);
             player.try_set_beat_clock_outputs(ports, compensate)
         });
@@ -385,8 +396,15 @@ impl SoundApp {
     }
 }
 
-fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool) {
-    if applied.as_ref() == Some(config) {
+/// Hand the Beat Clock routes of `config` to `enqueue` when they changed. `untimed`: the audio
+/// output has no timing a compensated route could wait for (see [`compensation`]), so the clock
+/// goes uncompensated, as the tracks' notes do.
+fn apply_beat_clock_routes(config: &MidiSync, untimed: bool, applied: &mut Option<MidiSync>, enqueue: impl FnOnce(Vec<(String, i64)>, bool) -> bool) {
+    let compensate = config.compensation.beat_clock && !untimed;
+    if applied
+        .as_ref()
+        .is_some_and(|a| a.compensation.beat_clock == compensate && MidiSync { compensation: config.compensation, ..a.clone() } == *config)
+    {
         return;
     }
     let outputs = config
@@ -395,7 +413,11 @@ fn apply_beat_clock_routes(config: &MidiSync, applied: &mut Option<MidiSync>, en
         .filter(|(name, p)| config.enabled && p.enabled && valid_port(name))
         .map(|(k, p)| (k.clone(), p.offset_samples.clamp(-10_000_000, 10_000_000)))
         .collect();
-    *applied = enqueue(outputs, config.compensation.beat_clock).then(|| config.clone());
+    *applied = enqueue(outputs, compensate).then(|| {
+        let mut sent = config.clone();
+        sent.compensation.beat_clock = compensate;
+        sent
+    });
 }
 
 #[cfg(test)]
@@ -570,7 +592,7 @@ mod tests {
         }, "port_ids": {"DIN": "device-a", "DIN (2)": "device-b"}});
         app.sync_command("setup.midi_beat_clock", &settings).unwrap();
         let saved: MidiSync = serde_json::from_str(&serde_json::to_string(&app.ui.midi_sync).unwrap()).unwrap();
-        apply_beat_clock_routes(&saved, &mut None, |routes, _| {
+        apply_beat_clock_routes(&saved, false, &mut None, |routes, _| {
             let by_id: BTreeMap<_, _> = routes.into_iter().map(|(label, offset)| (saved.port_ids[&label].as_str(), offset)).collect();
             assert_eq!(by_id, BTreeMap::from([("device-a", 701), ("device-b", 302)]));
             true
@@ -585,13 +607,37 @@ mod tests {
         config.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: -20 });
         let mut applied = Some(MidiSync::default());
         for accepted in [false, true] {
-            apply_beat_clock_routes(&config, &mut applied, |ports, _| {
+            apply_beat_clock_routes(&config, false, &mut applied, |ports, _| {
                 assert_eq!(ports, [("DIN".into(), -20)]);
                 accepted
             });
             assert_eq!(applied.is_some(), accepted);
         }
-        apply_beat_clock_routes(&config, &mut applied, |_, _| panic!("accepted routes must be cached"));
+        apply_beat_clock_routes(&config, false, &mut applied, |_, _| panic!("accepted routes must be cached"));
+    }
+
+    /// An audio device whose output timing the player doesn't take (WASAPI) or that reports none
+    /// gets the clock uncompensated, as the tracks' notes, instead of no clock at all: a
+    /// compensated route has no lead to wait for. Once the timing is known, it is compensated again.
+    #[test]
+    fn beat_clock_goes_uncompensated_without_output_timing() {
+        let mut config = MidiSync { enabled: true, ..MidiSync::default() };
+        config.ports.insert("DIN".into(), MidiSyncPort { enabled: true, offset_samples: 48 });
+        assert!(config.compensation.beat_clock, "on by default");
+        let mut applied = None;
+        let mut sent = Vec::new();
+        for untimed in [true, true, false] {
+            apply_beat_clock_routes(&config, untimed, &mut applied, |ports, compensate| {
+                sent.push((ports, compensate));
+                true
+            });
+        }
+        assert_eq!(sent, [(vec![("DIN".into(), 48)], false), (vec![("DIN".into(), 48)], true)]);
+        config.compensation.beat_clock = false;
+        apply_beat_clock_routes(&config, false, &mut applied, |_, compensate| {
+            assert!(!compensate);
+            true
+        });
     }
 
     #[cfg(target_os = "windows")]

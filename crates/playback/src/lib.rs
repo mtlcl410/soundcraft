@@ -1218,6 +1218,20 @@ impl Player {
         }
     }
 
+    /// Whether the output stream's audio system gives no report the player takes as its output
+    /// latency (WASAPI, see [`latency::report_of`]): compensated MIDI output then goes
+    /// uncompensated, and only a port offset measured with a loopback lines it up.
+    pub fn output_timing_not_taken(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            self.sync_output.lock().unwrap_or_else(PoisonError::into_inner).timing_not_taken()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
+    }
+
     /// An unusable output timestamp affecting a configured, latency-compensated MIDI destination.
     pub fn output_timing_issue(&self) -> Option<OutputTimingIssue> {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

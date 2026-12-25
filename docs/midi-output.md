@@ -106,12 +106,17 @@ available.
   latency and the mixer's plug-in delay, so the notes sound with the audio. Off, they leave as soon
   as the audio is rendered, ahead of it by the output latency.
 - If the audio device has reported no output timing since it was opened, the tracks' compensated
-  output cannot be timed, so it is sent uncompensated, as with the preference off, and while a
-  track plays to an external port a warning bar at the top of the window says "MIDI output is not delay-compensated: the audio device
-  reports no output timing." Compensation comes back on its own once the device reports its
-  timing. Compensated MIDI Beat Clock waits for the timing instead, and the bar says so. A device
+  output and compensated MIDI Beat Clock cannot be timed, so they are sent uncompensated, as with
+  the preference off, and while a track or the clock plays to an external port a warning bar at
+  the top of the window says "MIDI output is not delay-compensated: the audio device reports no
+  output timing." Compensation comes back on its own once the device reports its timing. A device
   that stops reporting after it did keeps the last measured latency, and the bar says that.
   Without an audio device (SoundCraft's silent clock), the output is not delayed.
+- On WASAPI (Windows) the output timing is not taken, as for recorded MIDI
+  ([midi-input.md](midi-input.md)): the figure WASAPI gives counts the stream latency twice and
+  changes from one launch to the next. The compensated output and Beat Clock go uncompensated, and
+  the bar says so. To line them up with the audio there, measure each port with a loopback and
+  enter the delay as the port's offset, or use ASIO, whose output latency is taken.
 
 ## 4. Stop, locate, mute and All MIDI Notes Off
 
