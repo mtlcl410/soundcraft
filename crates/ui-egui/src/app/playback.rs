@@ -798,7 +798,7 @@ impl SoundApp {
         // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
         // once the folder is back: the autosaves after this Stop still hold it.
         let placing = match cut_punch {
-            Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), placement_offset: 0, record_offset: 0, ..plan.clone() },
+            Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
         let (placed, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &placing, takes);
@@ -3774,6 +3774,8 @@ mod tests {
         let _ = std::fs::remove_file(&take);
         assert!(!app.engine.transport.recording && app.is_playing());
         assert_eq!(clips.iter().map(|c| (c.start, c.end())).collect::<Vec<_>>(), [(48_000, 60_000)]);
+        // Placed by the record offset as at Stop: +480 places the take 480 later.
+        assert_eq!(clips[0].source_offset(), 47_520, "the take keeps its placement");
     }
 
     /// Play Edit and Half-Speed Playback start over from the selection: the pass ends first, and
