@@ -31,7 +31,7 @@ fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, Stri
 }
 
 /// Draws the picture or the message over it. Returns the whole message when it does not fit in
-/// the picture (a narrow picture in a short window), so the caller can offer it outside the image.
+/// the picture (a narrow picture in a short window), so the caller can offer it in a tooltip.
 fn draw_video_surface(
     app: &SoundApp,
     painter: &egui::Painter,
@@ -99,14 +99,13 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(480.0, 480.0 / aspect + 28.0))
         .resizable(true)
         .show(ctx, |ui| {
-            let mut status = None;
             ui.horizontal(|ui| {
                 crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
                 let text = video_status_text(app, pic.as_ref());
-                status = Some(ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150))));
+                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
             });
             let avail = ui.available_rect_before_wrap();
-            let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
+            let (r, picture) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
             let painter = ui.painter_at(r);
             painter.rect_filled(r, 0.0, Color32::BLACK);
             // Fit the picture inside the area, keeping its aspect.
@@ -116,9 +115,10 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
                 w = h * aspect;
             }
             let img = Rect::from_center_size(r.center(), vec2(w, h));
-            // A message too long for the picture stays readable in the status row's tooltip.
-            if let (Some(full), Some(status)) = (draw_video_surface(app, &painter, img, pic.as_ref(), on), status.take()) {
-                status.on_hover_text(full);
+            // A message too long for the picture stays readable in a tooltip on the picture area,
+            // which exists whatever the status row holds (it is empty with no clip at the playhead).
+            if let Some(full) = draw_video_surface(app, &painter, img, pic.as_ref(), on) {
+                picture.on_hover_text(full);
             }
             if burn {
                 let tc = s.format_position(pos, TimeFormat::Timecode);
