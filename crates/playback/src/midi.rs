@@ -116,7 +116,8 @@ pub struct RecordedMidi {
 impl RecordedMidi {
     /// The `status` of an entry that stands for dropped events instead of a message: events of
     /// `port` (of every port when it is `u8::MAX`) were lost at `at`. Notes those ports held end
-    /// there, and the take is incomplete.
+    /// there, and the take is incomplete; on the MIDI Keyboard window's port it is the user
+    /// closing the window, which ends its notes but leaves the take complete.
     pub const LOST: u8 = 0xFF;
 
     /// The `status` of an entry that says loop recording went back to the start of the loop
