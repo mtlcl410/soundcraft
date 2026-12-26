@@ -30,7 +30,15 @@ fn video_status_text(app: &SoundApp, pic: Option<&(MovieKey, Result<String, Stri
     }
 }
 
-fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: Option<&(MovieKey, Result<String, String>, f64, f64)>, on: bool) {
+/// Draws the picture or the message over it. Returns the whole message when it does not fit in
+/// the picture (a narrow picture in a short window), so the caller can offer it outside the image.
+fn draw_video_surface(
+    app: &SoundApp,
+    painter: &egui::Painter,
+    img: Rect,
+    pic: Option<&(MovieKey, Result<String, String>, f64, f64)>,
+    on: bool,
+) -> Option<String> {
     let msg = if !on {
         Some(crate::localization::text("Video Track Offline").to_string())
     } else {
@@ -50,10 +58,16 @@ fn draw_video_surface(app: &SoundApp, painter: &egui::Painter, img: Rect, pic: O
             },
         }
     };
-    if let Some(m) = msg {
-        let text = message_galley(painter, m, img);
-        painter.galley(img.center() - text.size() / 2.0, text, Color32::from_gray(170));
-    }
+    let m = msg?;
+    let text = message_galley(painter, m.clone(), img);
+    let fits = message_fits(&text, img);
+    painter.with_clip_rect(img.intersect(painter.clip_rect())).galley(img.center() - text.size() / 2.0, text, Color32::from_gray(170));
+    (!fits).then_some(m)
+}
+
+/// Whether a laid-out message lies inside the picture.
+fn message_fits(text: &egui::Galley, img: Rect) -> bool {
+    text.size().x <= img.width() && text.size().y <= img.height()
 }
 
 /// A message over the picture (offline, unsupported, an error), wrapped to the picture's width so
@@ -85,10 +99,11 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
         .default_size(vec2(480.0, 480.0 / aspect + 28.0))
         .resizable(true)
         .show(ctx, |ui| {
+            let mut status = None;
             ui.horizontal(|ui| {
                 crate::widgets::checkbox(ui, &mut burn, crate::localization::text("Timecode burn-in"));
                 let text = video_status_text(app, pic.as_ref());
-                ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150)));
+                status = Some(ui.label(egui::RichText::new(text).font(regular(10.5)).color(Color32::from_gray(150))));
             });
             let avail = ui.available_rect_before_wrap();
             let (r, _) = ui.allocate_exact_size(avail.size().max(vec2(64.0, 36.0)), Sense::hover());
@@ -101,7 +116,10 @@ fn video(app: &mut SoundApp, ctx: &egui::Context) {
                 w = h * aspect;
             }
             let img = Rect::from_center_size(r.center(), vec2(w, h));
-            draw_video_surface(app, &painter, img, pic.as_ref(), on);
+            // A message too long for the picture stays readable in the status row's tooltip.
+            if let (Some(full), Some(status)) = (draw_video_surface(app, &painter, img, pic.as_ref(), on), status.take()) {
+                status.on_hover_text(full);
+            }
             if burn {
                 let tc = s.format_position(pos, TimeFormat::Timecode);
                 let size = (h / 12.0).clamp(10.0, 36.0);
@@ -222,7 +240,7 @@ fn universe(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{message_galley, strip_position, thumb_xs};
+    use super::{message_fits, message_galley, strip_position, thumb_xs};
 
     /// The unsupported-codec reason, as `craft-video` words it for HEVC, fits a narrow picture.
     #[test]
@@ -236,6 +254,22 @@ mod tests {
             assert!(text.size().x <= img.width(), "{} wider than {}", text.size().x, img.width());
             assert!(text.rows.len() > 1, "wrapped onto more than one line");
             assert_eq!(text.text(), message, "nothing is cut");
+            assert!(message_fits(&text, img), "fits the 240 x 135 picture");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A short portrait window leaves a picture narrower than the minimum wrap width: the message
+    /// does not fit, which is what makes the window offer it in full outside the picture.
+    #[test]
+    fn a_message_too_tall_for_a_short_portrait_picture_does_not_fit() {
+        let message = "unsupported: hevc pictures are not supported yet (H.264, ProRes and Motion JPEG are)".to_string();
+        let img = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(7.2, 36.0));
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = message_galley(ui.painter(), message.clone(), img);
+            assert!(!message_fits(&text, img), "{:?} fits {:?}", text.size(), img.size());
+            assert_eq!(text.text(), message, "nothing is cut from the layout");
         });
         out.textures_delta.clear();
     }
