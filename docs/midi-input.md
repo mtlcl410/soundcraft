@@ -79,7 +79,8 @@ takes what it plays even when no device is connected.
 While the transport is stopped, a click (or Space or Enter) also step-enters the note into the
 selected MIDI clip at the insertion point and moves on by an eighth note; during playback or a
 record pass a key only plays.
-Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
+Closing the window ends the notes it holds; during a record pass they end there in the take,
+which stays complete (closing the window is not lost input). A device whose own port is called *MIDI Keyboard*
 stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
 
 ## 4. Record

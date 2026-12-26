@@ -100,13 +100,22 @@ impl SoundApp {
         // Events the audio thread could not hand over (this thread fell behind).
         let uncollected = self.midi_take_lost.saturating_add(u64::from(feed.take_recorded_lost()));
         self.midi_take_lost = 0;
+        let devices: Vec<String> = (0..soundcraft_mix::MAX_MIDI_PORTS)
+            .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
+            .collect();
+        // The MIDI Keyboard window's port loses its input when the user closes the window
+        // (`MidiFeed::set_keyboard_open`): its held keys end there, but nothing was dropped and
+        // the take is complete. A device port that loses input still makes the take incomplete.
+        let window = |port: u8| devices.get(usize::from(port)).is_some_and(|n| n == crate::panels::windows::KEYBOARD_PORT);
         let events: Vec<MidiTakeEvent> = self
             .midi_take
             .drain(..)
             .map(|e| MidiTakeEvent {
                 at: e.at,
                 device: e.port,
-                status: if e.is_lost() {
+                status: if e.is_lost() && window(e.port) {
+                    MidiTakeEvent::CLOSED
+                } else if e.is_lost() {
                     MidiTakeEvent::LOST
                 } else if e.is_wrap() {
                     MidiTakeEvent::WRAP
@@ -116,9 +125,6 @@ impl SoundApp {
                 data1: e.data1,
                 data2: e.data2,
             })
-            .collect();
-        let devices: Vec<String> = (0..soundcraft_mix::MAX_MIDI_PORTS)
-            .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
             .collect();
         let pass = pass_with_known_stop(pass, uncollected);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
@@ -306,6 +312,45 @@ mod tests {
         assert!(midi_pass_waits(true, 1));
         assert!(!midi_pass_waits(true, 0), "no MIDI track was recorded");
         assert!(!midi_pass_waits(false, 2), "no engine takes MIDI in");
+    }
+
+    /// Closing the MIDI Keyboard window while recording is the user's own act: the key it held
+    /// ends at the close, a device's note after it is recorded, and the take is complete. A
+    /// device that loses its input still makes the take incomplete.
+    #[test]
+    fn closing_the_midi_keyboard_window_while_recording_does_not_make_the_take_incomplete() {
+        use soundcraft_playback::midi::{KEYBOARD_PORT, RecordedMidi};
+        let take = |lost_on_device: bool| {
+            let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", serde_json::json!({"kind": "instrument"})).unwrap();
+            let keys = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", serde_json::json!({"tracks": [keys.0], "value": true})).unwrap();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["loopMIDI Port".into()]));
+            let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+            let (window, device) = (feed.ports().assign(KEYBOARD_PORT), feed.ports().assign("loopMIDI Port"));
+            let entry = |at: super::Samples, port: u8, status: u8, data1: u8, data2: u8| RecordedMidi { at, port, status, data1, data2 };
+            app.midi_take_inputs = soundcraft_engine::io::midi_record_inputs(&app.engine);
+            app.midi_take = vec![
+                entry(0, window, 0x90, 60, 100),
+                // The window closes with its key down.
+                entry(24_000, window, RecordedMidi::LOST, 0, 0),
+                entry(48_000, device, 0x90, 62, 100),
+                entry(60_000, device, 0x80, 62, 0),
+            ];
+            if lost_on_device {
+                app.midi_take.push(entry(72_000, device, RecordedMidi::LOST, 0, 0));
+            }
+            let (clips, problem) = app.finish_midi_take(Range::new(0, 96_000), false, true, MidiPass::Linear);
+            let clip = app.engine.session().track(keys).unwrap().clips().first().expect("the take made a clip").clone();
+            let soundcraft_model::ClipContent::Midi { sequence } = clip.content else { panic!("not a MIDI clip") };
+            let notes: Vec<(u8, i64, i64)> = sequence.notes.iter().map(|n| (n.pitch, n.start, n.length)).collect();
+            (clips, problem, notes)
+        };
+        let (clips, problem, notes) = take(false);
+        assert_eq!((clips, problem), (1, None), "the take is complete");
+        assert_eq!(notes, [(60, 0, 960), (62, 1920, 480)], "the window's key ends at the close; the device's note is recorded");
+        let (_, problem, _) = take(true);
+        assert!(problem.is_some_and(|p| p.contains("was dropped")), "a device's lost input is still reported");
     }
 
     #[test]

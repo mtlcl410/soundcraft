@@ -28,7 +28,9 @@
 //! - While recording, that point goes into the take as a [`RecordedMidi::LOST`] entry: the notes
 //!   the port held end there. Recorded events that do not fit the queue to the UI thread are
 //!   counted ([`MidiFeed::take_recorded_lost`]) and followed by such an entry for all ports.
-//!   The UI reports a take with either as incomplete.
+//!   The UI reports a take with either as incomplete, except for the mark of the MIDI Keyboard
+//!   window's port, which loses its input when the user closes the window
+//!   ([`MidiFeed::set_keyboard_open`]): its notes end there, but nothing was dropped.
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
