@@ -729,3 +729,75 @@ fn tab_from_the_window_start_reaches_a_key_that_then_plays() {
     assert_eq!(sent(&h), (2, Some((0x80, 60, 0))));
     assert!(!h.state().engine.transport.playing, "Space on a key does not start the transport");
 }
+
+/// The number of Tab presses from where the focus is now to the MIDI Keyboard window's key C3.
+fn tabs_to_c3(h: &mut Harness<'_, SoundApp>) -> usize {
+    let key_focused = |h: &Harness<'_, SoundApp>| {
+        h.query_by(|n: &egui_kittest::kittest::AccessKitNode<'_>| n.is_focused() && n.role() == Role::Button && n.label().is_some_and(|l| l == "C3"))
+            .is_some()
+    };
+    let mut tabs = 0;
+    while !key_focused(h) {
+        assert!(tabs < 200, "Tab did not reach the keyboard in {tabs} presses");
+        h.key_press(Key::Tab);
+        h.run_steps(3);
+        tabs += 1;
+    }
+    tabs
+}
+
+/// Whether a button (a MIDI Keyboard key, say) has the keyboard focus. Otherwise the focus is on
+/// the session view or nowhere, and Space is the transport's.
+fn button_focused(h: &Harness<'_, SoundApp>) -> bool {
+    h.query_by(|n: &egui_kittest::kittest::AccessKitNode<'_>| n.is_focused() && n.role() == Role::Button).is_some()
+}
+
+fn space(h: &mut Harness<'_, SoundApp>, pressed: bool) {
+    h.event(Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+/// A focused key takes Space as a click would, whether the transport is stopped or recording:
+/// Space plays the key and the pass goes on, with the key focused before the pass started or
+/// during it. With no key focused, Space still stops the pass and plays nothing.
+#[test]
+fn space_on_a_focused_key_plays_it_while_recording() {
+    let (mut h, synth, _) = recording_harness();
+    arm(&mut h, synth, true);
+    h.state_mut().ui.show_midi_keyboard = true;
+    h.run_steps(3);
+    assert!(!button_focused(&h));
+    // Focused while stopped, then the pass starts by command: the key keeps the focus.
+    let stopped_tabs = tabs_to_c3(&mut h);
+    h.state_mut().run("transport.record", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    assert!(h.get_by_role_and_label(Role::Button, "C3").is_focused(), "starting the pass leaves the focus on the key");
+    let before = sent(&h).0;
+    space(&mut h, true);
+    assert_eq!(sent(&h), (before + 1, Some((0x90, 60, 100))), "Space plays the focused key");
+    assert!(h.state().engine.transport.recording, "and the pass goes on: {}", h.state().ui.status);
+    space(&mut h, false);
+    assert_eq!(sent(&h), (before + 2, Some((0x80, 60, 0))));
+    assert!(h.state().engine.transport.recording);
+    // Escape takes the focus off the key: Space is the transport's again and stops the pass.
+    press(&mut h, Key::Escape);
+    assert!(!button_focused(&h), "no key has the focus");
+    press(&mut h, Key::Space);
+    assert!(!h.state().engine.transport.recording, "Space with no key focused stops the pass");
+    assert_eq!(sent(&h).0, before + 2, "and plays no key");
+    h.run_steps(5);
+    // The pass starts with nothing focused, and Tab reaches the key during it.
+    assert!(!button_focused(&h));
+    h.state_mut().run("transport.record", serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.transport.recording, "{}", h.state().ui.status);
+    let recording_tabs = tabs_to_c3(&mut h);
+    eprintln!("Tab presses from no focus to C3: stopped {stopped_tabs}, recording {recording_tabs}");
+    let before = sent(&h).0;
+    space(&mut h, true);
+    assert_eq!(sent(&h), (before + 1, Some((0x90, 60, 100))), "Space plays the key Tab reached during the pass");
+    assert!(h.state().engine.transport.recording, "and the pass goes on: {}", h.state().ui.status);
+    space(&mut h, false);
+    assert!(h.state().engine.transport.recording);
+}
