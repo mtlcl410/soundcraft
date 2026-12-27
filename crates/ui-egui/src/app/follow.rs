@@ -516,6 +516,34 @@ mod tests {
         assert_eq!(lost_input(&away).as_deref(), Some(MIC), "waited for, to open once the output runs");
     }
 
+    /// Choosing another input (Apply) ends the wait for the missing one, and its "reopens it when
+    /// it is back" leaves the status line, also while nothing asks for the new input yet (on two
+    /// devices it opens only for a track that records or monitors).
+    #[test]
+    fn choosing_another_input_ends_the_wait_and_its_status() {
+        const GONE: &str = "No Such Mic 1234";
+        let mut app = app(Some(GONE));
+        app.recorder = None;
+        app.open_input = opens_the_mic;
+        app.ensure_input();
+        assert_eq!(lost_input(&app).as_deref(), Some(GONE));
+        assert!(app.ui.status.contains(GONE), "{}", app.ui.status);
+        app.open_devices = |session, _| {
+            let mut p = Player::without_device(session);
+            p.silent = false;
+            p.device_name = "Speakers".into();
+            (p, None)
+        };
+        let mut cfg = app.ui.audio.clone();
+        cfg.input = Some(MIC.into());
+        app.apply_audio_config(cfg).unwrap();
+        assert!(app.audio_lost().is_null());
+        assert!(!app.ui.status.contains(GONE), "{}", app.ui.status);
+        app.ensure_input();
+        assert_eq!(app.recorder.as_ref().map(|r| r.device_name.as_str()), Some(MIC));
+        assert!(!app.ui.status.contains(GONE), "{}", app.ui.status);
+    }
+
     /// Reconnect looks for an input waited for at once, and the wait goes on while it is away.
     #[test]
     fn reconnect_keeps_waiting_for_an_input_still_away() {

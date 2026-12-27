@@ -28,7 +28,11 @@ impl SoundApp {
         // A device the user chooses now: a silence from here on is not the lost one's, and an
         // input waited for is no longer (the new choice opens as any does).
         self.signal.lost = None;
-        self.input_wait = None;
+        // Its "reopens it when it is back" goes with the wait: the new input may open only once a
+        // track asks for it, and then says why if it does not.
+        if self.input_wait.take().is_some() {
+            self.device_back(Side::Input);
+        }
         self.input_back_at = None;
         self.ui.audio = cfg;
         self.auto_reopens.clear();
