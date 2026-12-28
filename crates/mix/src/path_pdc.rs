@@ -1,6 +1,7 @@
 //! Bounded path compensation for acyclic Aux/Folder graphs.
 use super::routing::{processing_order, structure_fingerprint};
 use super::send_automation::SignalAge;
+use super::strip::AheadLine;
 use super::{BusId, ChannelFormat, Route, Session, TrackId, is_aux, is_live};
 use std::collections::HashMap;
 
@@ -198,6 +199,12 @@ struct Edge {
     delay: usize,
     warm_output: bool,
     ring: Ring,
+    /// On a track's route to an output path other than the main mix's: where its live input waits
+    /// what it keeps of the delay to meet its dry copy on the main mix (`MixEngine::kept_wait`),
+    /// written ahead so a change of that wait plays nothing twice. Made with the plan.
+    live: Option<AheadLine>,
+    /// How long live input waits in `live` in the next [`PreparedPathPdc::add`].
+    kept: usize,
 }
 
 struct Node {
@@ -324,7 +331,13 @@ impl PreparedPathPdc {
                     Route::Hardware(name) => Route::Hardware(name.to_ascii_lowercase()),
                     other => other.clone(),
                 };
-                edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch));
+                // A track's route to an output path other than the main mix's has a line for its live
+                // input as well, within the same budget.
+                let live = !is_aux(t) && target > s.busses.len();
+                if live {
+                    total_channels = total_channels.checked_add(ch)?;
+                }
+                edge_meta.push((Key { track: t.id, slot, dest, format: fmt }, target, nodes.len(), ch, live));
             }
             nodes.push(Node { aux: is_aux(t), track: t.id, input, first, end: edge_meta.len(), arrival: 0, intrinsic: 0, held: 0 });
         }
@@ -349,7 +362,7 @@ impl PreparedPathPdc {
             for bus in nodes.iter().filter_map(|n| n.input) {
                 returns[bus] = true;
             }
-            let channels: usize = edge_meta.iter().filter(|(_, dest, _, _)| returns[*dest]).map(|(_, _, _, ch)| ch).sum();
+            let channels: usize = edge_meta.iter().filter(|(_, dest, _, _, _)| returns[*dest]).map(|(_, _, _, ch, _)| ch).sum();
             let slack = budget - total_channels * capacity;
             if channels > slack / (super::strip::DELAY_ROOM - capacity) {
                 returns.clear();
@@ -359,20 +372,31 @@ impl PreparedPathPdc {
         if tracks.len() != nodes.len() {
             return None;
         }
-        let edge_indices = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| ((k.track, k.slot), i)).collect();
-        let histories = edge_meta.iter().enumerate().map(|(i, (k, _, _, _))| (k.clone(), i)).collect();
+        let edge_indices = edge_meta.iter().enumerate().map(|(i, (k, _, _, _, _))| ((k.track, k.slot), i)).collect();
+        let histories = edge_meta.iter().enumerate().map(|(i, (k, _, _, _, _))| (k.clone(), i)).collect();
         let mut spare = retired.into_iter().flat_map(|p| p.edges);
-        let feeds_main = edge_meta.iter().any(|(_, dest, _, _)| *dest == 0);
+        let feeds_main = edge_meta.iter().any(|(_, dest, _, _, _)| *dest == 0);
         let edges = edge_meta
             .into_iter()
-            .map(|(key, dest, src, ch)| {
+            .map(|(key, dest, src, ch, live)| {
                 let capacity = if returns.get(dest) == Some(&true) { super::strip::DELAY_ROOM } else { capacity };
-                let mut ring = match spare.next() {
-                    Some(e) if e.ring.capacity == capacity && e.key.format.channels() == ch => e.ring,
-                    _ => Ring::new(ch, capacity),
+                let old = spare.next();
+                let old_live = old.as_ref().and_then(|e| e.live.as_ref()).is_some_and(|l| l.has_room_for(capacity, ch));
+                let (mut ring, mut kept) = match old {
+                    Some(e) if e.ring.capacity == capacity && e.key.format.channels() == ch => (e.ring, e.live),
+                    Some(e) => (Ring::new(ch, capacity), e.live),
+                    None => (Ring::new(ch, capacity), None),
                 };
                 ring.reset();
-                Edge { key, dest, src, delay: 0, warm_output: false, ring }
+                let live = live.then(|| match kept.take() {
+                    Some(mut line) if old_live => {
+                        line.clear();
+                        line
+                    }
+                    // Its waits stay below the capacity (`solve`).
+                    _ => AheadLine::with_room(capacity, ch),
+                });
+                Edge { key, dest, src, delay: 0, warm_output: false, ring, live, kept: 0 }
             })
             .collect();
         Some(Self {
@@ -586,6 +610,19 @@ impl PreparedPathPdc {
     pub(crate) fn edge(&self, id: TrackId, slot: usize) -> Option<usize> {
         self.edge_indices.get(&(id, slot)).copied()
     }
+    /// How long live input on the edge waits in its next [`PreparedPathPdc::add`], to meet its dry
+    /// copy on the main mix (`MixEngine::kept_wait`); none on an edge without a live line.
+    pub(crate) fn keep_live(&mut self, edge: usize, kept: usize) {
+        self.edges[edge].kept = kept;
+    }
+    /// How long the edge delays what is not live input.
+    pub(crate) fn delay(&self, edge: usize) -> usize {
+        self.edges[edge].delay
+    }
+    /// The latency of a track's own inserts, as the plan was given it.
+    pub(crate) fn latency(&self, id: TrackId) -> Option<usize> {
+        self.tracks.get(&id).map(|&i| self.nodes[i].intrinsic)
+    }
     #[cfg(test)]
     pub(crate) fn send_waits(&self, id: TrackId, slot: usize) -> bool {
         self.edge(id, slot + 1).is_some_and(|i| self.edges[i].delay > 0)
@@ -611,6 +648,7 @@ impl PreparedPathPdc {
         heard: std::ops::Range<usize>,
     ) -> SignalAge {
         let e = &mut self.edges[edge];
+        let kept = e.kept;
         // Offline/reset must output silence during true preroll; the backing storage is
         // zeroed when allocated and invalidated in-place on explicit transport resets.
         // A new send has no earlier contribution. Passing it through now and
@@ -618,13 +656,20 @@ impl PreparedPathPdc {
         let channels = if e.ring.front_only { 2 } else { e.key.format.channels() };
         let src = &self.scratch[..channels];
         let dst = &mut dst[..channels];
+        // A monitored input that meets its dry copy on the main mix waits `kept` in the edge's live
+        // line, and the line plays out what it holds after the input stops.
+        let live = e.live.as_mut().filter(|line| kept > 0 || !line.is_empty());
         if !heard.is_empty() {
             // As in DelayLine::process_around, monitor only the punched span
             // directly. Never feed live samples back into playback history.
             e.ring.add(e.delay, src, dst, 0..heard.start, e.warm_output);
-            for (input, output) in src.iter().zip(&mut *dst) {
-                for (y, x) in output[heard.clone()].iter_mut().zip(&input[heard.clone()]) {
-                    *y += *x;
+            if let Some(line) = live {
+                line.mix_live(src, dst, frames, heard.clone(), kept);
+            } else {
+                for (input, output) in src.iter().zip(&mut *dst) {
+                    for (y, x) in output[heard.clone()].iter_mut().zip(&input[heard.clone()]) {
+                        *y += *x;
+                    }
                 }
             }
             e.ring.reset();
@@ -634,6 +679,9 @@ impl PreparedPathPdc {
             return source_age.delayed(e.delay);
         }
         let (shifted, warmup) = e.ring.add(e.delay, src, dst, 0..frames, e.warm_output);
+        if let Some(line) = live {
+            line.mix_live(src, dst, frames, 0..0, kept);
+        }
         e.warm_output &= e.ring.valid < e.delay;
         // While bypassed, keep the strip clock even on a silent block.
         if self.bypassed {
@@ -656,6 +704,7 @@ impl PreparedPathPdc {
             for edge in &mut self.edges[node.first..node.end] {
                 edge.ring.reset();
                 edge.ring.discard_input = true;
+                edge.live.iter_mut().for_each(AheadLine::clear);
             }
         }
     }
@@ -685,6 +734,7 @@ impl PreparedPathPdc {
         for e in &mut self.edges {
             e.warm_output = false;
             e.ring.reset();
+            e.live.iter_mut().for_each(AheadLine::clear);
         }
     }
     // Only infer a slot move for one unambiguous send on both sides.
@@ -710,6 +760,12 @@ impl PreparedPathPdc {
             if let Some(i) = source {
                 self.edges[j].warm_output = old.edges[i].warm_output;
                 self.edges[j].ring.inherit(&mut old.edges[i].ring);
+                // What a live line still holds plays on from the new plan's, when it has the same room.
+                if let (Some(new), Some(old)) = (&mut self.edges[j].live, &mut old.edges[i].live)
+                    && old.has_room_for(new.room(), new.bufs.len())
+                {
+                    std::mem::swap(new, old);
+                }
             }
         }
     }

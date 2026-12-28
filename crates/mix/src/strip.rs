@@ -553,6 +553,10 @@ impl DelayLine {
     }
 
     /// Whether [`DelayLine::reserve`] finds its room on `ch` channels made.
+    /// How many frames its rings hold.
+    pub(crate) fn room(&self) -> usize {
+        self.bufs.first().map_or(0, Vec::len)
+    }
     pub(crate) fn has_room(&self, ch: usize) -> bool {
         self.bufs.len() == ch && self.has_rings()
     }
@@ -642,6 +646,59 @@ impl AheadLine {
             }
             self.now = 0;
         }
+    }
+    /// A line of `ch` channels with room for delays below `frames`. Allocates: for the control side.
+    pub(crate) fn with_room(frames: usize, ch: usize) -> Self {
+        let mut line = Self::default();
+        line.make_room(frames, ch);
+        line
+    }
+    /// How many frames its rings hold.
+    pub(crate) fn room(&self) -> usize {
+        self.bufs.first().map_or(0, Vec::len)
+    }
+    /// Whether it has `ch` rings with room for delays below `frames`.
+    pub(crate) fn has_room_for(&self, frames: usize, ch: usize) -> bool {
+        self.bufs.len() == ch && self.room() >= frames
+    }
+    /// Grow its rings to hold delays below `frames`, if it has rings at all: the plain line it stands
+    /// for has just grown, so a switch to it later finds the room made. Keeps what it holds.
+    pub(crate) fn keep_up(&mut self, frames: usize) {
+        if self.has_rings() && frames > self.room() {
+            self.make_room(frames, self.bufs.len());
+        }
+    }
+    /// Add to `dst` what it plays in the next `frames`, after writing the frames of `src` in `live`
+    /// `kept` frames ahead (below its room); nothing else is written, and a slot is emptied as it is
+    /// played, so what it holds plays out once after the live frames stop. Only its own channels,
+    /// and no allocation.
+    pub(crate) fn mix_live(&mut self, src: &[Vec<f32>], dst: &mut [Vec<f32>], frames: usize, live: std::ops::Range<usize>, kept: usize) {
+        let cap = self.room();
+        let live = live.start.min(frames)..live.end.min(frames);
+        if cap == 0 || (self.reach == 0 && live.is_empty()) {
+            return;
+        }
+        let kept = kept.min(cap - 1);
+        let now = self.now;
+        for (c, ring) in self.bufs.iter_mut().enumerate() {
+            let input = src.get(c);
+            let mut out = dst.get_mut(c);
+            for i in 0..frames {
+                if live.contains(&i)
+                    && let Some(&x) = input.and_then(|x| x.get(i))
+                    && let Some(w) = ring.get_mut((now + i + kept) % cap)
+                {
+                    *w = x;
+                }
+                let played = ring.get_mut((now + i) % cap).map(std::mem::take).unwrap_or(0.0);
+                if let Some(y) = out.as_deref_mut().and_then(|o| o.get_mut(i)) {
+                    *y += played;
+                }
+            }
+        }
+        let reach = if live.is_empty() { self.reach } else { self.reach.max(live.end + kept) };
+        self.now = (now + frames) % cap;
+        self.reach = reach.saturating_sub(frames);
     }
     /// Nothing written is waiting to play.
     pub(crate) fn is_empty(&self) -> bool {
@@ -739,7 +796,7 @@ impl AheadLine {
         }
         let ch = self.bufs.len();
         line.set(len, ch);
-        line.load(len, |c, j| {
+        line.load(line.len, |c, j| {
             let ring = self.bufs.get_mut(c)?;
             let cap = ring.len();
             if cap == 0 || j >= self.reach {
