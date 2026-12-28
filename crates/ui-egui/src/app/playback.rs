@@ -923,10 +923,13 @@ impl SoundApp {
     /// less than a round: the pass stopped at the first place at or after it that `rendered`
     /// folds to. The take holds up to there once its tail is in (`punch_frames`), and its last
     /// round ends there. `None` without a loop pass, before the loop start (a Stop in the
-    /// pre-roll) or without an input.
+    /// pre-roll) or without an input. With a player, where the player is: the UI's copy
+    /// (`rendered`) is a frame behind, so just after the loop goes round it is still near the loop
+    /// end, and the later of the two is the older one.
     fn loop_end(&self, rendered: Samples) -> Option<Samples> {
         let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0)?;
         let punch = self.punch?;
+        let rendered = self.player.as_ref().map_or(rendered, |p| p.position());
         if rendered < punch.start {
             return None;
         }
@@ -5606,6 +5609,12 @@ mod tests {
     /// taken in `heard` frames when Stop comes at `stop` (folded into the loop), and `after` more
     /// in its tail. The clips it leaves, as (start, length).
     fn loop_take_stopped(name: &str, heard: usize, stop: Samples, after: usize) -> Vec<(Samples, Samples)> {
+        loop_take_stopped_with_player(name, heard, stop, None, after)
+    }
+
+    /// [`loop_take_stopped`] with a player at `player_at` when `Some`, while the UI's copy of the
+    /// position is still `stop`.
+    fn loop_take_stopped_with_player(name: &str, heard: usize, stop: Samples, player_at: Option<Samples>, after: usize) -> Vec<(Samples, Samples)> {
         let dir = std::env::temp_dir().join(format!("soundcraft-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5635,6 +5644,11 @@ mod tests {
             rate: 48_000,
             takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
         });
+        if let Some(at) = player_at {
+            let player = soundcraft_playback::Player::new(app.engine.session_arc());
+            player.locate(at);
+            app.player = Some(player);
+        }
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
         app.engine.transport.position = stop;
@@ -5661,6 +5675,16 @@ mod tests {
         assert_eq!(clips, [(48_000, 48_000), (48_000, 28_800)]);
         let clips = loop_take_stopped("loop-tail-midpoint", 71_520, 71_520, 142 + 2_400);
         assert_eq!(clips, [(48_000, 48_000)], "stopped at 0.49 of the second round");
+    }
+
+    /// A Stop in the frame just after the loop goes round: the player is 100 into the third round
+    /// while the UI's copy is still 95 900, near the loop end, and the input is 960 behind. Both
+    /// finished rounds stay whole; the third, stopped before its middle, is discarded.
+    #[test]
+    fn a_stop_in_the_frame_after_the_loop_goes_round_keeps_the_finished_round_whole() {
+        let heard = 2 * 48_000 + 100 - 960;
+        let clips = loop_take_stopped_with_player("loop-stop-after-wrap", heard, 95_900, Some(48_100), 960 + 142);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 48_000)]);
     }
 
     /// A loop whose round is short beside how far the input lags: the rounds gone by are counted
