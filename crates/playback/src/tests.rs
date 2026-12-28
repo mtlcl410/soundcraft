@@ -7575,6 +7575,7 @@ fn each_stamp_names_its_first_frame_across_loop_wraps_when_resampling() {
         let t0 = Instant::now();
         let at = |k: u32| t0 + Duration::from_secs_f64(f64::from(k) * 256.0 / device_rate);
         let mut worst = (0.0f64, 0u32, 0.0f64);
+        let mut seen = 0u32;
         for k in 0..400u32 {
             st.callback_at = Some(at(k));
             st.fill(&mut [0.0; 512], 2);
@@ -7584,6 +7585,7 @@ fn each_stamp_names_its_first_frame_across_loop_wraps_when_resampling() {
                 s = 1_000.0 + (s - 1_000.0).rem_euclid(1_000.0);
             }
             let Some((h, _)) = st.shared.heard.heard_at(s, 48_000.0) else { continue };
+            seen += 1;
             let want = at(k) + Duration::from_micros(6_750);
             let err = if h.at >= want { h.at.duration_since(want).as_secs_f64() } else { -want.duration_since(h.at).as_secs_f64() };
             // Sample error, in session samples.
@@ -7592,6 +7594,8 @@ fn each_stamp_names_its_first_frame_across_loop_wraps_when_resampling() {
                 worst = (err, k, s);
             }
         }
+        // A stamp after the first callback: none missing would let every check pass unseen.
+        assert!(seen >= 399, "device {device_rate} speed {speed}: stamps seen in {seen} of 400 callbacks");
         assert!(worst.0.abs() < 0.01, "device {device_rate} speed {speed}: worst error {worst:?} (samples, callback, sample)");
     }
 }
