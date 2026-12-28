@@ -181,7 +181,8 @@ Nothing is kept while the transport stands still. A key still down at Stop gets 
 or nothing was kept). Where the MIDI input itself dropped messages, a key held on that port ends
 there, and that counts as lost too. A record pass empties it, and so does Retrospective Record once
 it made a clip, so a second Retrospective Record adds nothing. Made while the transport still plays,
-it starts over from the playhead: what you play next is kept for the next one. Punching out while
+it starts over from the playhead: what you play next is kept for the next one, and a key still
+held then ends at the playhead in this clip and goes on from there in the next. Punching out while
 the transport plays on starts it over from there, and so does a record pass that ends as the
 transport goes on from somewhere else. Opening or starting another session lets it go. Input Quantize applies, on the
 session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
