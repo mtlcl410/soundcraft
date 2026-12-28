@@ -4649,6 +4649,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);

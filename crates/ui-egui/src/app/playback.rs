@@ -571,6 +571,7 @@ impl SoundApp {
             placement_offset,
             record_offset: self.ui.record_offset,
             rate,
+            loop_end: None,
             takes,
         });
         if let Some(root) = self.autosave_dir.clone() {
@@ -816,7 +817,17 @@ impl SoundApp {
                 )
             })
             .flatten();
-        let frames = audio_punch.then(|| self.punch_frames()).flatten();
+        // Where the pass stopped is read once: the frames the tail waits for and where the take's
+        // last round ends go by the same place, though the audio thread may render on meanwhile.
+        let end = self.take_end(midi_pass, false);
+        let frames = audio_punch.then(|| self.punch_frames_until(end.stopped_at, end.loop_end)).flatten();
+        // The plan keeps where a loop pass stopped, so a take recovery places ends there too.
+        if let Some(plan) = self.take_plan.as_mut().filter(|p| p.pass.is_some() && p.loop_end != end.loop_end) {
+            plan.loop_end = end.loop_end;
+            if let Some(root) = self.autosave_dir.clone() {
+                self.queue_autosave(root);
+            }
+        }
         let short = frames.zip(self.recorder.as_ref()).is_some_and(|(needed, r)| r.taken() < needed);
         if wait.is_some() || short {
             // Waiting here would hold the frame: the round trip, and with the record offset at its
@@ -827,7 +838,7 @@ impl SoundApp {
             let period = self.recorder.as_ref().and_then(|r| r.input_period()).unwrap_or(DEFAULT_INPUT_PERIOD);
             let grace = (3 * period + device_round_trip(output, input).unwrap_or_default()).min(std::time::Duration::from_secs(1));
             let bound = until.checked_add(grace).unwrap_or(until);
-            self.take_tail = Some(TakeTail { until, frames, bound, end: self.take_end(midi_pass, false) });
+            self.take_tail = Some(TakeTail { until, frames, bound, end });
         } else if let Some(r) = &self.recorder {
             r.stop_capture();
         }
@@ -861,6 +872,9 @@ impl SoundApp {
         end.reached = std::mem::take(&mut self.punch_reached);
         match self.take_tail.as_mut() {
             Some(tail) => {
+                // Where the pass stopped as the tail was sized for it (`end_capture_at`).
+                end.stopped_at = tail.end.stopped_at;
+                end.loop_end = tail.end.loop_end;
                 tail.end = end;
                 // The transport goes elsewhere next: the take is finished before it does.
                 if cut {
@@ -927,15 +941,22 @@ impl SoundApp {
     /// to where the output stopped rendering when that was before it, at the input's rate. A loop
     /// recording's take covers every round up to where the output stopped. `None` without a punch
     /// or an input.
+    #[cfg(test)]
     fn punch_frames(&self) -> Option<u64> {
         let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
+        self.punch_frames_until(rendered, self.loop_end(rendered))
+    }
+
+    /// [`Self::punch_frames`] of a pass that stopped at `rendered`, a loop pass at `loop_end`
+    /// (see [`Self::loop_end`]).
+    fn punch_frames_until(&self, rendered: Samples, loop_end: Option<Samples>) -> Option<u64> {
         let punch = self.punch?;
         let recorder = self.recorder.as_ref()?;
         let input_rate = f64::from(recorder.sample_rate);
         let rate = self.engine.session().sample_rate.as_f64().max(1.0);
         let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
         let shift = self.placement_offset_logged(self.record_start, looped, self.ui.record_offset, false);
-        let end = match self.loop_end(rendered) {
+        let end = match loop_end {
             Some(end) => end,
             None if self.take_plan.as_ref().is_some_and(|p| p.pass.is_some()) => rendered,
             None => punch.end.min(rendered),
@@ -1074,6 +1095,7 @@ impl SoundApp {
             placement_offset: 0,
             record_offset: 0,
             rate: 0,
+            loop_end: None,
             takes: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
@@ -2646,6 +2668,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
         app.record_start = 120;
@@ -2730,6 +2753,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 }],
         });
         app.run("session.new", json!({"replace": true})).unwrap();
@@ -2783,7 +2807,7 @@ mod tests {
                 let header = soundcraft_engine::io::take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan = Some(Recording { start: 0, pass, punch, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
+            app.take_plan = Some(Recording { start: 0, pass, punch, placement_offset: 0, record_offset: 0, rate: 48_000, loop_end: None, takes });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
@@ -2832,7 +2856,8 @@ mod tests {
                 let header = take_header(&take.path, 48_000, 1, 1_000).unwrap();
                 std::fs::write(&take.path, [header, vec![0; 4_000]].concat()).unwrap();
             }
-            app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes });
+            app.take_plan =
+                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, loop_end: None, takes });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
             app.stop_play();
@@ -2865,8 +2890,16 @@ mod tests {
             // The take's file isn't there to be read.
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass, punch: Some(range), placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass,
+                punch: Some(range),
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: vec![take],
+            });
             app.punch = Some(range);
             app.start_play(0, None, pass.map(|_| range));
             app.engine.transport.recording = true;
@@ -2907,8 +2940,16 @@ mod tests {
         for how in ["session.open", "session.revert", "in the browser"] {
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: vec![take],
+            });
             let before = app.ui.announcements;
             match how {
                 "in the browser" => crate::dialogs::open_session_bytes(&mut app, "Song".into(), bytes.clone()),
@@ -2934,7 +2975,16 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            loop_end: None,
+            takes: vec![take],
+        });
         let waiting = app.take_plan.clone();
 
         assert!(app.run("session.open", json!({"path": song})).unwrap_err().contains("unsaved changes"));
@@ -2978,8 +3028,16 @@ mod tests {
             app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: vec![take],
+            });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
         }
@@ -2990,7 +3048,16 @@ mod tests {
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
         let take = Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1 };
-        app.take_plan = Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+        app.take_plan = Some(Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            loop_end: None,
+            takes: vec![take],
+        });
         app.recover(&gone);
         assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
         assert!(app.take_plan.is_some(), "the take still waits");
@@ -3032,6 +3099,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![Take { track, path, channels: 1 }],
             });
             app.start_play(0, None, None);
@@ -3085,6 +3153,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![Take { track, path, channels: 1 }],
             });
             app.start_play(0, None, None);
@@ -3127,6 +3196,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path, channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -3167,6 +3237,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path, channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -3365,6 +3436,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path, channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -3416,6 +3488,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         });
         app.start_play(120, None, None);
@@ -3462,6 +3535,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track, path: take.clone(), channels: 1 }],
         };
         app.record_start = 120;
@@ -3554,6 +3628,7 @@ mod tests {
             placement_offset,
             record_offset,
             rate: 48_000,
+            loop_end: None,
             takes: vec![take],
         });
         app
@@ -3595,6 +3670,7 @@ mod tests {
                 placement_offset: -record_offset,
                 record_offset,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             let end = TakeEnd { record_offset, ..app.take_end(None, false) };
@@ -3630,6 +3706,7 @@ mod tests {
             placement_offset: -96_000,
             record_offset: 96_000,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         let end = TakeEnd { record_offset: 96_000, ..app.take_end(None, false) };
@@ -3664,6 +3741,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1 }],
         });
         let points = |app: &SoundApp| {
@@ -3719,6 +3797,7 @@ mod tests {
                 placement_offset: -record_offset,
                 record_offset,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             app.advance_test_clock(std::time::Duration::ZERO);
@@ -4288,6 +4367,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             if half_speed {
@@ -4370,6 +4450,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             app.start_play(96_000, None, None);
@@ -4574,6 +4655,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             app.start_play(looped.start, None, Some(looped));
@@ -4915,6 +4997,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
@@ -4952,6 +5035,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
@@ -4984,8 +5068,16 @@ mod tests {
             // The take's file isn't there to be read.
             let track = app.engine.session().tracks[0].id;
             let take = Take { track, path: soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav")), channels: 1 };
-            app.take_plan =
-                Some(Recording { start: 0, pass: None, punch: None, placement_offset: 0, record_offset: 0, rate: 48_000, takes: vec![take] });
+            app.take_plan = Some(Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: vec![take],
+            });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
             let stopped = app.ui.status.clone();
@@ -5048,6 +5140,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1 }],
             });
             let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
@@ -5156,6 +5249,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
@@ -5355,6 +5449,7 @@ mod tests {
             placement_offset: -480,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.start_play(60_000, None, None);
@@ -5536,6 +5631,7 @@ mod tests {
             placement_offset: 480,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.advance_test_clock(std::time::Duration::ZERO);
@@ -5674,6 +5770,7 @@ mod tests {
             placement_offset: 142,
             record_offset: -142,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
         });
         if let Some(at) = player_at {
@@ -5759,6 +5856,7 @@ mod tests {
             placement_offset: 6_000,
             record_offset: -6_000,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: "Take_01.wav".into(), channels: 1 }],
         });
         app.engine.transport.position = 49_000;
@@ -5779,6 +5877,63 @@ mod tests {
         assert_eq!(loop_rounds(63_400 + 500, 0, 49_000, 4_800), 3, "input a little ahead");
         assert_eq!(loop_rounds(63_400 - 3_000, 0, 49_000, 4_800), 3, "3 000 behind, not reported");
         assert_eq!(loop_rounds(48_000, 0, 48_000, 4_800), 0, "stopped on the loop start");
+    }
+
+    /// A loop take in its tail: the autosaved plan holds where the pass stopped, and the frames
+    /// the tail waits for and the take's end come from that one place, though the player has moved
+    /// on (here round the loop again) before Stop's take is finished.
+    #[test]
+    fn a_loop_tail_keeps_one_stop_position_for_its_frames_its_end_and_its_plan() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-one-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = dir.join("Take_01.wav");
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -142;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.play_loop = app.punch;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(48_000),
+            punch: app.punch,
+            placement_offset: 142,
+            record_offset: -142,
+            rate: 48_000,
+            loop_end: None,
+            takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
+        });
+        let player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.locate(48_100);
+        app.player = Some(player);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_100;
+        // Stopped 100 into the third round, the input 960 behind.
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; 2 * 48_000 + 100 - 960]);
+        app.advance_test_clock(std::time::Duration::ZERO);
+        let midi_pass = app.end_capture();
+        // The audio thread renders on before the take is finished: round the loop to 48 600.
+        app.player.as_ref().unwrap().locate(48_600);
+        app.finish_recording(midi_pass);
+        let tail = app.take_tail.as_ref().expect("the take waits for its last round");
+        let (frames, end) = (tail.frames, tail.end.loop_end);
+        let planned = app.take_plan.as_ref().and_then(|p| p.loop_end);
+        finish_tail(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(end, Some(144_100));
+        assert_eq!(planned, Some(144_100), "the plan recovery would place by holds it");
+        assert_eq!(frames, Some(144_100 - 48_000 + 142));
     }
 
     /// A loop whose round is short beside how far the input lags: the rounds gone by are counted
@@ -5812,6 +5967,7 @@ mod tests {
             placement_offset: 2_400,
             record_offset: -2_400,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: "Take_01.wav".into(), channels: 1 }],
         });
         app.engine.transport.position = 49_000;
@@ -6017,6 +6173,7 @@ mod tests {
             placement_offset: -record_offset,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![take],
         });
         app.engine.transport.playing = true;
@@ -6166,6 +6323,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.to_path_buf(), channels: 1 }],
         });
         app.start_play(0, None, pass.map(|len| Range::new(0, len)));
@@ -6518,6 +6676,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1 }],
         });
         app.engine.transport.recording = true;
@@ -6573,6 +6732,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
             });
             app.engine.transport.recording = true;
@@ -6628,6 +6788,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1 }],
             });
             app.engine.transport.recording = true;
@@ -6666,6 +6827,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: if audio { vec![take] } else { Vec::new() },
             });
             app.engine.transport.recording = true;
@@ -6710,6 +6872,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             app.start_play(0, None, None);
@@ -6879,6 +7042,7 @@ mod tests {
                 placement_offset: 0,
                 record_offset: 0,
                 rate: 48_000,
+                loop_end: None,
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
             });
             app.start_play(0, None, None);
@@ -6925,6 +7089,7 @@ mod tests {
             placement_offset: 480,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.advance_test_clock(std::time::Duration::ZERO);
@@ -6979,6 +7144,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -7024,6 +7190,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -7061,6 +7228,7 @@ mod tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.start_play(0, None, None);
@@ -7112,6 +7280,7 @@ mod tests {
             placement_offset: 142,
             record_offset: -142,
             rate: 48_000,
+            loop_end: None,
             takes: vec![take],
         });
         app.engine.transport.playing = true;
@@ -7159,6 +7328,7 @@ mod tests {
             placement_offset: -record_offset,
             record_offset,
             rate: 48_000,
+            loop_end: None,
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
         });
         app.engine.transport.position = (frames as Samples).saturating_add(record_offset.min(0)).max(0);

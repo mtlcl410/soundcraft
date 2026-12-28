@@ -31,6 +31,11 @@ pub struct Recording {
     /// The input's sample rate, which the take files are written at.
     pub rate: u32,
     pub takes: Vec<Take>,
+    /// Where a loop recording's pass stopped, the rounds unfolded, once it has (see
+    /// [`finish_recording_until`]): its last round ends there wherever its take is placed, also by
+    /// recovery. Older plans, and passes that have not stopped, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_end: Option<Samples>,
 }
 
 /// One track's take file.
@@ -182,7 +187,7 @@ pub struct PlacedRecording {
 /// no clip (a loop take stopped before the middle of its first pass, or one whose file could not
 /// be read) adds no step.
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> PlacedRecording {
-    add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, (plan.pass, None), plan.punch, &[]).recording()
+    add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, (plan.pass, plan.loop_end), plan.punch, &[]).recording()
 }
 
 /// A take file that couldn't be read as its take was placed, which ended that take there, or whose
@@ -208,7 +213,7 @@ pub(crate) fn place_recording_reporting(
     takes: Vec<(TrackId, PathBuf)>,
     placed: &[PathBuf],
 ) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
-    let placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, (plan.pass, None), plan.punch, placed);
+    let placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, (plan.pass, plan.loop_end), plan.punch, placed);
     (placed.clips, placed.unread)
 }
 
@@ -236,14 +241,16 @@ pub fn finish_recording_keeping(e: &mut Engine, plan: &Recording, takes: Vec<(Tr
 }
 
 /// [`finish_recording_keeping`] for a loop recording whose pass stopped at `end` on the timeline its
-/// take is laid out on (the rounds unfolded): its last round ends there, whatever the take holds
-/// after it (the input its punch tail took in), and is kept only when that is past its middle.
+/// take is laid out on (the rounds unfolded; else the plan's [`Recording::loop_end`]): its last
+/// round ends there, whatever the take holds after it (the input its punch tail took in), and is
+/// kept only when that is past its middle. A plan left for recovery keeps that end.
 pub fn finish_recording_until(
     e: &mut Engine,
     plan: &Recording,
     takes: Vec<(TrackId, PathBuf)>,
     end: Option<Samples>,
 ) -> (PlacedRecording, Option<Recording>) {
+    let end = end.or(plan.loop_end);
     let not_covered = cover_unfinished(plan, &takes);
     let mut placed = add_recording_in(e, plan.start, (plan.placement_offset, plan.record_offset), takes, (plan.pass, end), plan.punch, &[]);
     for take in not_covered {
@@ -260,7 +267,7 @@ pub fn finish_recording_until(
     let retry = std::mem::take(&mut placed.retry);
     let placed = placed.recording();
     let kept: Vec<Take> = plan.takes.iter().filter(|t| retry.contains(&t.track)).cloned().collect();
-    let kept = (!kept.is_empty()).then(|| Recording { takes: kept, ..plan.clone() });
+    let kept = (!kept.is_empty()).then(|| Recording { takes: kept, loop_end: end, ..plan.clone() });
     if !unused.is_empty() {
         let unused: Vec<PathBuf> = unused.into_iter().map(|(_, path)| path).collect();
         for err in delete_takes(e, &unused) {
@@ -864,12 +871,54 @@ mod record_tests {
         write_take(&take, 700);
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
-        let plan =
-            Recording { start: 1_000, pass: Some(400), punch: None, placement_offset: -500, record_offset: 0, rate: 48_000, takes: Vec::new() };
+        let plan = Recording {
+            start: 1_000,
+            pass: Some(400),
+            punch: None,
+            placement_offset: -500,
+            record_offset: 0,
+            rate: 48_000,
+            loop_end: None,
+            takes: Vec::new(),
+        };
         place_recording(&mut e, &plan, vec![(vox, take)]);
         let t = |n: &str, start, len, at| (n.to_string(), start, len, at);
         assert_eq!(passes(&e, vox), [vec![t("Vox_01", 1_100, 300, 0)], vec![t("Vox_01", 1_000, 400, 300)]]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recovery places a loop take by the plan's loop end, as Stop does: a take of 71 520 frames
+    /// stopped there, with 142 of record offset and 2 400 its tail took in after Stop, keeps one
+    /// round; the second, stopped before its middle, is not laid out from the tail. A plan that
+    /// is saved keeps the end, and an older plan without one reads as none.
+    #[test]
+    fn a_recovered_loop_take_ends_where_its_pass_stopped() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-recovered-loop-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let take = dir.join("Audio Files/Vox_01.wav");
+        write_take(&take, 71_520 + 142 + 2_400);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let plan = Recording {
+            start: 48_000,
+            pass: Some(48_000),
+            punch: Some(Range::new(48_000, 96_000)),
+            placement_offset: 142,
+            record_offset: -142,
+            rate: 48_000,
+            loop_end: Some(48_000 + 71_520),
+            takes: Vec::new(),
+        };
+        let saved = serde_json::to_value(&plan).unwrap();
+        assert_eq!(serde_json::from_value::<Recording>(saved.clone()).unwrap(), plan);
+        let mut older = saved;
+        older.as_object_mut().unwrap().remove("loop_end");
+        assert_eq!(serde_json::from_value::<Recording>(older).unwrap().loop_end, None);
+        let (clips, unread) = place_recording_reporting(&mut e, &plan, vec![(vox, take)], &[]);
+        let placed = passes(&e, vox);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(unread.is_empty());
+        assert_eq!(clips.len(), 1, "{placed:?}");
     }
 
     /// A take file in a folder that can't be searched any more is still there: it is reported, not
@@ -1081,6 +1130,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         place_recording(&mut e, &plan, vec![(vox, take)]);
@@ -1170,6 +1220,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, take)]);
@@ -1197,6 +1248,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
 
@@ -1239,6 +1291,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: first.clone(), channels: 1 }],
         };
         assert_eq!(finish_recording(&mut e, &plan, vec![(vox, first.clone()), (vox, part.clone())]).clips.len(), 1);
@@ -1263,6 +1316,7 @@ mod record_tests {
             placement_offset: measured - record_offset,
             record_offset,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
         let early = dir.join("Vox_01.wav");
@@ -1308,6 +1362,7 @@ mod record_tests {
             placement_offset: -record_offset,
             record_offset,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
         // A 1 s punch from the punch-in.
@@ -1364,6 +1419,7 @@ mod record_tests {
             placement_offset: -record_offset,
             record_offset,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: path.to_path_buf(), channels: 1 }],
         };
         // Stopped 1.9 s in: a pass and most of a second.
@@ -1474,6 +1530,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
@@ -1497,6 +1554,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
@@ -1531,6 +1589,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
@@ -1574,6 +1633,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: saved.clone(), channels: 1 }, Take { track: bass, path: early.clone(), channels: 1 }],
         };
         // With one Undo level, deleting the tracks pushes the step that dropped the source out.
@@ -1613,6 +1673,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![Take { track: vox, path: take.clone(), channels: 1 }],
         };
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
@@ -1659,6 +1720,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
@@ -1695,7 +1757,7 @@ mod record_tests {
             let mut e = Engine::default();
             let vox = armed(&mut e, "Vox", "mono", "In 1");
             e.execute("setup.current_timecode", &json!({"timecode": "01:00:00:00"})).unwrap();
-            let plan = Recording { start: 96_000, pass, punch, placement_offset, record_offset, rate, takes: Vec::new() };
+            let plan = Recording { start: 96_000, pass, punch, placement_offset, record_offset, rate, loop_end: None, takes: Vec::new() };
             place_recording(&mut e, &plan, files.iter().map(|f| (vox, f.clone())).collect());
             let s = e.session();
             assert_eq!(s.format_position(0, soundcraft_time::TimeFormat::Timecode), "01:00:00:00");
@@ -1785,6 +1847,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
@@ -1818,6 +1881,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         };
         place_recording(&mut e, &plan, takes);
@@ -1919,6 +1983,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
@@ -1967,8 +2032,16 @@ mod record_tests {
         let mut e = Engine::default();
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         for (offset, placed) in [(693, ("Vox_01".to_string(), 1_000, 19_307, 693)), (-300, ("Vox_01".to_string(), 1_300, 20_000, 0))] {
-            let plan =
-                Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, record_offset: 0, rate: 48_000, takes: Vec::new() };
+            let plan = Recording {
+                start: 1_000,
+                pass: None,
+                punch: None,
+                placement_offset: offset,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: Vec::new(),
+            };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the moved take plays from its file");
             assert_eq!(passes(&e, vox), [vec![placed]], "offset {offset}");
@@ -1998,8 +2071,16 @@ mod record_tests {
         let vox = armed(&mut e, "Vox", "mono", "In 1");
         // (compensation on: the 142 samples the stamp included; off: none) -> where the pulse lands
         for (offset, pulse) in [(142, 5_000), (0, 5_142)] {
-            let plan =
-                Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, record_offset: 0, rate: 48_000, takes: Vec::new() };
+            let plan = Recording {
+                start: 1_000,
+                pass: None,
+                punch: None,
+                placement_offset: offset,
+                record_offset: 0,
+                rate: 48_000,
+                loop_end: None,
+                takes: Vec::new(),
+            };
             place_recording(&mut e, &plan, vec![(vox, path.clone())]);
             assert!(last_take(&e).1, "offset {offset}: the take plays from its file");
             let (_, start, _, source_offset) = passes(&e, vox)[0][0].clone();
@@ -2029,6 +2110,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: Vec::new(),
         };
         place_recording(&mut e, &plan, vec![(vox, path.clone())]);
@@ -2133,6 +2215,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![],
         };
         assert!(place_recording(&mut e, &plan, vec![(vox, take.clone())]).clips.is_empty());
@@ -2164,6 +2247,7 @@ mod record_tests {
             placement_offset: 0,
             record_offset: 0,
             rate: 48_000,
+            loop_end: None,
             takes: vec![],
         };
         let placed = place_recording(&mut e, &plan, vec![(vox, dir.join("Audio Files/Gone.wav"))]);
