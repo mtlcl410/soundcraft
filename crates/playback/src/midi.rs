@@ -258,12 +258,6 @@ impl RetroOwed {
             self.len += 1;
         }
     }
-
-    /// How many marks are owed.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
 }
 
 /// The place of the bit of `port` in the lost-ports mask ([`midi_port_bit`]): ports without an

@@ -4059,6 +4059,75 @@ fn what_is_played_as_a_range_plays_to_its_end_is_kept_ahead_of_its_stop() {
     assert!(retro.is_empty(), "{retro:?}");
 }
 
+/// A Stop the UI sends once it sees a range played to its end does not cut short what is still
+/// heard before the end: the Stop mark waits for the output latency.
+#[test]
+fn a_stop_after_a_range_played_to_its_end_waits_for_what_was_heard_before_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    st.shared.output_latency.observe(Some(std::time::Duration::from_millis(20)), 480, 48_000);
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: Some(1000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    // 5 ms after the end was rendered: heard 15 ms before the end.
+    feed.set_clock(5_001);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.set_clock(30_001);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, 0x90, midi::RetroMidi::STOP], "{retro:?}");
+}
+
+/// A Play the UI sends before it saw a range play to its end: no Stop mark of the old playback
+/// comes between, so a UI that takes the Play as the same playback going on keeps it.
+#[test]
+fn a_play_after_a_range_played_to_its_end_puts_no_stop_mark_ahead_of_it() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    st.shared.output_latency.observe(Some(std::time::Duration::from_millis(20)), 480, 48_000);
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: Some(1000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    tx.send(Cmd::Play { id: 2, from: 96_000, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(
+        retro.iter().map(|e| (e.status, e.play())).collect::<Vec<_>>(),
+        [(midi::RetroMidi::PLAY, Some(1)), (midi::RetroMidi::PLAY, Some(2)), (0x90, None)]
+    );
+}
+
+/// A port closed during playback while a key is down on it: Retrospective Record is told of the
+/// loss, as a record pass is, though no entry for it comes through the queue.
+#[test]
+fn a_port_closed_during_playback_is_told_to_retrospective_record() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    let open = std::sync::atomic::AtomicBool::new(true);
+    feed.receive_while_open(&open, 0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    feed.close_port(&open, 0);
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(
+        retro.iter().map(|e| (e.status, e.port)).collect::<Vec<_>>(),
+        [(midi::RetroMidi::PLAY, 0), (0x90, 0), (midi::RecordedMidi::LOST, 0)],
+        "{retro:?}"
+    );
+}
+
 /// The queue for Retrospective Record has no room left even for marks: a Play's mark waits, and
 /// what is played after it is let go (counted) rather than put ahead of it.
 #[test]

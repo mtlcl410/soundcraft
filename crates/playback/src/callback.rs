@@ -753,8 +753,11 @@ impl AudioState {
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { id, from, end, looped } => {
-                    // What was played before this Play is in the queue ahead of its mark.
-                    self.end_retro_tail();
+                    // What was played before this Play is in the queue ahead of its mark. A
+                    // playback that ran to its end and is still waiting for its Stop mark gets
+                    // none: the UI either starts over at this Play's mark, or takes this Play as
+                    // the same playback going on elsewhere (it had not seen the end yet).
+                    self.retro_tail = None;
                     if let Some(feed) = &self.midi {
                         feed.retro_mark(&mut self.retro_owed, i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
                     }
@@ -787,8 +790,8 @@ impl AudioState {
                 Cmd::Auditions(a) => self.mix.set_auditions(a),
                 Cmd::Stop => {
                     // Everything played up to the Stop is in the queue ahead of its mark: what
-                    // Retrospective Record waits for.
-                    self.end_retro_tail();
+                    // Retrospective Record waits for. A playback that ran to its end keeps
+                    // waiting for the output latency to go by (`capture_midi`) before its mark.
                     if self.playing
                         && let Some(feed) = &self.midi
                     {
@@ -1225,20 +1228,20 @@ impl AudioState {
                 }
                 if record && !told {
                     while let Some((other, at)) = next_mark(&lost_time, marks, stamp) {
-                        take.lost(at, take_frames(at).min(callback).max(take_age), other);
+                        let age = take_frames(at).min(callback).max(take_age);
+                        take.lost(at, age, other);
+                        // Retrospective Record is told of each loss too, where it was.
+                        if let Some(heard) = retro_at(&take, at, age) {
+                            retro_lost(feed, &mut self.retro_owed, &mut self.retro_lap, heard, other, pass.looped);
+                        }
                         flag_seen(&mut self.midi_flag_seen, other, at);
                         marks &= !other;
                     }
                     take.lost(stamp, take_age, bit);
                 }
-                // Retrospective Record is told too: a key held on the port may have lost its
-                // release here.
-                if let Some((at, lap)) = retro_at(&take, stamp, take_age) {
-                    let lost = LiveMidi { offset: 0, port: e.port, status: midi::RetroMidi::LOST, data1: 0, data2: 0 };
-                    let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
-                    if feed.retro(&mut self.retro_owed, at, &lost, wraps, pass.looped.map_or(at, |l| l.end)) {
-                        self.retro_lap = self.retro_lap.max(lap);
-                    }
+                // A loss no flag told of: Retrospective Record is told here.
+                if !told && let Some(heard) = retro_at(&take, stamp, take_age) {
+                    retro_lost(feed, &mut self.retro_owed, &mut self.retro_lap, heard, bit, pass.looped);
                 }
                 self.midi_pending.retain(|(_, p)| bit & midi_port_bit(p.port) == 0);
                 self.midi_lost |= bit;
@@ -1250,7 +1253,11 @@ impl AudioState {
             if record {
                 while let Some((bit, at)) = next_mark(&lost_time, marks, stamp) {
                     // Not older than this callback's own events, nor newer than this one.
-                    take.lost(at, take_frames(at).min(callback).max(take_age), bit);
+                    let age = take_frames(at).min(callback).max(take_age);
+                    take.lost(at, age, bit);
+                    if let Some(heard) = retro_at(&take, at, age) {
+                        retro_lost(feed, &mut self.retro_owed, &mut self.retro_lap, heard, bit, pass.looped);
+                    }
                     flag_seen(&mut self.midi_flag_seen, bit, at);
                     marks &= !bit;
                 }
@@ -1289,7 +1296,11 @@ impl AudioState {
         if record || take.waiting().is_some() {
             // Nothing arrived after these losses: their marks close the callback's events.
             while let Some((bit, at)) = next_mark(&lost_time, marks, i64::MAX) {
-                take.lost(at, take_frames(at).min(callback), bit);
+                let age = take_frames(at).min(callback);
+                take.lost(at, age, bit);
+                if let Some(heard) = retro_at(&take, at, age) {
+                    retro_lost(feed, &mut self.retro_owed, &mut self.retro_lap, heard, bit, pass.looped);
+                }
                 flag_seen(&mut self.midi_flag_seen, bit, at);
                 marks &= !bit;
             }
@@ -1424,16 +1435,6 @@ impl AudioState {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             self.old_tail = None;
-        }
-    }
-
-    /// The Stop mark of a playback that ran to its end goes in now, if it still waits
-    /// (`retro_tail`): what follows belongs to the next command.
-    fn end_retro_tail(&mut self) {
-        if let Some((end, _)) = self.retro_tail.take()
-            && let Some(feed) = &self.midi
-        {
-            feed.retro_mark(&mut self.retro_owed, end, midi::RetroMidi::STOP);
         }
     }
 
@@ -1980,6 +1981,17 @@ fn whole(x: f64) -> f64 {
 
 /// A port that the bit at place `bit` of a lost-ports mask ([`midi_port_bit`]) stands for. The
 /// last bit stands for the ports without an index, which share one time of loss.
+/// Tell Retrospective Record that events of the port with lost-ports bit `bit` were dropped, at
+/// `at`, heard in round `lap` (`retro_at`): a key held on it may have lost its release there.
+fn retro_lost(feed: &midi::MidiFeed, owed: &mut midi::RetroOwed, retro_lap: &mut u32, (at, lap): (Samples, u32), bit: u64, looped: Option<Range>) {
+    let port = bit_port(u8::try_from(bit.trailing_zeros().min(63)).unwrap_or(63));
+    let lost = LiveMidi { offset: 0, port, status: midi::RetroMidi::LOST, data1: 0, data2: 0 };
+    let wraps = u8::try_from(lap.saturating_sub(*retro_lap).min(2)).unwrap_or(2);
+    if feed.retro(owed, at, &lost, wraps, looped.map_or(at, |l| l.end)) {
+        *retro_lap = (*retro_lap).max(lap);
+    }
+}
+
 fn bit_port(bit: u8) -> u8 {
     if bit >= 63 { u8::MAX } else { bit }
 }
