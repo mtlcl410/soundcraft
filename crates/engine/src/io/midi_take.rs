@@ -624,7 +624,7 @@ pub fn add_midi_take(
 
 /// The MIDI inputs of `tracks` for [`add_retro_recording`]: each track's input and the MIDI Input
 /// Filter, as a record pass that started now would keep them. Input Quantize is left out:
-/// [`add_retro_recording`] applies it to the clip it makes, keeping the notes as played.
+/// [`add_retro_recording`] applies it itself, keeping the notes as played.
 pub fn retro_record_inputs(e: &Engine, tracks: &[TrackId]) -> Vec<MidiRecordInput> {
     let s = e.session();
     let filter = midi_filter(s);
@@ -660,7 +660,10 @@ pub fn add_retro_recording(
         MidiPass::Loop { marked, .. } => MidiPass::Loop { stopped: None, marked },
         MidiPass::Linear => MidiPass::Linear,
     };
-    let take = add_midi_recording_from(e, range, pass, &events, devices, inputs, true);
+    // Input Quantize is applied below, once, with the notes as played kept: not as a record pass
+    // applies it as well.
+    let inputs: Vec<MidiRecordInput> = inputs.iter().map(|i| MidiRecordInput { quantize: None, ..i.clone() }).collect();
+    let take = add_midi_recording_from(e, range, pass, &events, devices, &inputs, true);
     for cid in &take.clips {
         crate::cmd::event_more::quantize_retro_clip(e.session_mut(), *cid);
     }
@@ -1154,6 +1157,21 @@ mod tests {
         assert_eq!(e.undo_label(), Some("Retrospective Record"));
         e.run("edit.undo").unwrap();
         assert!(e.session().track(keys).unwrap().clips().is_empty());
+    }
+
+    /// A retrospective clip is what a record pass would have taken in: the MIDI Input Filter keeps
+    /// its kinds out of it.
+    #[test]
+    fn a_retrospective_take_leaves_out_what_the_input_filter_keeps_out() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        e.execute("setup.midi_input_filter", &json!({"filter": ["pitch_bend", "cc"]})).unwrap();
+        let events = [ev(1_000, 0, 0x90, 60, 100), ev(2_000, 0, 0xB0, 1, 64), ev(3_000, 0, 0xE0, 0, 80), ev(4_000, 0, 0x80, 60, 0)];
+        let range = Range::new(0, 48_000);
+        let inputs = retro_record_inputs(&e, &[keys]);
+        add_retro_recording(&mut e, range, MidiPass::Linear, &events, &["Keys".to_string()], &inputs);
+        let seq = sequence(&e, keys, range);
+        assert_eq!((seq.notes.len(), seq.ctrls.len()), (1, 0), "{seq:?}");
     }
 
     #[test]
