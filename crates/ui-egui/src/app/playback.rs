@@ -61,6 +61,14 @@ fn offset_at_speed(offset: Samples, speed: f64) -> Samples {
     if offset < 0 { (offset as f64 * speed).round() as Samples } else { offset }
 }
 
+/// A take's placement offset from what the devices measured (`measured`, input samples) and the
+/// record offset, when its pass played at `speed`. The record offset corrects the devices' timing,
+/// so it is taken off first and the speed scales the result ([`offset_at_speed`]): at full speed
+/// that is the measured offset less the record offset.
+fn timed_placement(measured: Samples, record_offset: Samples, speed: f64) -> Samples {
+    offset_at_speed(measured.saturating_sub(record_offset), speed)
+}
+
 /// The status of a loop recording that placed no audio clip. A take file that could not be read
 /// or decoded is reported as such, with its error; only a take that was read and stopped before
 /// the middle of its first pass is reported as discarded, as stopped before the loop start when
@@ -5726,6 +5734,19 @@ mod tests {
         let frames = app.punch_frames();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(frames, Some(3 * 4_800 + 1_000 + 2_400));
+    }
+
+    /// The record offset is taken off before the speed scales the placement: with −480 measured
+    /// and a record offset of −480 at half speed the take began when its start was heard, and is
+    /// placed at 0, as at full speed; not 240 samples early.
+    #[test]
+    fn a_half_speed_take_takes_off_the_record_offset_before_the_speed() {
+        assert_eq!(timed_placement(-480, -480, 0.5), 0);
+        assert_eq!(timed_placement(-480, -480, 1.0), 0);
+        assert_eq!(timed_placement(-960, -480, 0.5), -240, "still late: half of what is left");
+        assert_eq!(timed_placement(-480, -960, 0.5), 480, "began before its start was heard: whole");
+        assert_eq!(timed_placement(-480, 0, 0.5), -240, "no record offset: as before");
+        assert_eq!(timed_placement(200, 100, 0.5), 100);
     }
 
     /// The speed a take's placement is scaled by is that of the record start's latched stamp, the
