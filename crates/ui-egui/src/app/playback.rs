@@ -2019,16 +2019,12 @@ impl SoundApp {
         p.audition(track, event)
     }
 
-    /// Starts the preview asked for in this pass ([`TransportRequest::Preview`]), after the
-    /// player was handed the session as it is now: the callback plays it only once it has that
+    /// Starts the preview asked for in this pass ([`TransportRequest::Preview`]). Call it after the
+    /// player was handed the session as it is now ([`Self::update_player_session`]): the callback plays it only once it has that
     /// session, so a preview asked for together with a change of the Audition Path never starts
     /// where the path was before.
     pub(crate) fn start_asked_preview(&mut self) {
         let Some(at) = self.workspace.starting.take() else { return };
-        // Not after `handle_transport` in the frame's logic (a test's own order): hand it over now.
-        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
-            self.update_player_session();
-        }
         self.start_preview(at);
     }
 

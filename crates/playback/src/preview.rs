@@ -205,11 +205,12 @@ impl PreviewRing {
     }
 
     /// Whether the preview begun last is heard somewhere, as the callback last said: `None` until
-    /// the callback has taken it up (it waits for its session, and for its cut to be passed).
+    /// the callback has taken it up (it waits for its session, and for its cut to be passed), and
+    /// before any preview.
     pub(crate) fn heard(&self) -> Option<bool> {
         let count = self.begun.load(Ordering::Acquire);
         let said = self.heard.load(Ordering::Acquire);
-        (count.is_multiple_of(2) && said >> 1 == count / 2).then_some(said & 1 == 1)
+        (count > 0 && count.is_multiple_of(2) && said >> 1 == count / 2).then_some(said & 1 == 1)
     }
 
     /// The session revision the preview begun last waits for.
@@ -997,21 +998,21 @@ mod tests {
     }
 
     /// The callback says whether the preview it took up is heard, for that preview only: nothing
-    /// for one it hasn't taken up (it waits for its session), and no "heard" for one heard nowhere
-    /// whose path was chosen and unchosen between two buffers.
+    /// before any preview and for one it hasn't taken up (it waits for its session); "heard" for
+    /// one heard nowhere only once the callback has put it on a path.
     #[test]
     fn the_callback_says_whether_the_preview_it_took_up_is_heard() {
         let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0, session: 3 };
         let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 3 };
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        assert_eq!(ring.heard(), None, "before any preview");
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
+        assert_eq!(ring.heard(), None, "before any preview, also after a buffer");
         let turn = ring.begin(48_000, 0.0, 3);
         assert_eq!(ring.heard(), None, "before the callback took it up");
         ring.push(turn, &level(4096, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
         assert_eq!(ring.heard(), Some(false));
-        // A path chosen and No Output again before the next buffer: the callback never saw the path.
-        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
-        assert_eq!(ring.heard(), Some(false), "not heard");
         out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
         assert_eq!(ring.heard(), Some(true), "heard once the callback put it on the path");
         // The next one waits for a session the callback doesn't play yet.

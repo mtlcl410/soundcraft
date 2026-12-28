@@ -87,6 +87,7 @@ mod tests {
                 heard: Default::default(),
                 preview: Default::default(),
                 clock_held: Default::default(),
+                clock_parked: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

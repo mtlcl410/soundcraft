@@ -301,6 +301,8 @@ struct Shared {
     preview: Arc<preview::PreviewRing>,
     /// The silent clock fills nothing while this is set ([`Player::hold_clock_for_tests`]).
     clock_held: AtomicBool,
+    /// The silent clock saw `clock_held` and fills nothing until it is cleared.
+    clock_parked: AtomicBool,
 }
 
 impl Shared {
@@ -316,6 +318,7 @@ impl Shared {
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
             clock_held: AtomicBool::new(false),
+            clock_parked: AtomicBool::new(false),
         })
     }
 }
@@ -844,7 +847,8 @@ impl Player {
                 let now = std::time::Instant::now();
                 let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
                 last = now;
-                if state.shared.clock_held.load(Ordering::Relaxed) {
+                if state.shared.clock_held.load(Ordering::SeqCst) {
+                    state.shared.clock_parked.store(true, Ordering::SeqCst);
                     continue;
                 }
                 let n = (frames * 2).min(buf.len());
@@ -1339,10 +1343,20 @@ impl Player {
     }
 
     /// While `held`, a player on the silent clock runs no callback: what it is sent waits, as for
-    /// a device that has yet to ask for its next buffer. Not for use outside tests.
+    /// a device that has yet to ask for its next buffer. Holding returns once the clock has
+    /// finished the buffer it may have been filling (within a few seconds). Not for use outside
+    /// tests.
     #[doc(hidden)]
     pub fn hold_clock_for_tests(&self, held: bool) {
-        self.shared.clock_held.store(held, Ordering::Relaxed);
+        self.shared.clock_parked.store(false, Ordering::SeqCst);
+        self.shared.clock_held.store(held, Ordering::SeqCst);
+        if !held || self.clock.is_none() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !self.shared.clock_parked.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// True while the output cannot play until the device is reopened: its stream was lost, the

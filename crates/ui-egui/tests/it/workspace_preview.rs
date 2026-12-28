@@ -591,7 +591,6 @@ fn a_delete_and_its_undo_in_one_frame_leave_no_note() {
 /// just then is done before this returns.
 fn hold_callback(h: &Harness<'_, SoundApp>, held: bool) {
     h.state().player().unwrap().hold_clock_for_tests(held);
-    std::thread::sleep(Duration::from_millis(50));
 }
 
 /// A preview heard nowhere says so until the callback has put it on a path: a path chosen and No
