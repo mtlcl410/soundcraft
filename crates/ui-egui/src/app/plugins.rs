@@ -442,17 +442,20 @@ impl SoundApp {
             return;
         };
         reports.extend(p.idle());
-        // A plugin window's edit while a punch is in its tail comes after the take, as an edit
-        // made in the app does (`settle_take_tail_for`).
-        if !reports.is_empty() && self.take_tail.is_some() {
-            self.settle_take_tail();
-        }
-        let Some(p) = &self.player else { return };
         let mut changed = p.changed_states();
+        #[cfg(test)]
+        changed.extend(std::mem::take(&mut self.changed_states_fixture));
         // Read only in case something changed: one of these that gives no state left no edit that anyone knows of.
         let known = |k: &(TrackId, usize)| changed.contains(k) || self.editor_states.contains(k) || reports.iter().any(|e| (e.0, e.1) == *k);
         let settled: Vec<_> = p.take_settled().into_iter().filter(|k| !known(k)).collect();
         changed.extend(&settled);
+        // A plugin window's edit while a punch is in its tail comes after the take, as an edit
+        // made in the app does (`settle_take_tail_for`): a parameter it reported, and a state it
+        // said changed (a preset chosen in its window) or that is read as a gesture settles.
+        if !(reports.is_empty() && changed.is_empty()) && self.take_tail.is_some() {
+            self.settle_take_tail();
+        }
+        let Some(p) = &self.player else { return };
         let mut read = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,

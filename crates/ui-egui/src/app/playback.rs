@@ -5925,6 +5925,23 @@ mod tests {
         assert_eq!((clips(&app), app.engine.undo_history().len()), (0, steps - 1), "one step held the whole take");
     }
 
+    /// A plugin window that reports only that its state changed (a preset chosen in it) while a
+    /// punch is in its tail places the take first, as one that reports a parameter does: the
+    /// state it stores comes after the take, not before it in the undo history.
+    #[test]
+    fn a_plugin_state_change_during_a_punch_tail_places_the_take_first() {
+        let (mut app, track, dir) = app_in_a_packet_tail("tail-plugin-state");
+        feed_packet(&app);
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.changed_states_fixture = vec![(track, 0)];
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+        let clips = app.engine.session().track(track).unwrap().clips().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.take_tail.is_none(), "the take is placed first");
+        assert_eq!((clips, app.engine.undo_label()), (1, Some("Record")));
+    }
+
     /// Clear and Copy of the punch range while the punch is in its tail find the take there.
     #[test]
     fn clear_and_copy_during_a_punch_tail_find_the_take() {

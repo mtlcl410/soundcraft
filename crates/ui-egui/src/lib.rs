@@ -1116,6 +1116,9 @@ pub struct SoundApp {
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for plugins that said their state changed, read with the player's own.
+    #[cfg(test)]
+    changed_states_fixture: Vec<(TrackId, usize)>,
     /// Tests read which plugin values were sent again.
     #[cfg(test)]
     resent_params: Vec<(TrackId, usize, &'static str)>,
