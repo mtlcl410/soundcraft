@@ -13,6 +13,19 @@ use std::time::{Duration, Instant};
 /// The window open on a folder with a folder and three files, over the default audio device, or
 /// the silent clock standing in for one. The audio in the files is silence.
 fn workspace(seconds: usize) -> (Harness<'static, SoundApp>, tempfile::TempDir) {
+    workspace_on(seconds, soundcraft_playback::Player::new)
+}
+
+/// [`workspace`] on the silent clock, whatever devices there are, so a test can hold its
+/// callback back ([`soundcraft_playback::Player::hold_clock_for_tests`]).
+fn workspace_on_silent_clock(seconds: usize) -> (Harness<'static, SoundApp>, tempfile::TempDir) {
+    workspace_on(seconds, soundcraft_playback::Player::silent_for_tests)
+}
+
+fn workspace_on(
+    seconds: usize,
+    player: impl FnOnce(std::sync::Arc<soundcraft_model::Session>) -> soundcraft_playback::Player,
+) -> (Harness<'static, SoundApp>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("Drums")).unwrap();
     let silence = craft_audio::AudioBuffer { sample_rate: 8_000, channels: vec![vec![0.0; 8_000 * seconds]] };
@@ -22,7 +35,7 @@ fn workspace(seconds: usize) -> (Harness<'static, SoundApp>, tempfile::TempDir) 
     std::fs::write(dir.path().join("Song.mid"), b"MThd").unwrap();
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let session = std::sync::Arc::new(app.engine.session().clone());
-    app.set_player(Some(soundcraft_playback::Player::new(session)));
+    app.set_player(Some(player(session)));
     app.player_mut().unwrap().silent = false;
     app.ui.show_workspace = true;
     app.ui.workspace_dir = dir.path().to_str().unwrap().to_owned();
@@ -532,8 +545,8 @@ fn the_line_about_a_preview_follows_the_audition_path_and_goes_when_it_stops() {
     preview(&mut h, "Bass.wav");
     assert_eq!(h.state().ui.status, "Previewing Bass.wav (Audition Path: No Output, nothing is heard)");
     h.state_mut().run("setup.audition_path", serde_json::json!({"path": null})).unwrap();
-    h.run_steps(3);
-    assert_eq!(h.state().ui.status, "Previewing Bass.wav", "heard once a path is chosen");
+    // Once the callback has put it on the path.
+    until(&mut h, |h| h.state().ui.status == "Previewing Bass.wav");
     h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
     h.run_steps(3);
     assert_eq!(h.state().ui.status, "Previewing Bass.wav", "one heard keeps its path");
@@ -572,4 +585,59 @@ fn a_delete_and_its_undo_in_one_frame_leave_no_note() {
     h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
     h.run_steps(3);
     assert_eq!(h.state().ui.status, "", "with no preview, the note goes");
+}
+
+/// Holds the silent clock's callback back, or lets it go on; once held, a buffer it was filling
+/// just then is done before this returns.
+fn hold_callback(h: &Harness<'_, SoundApp>, held: bool) {
+    h.state().player().unwrap().hold_clock_for_tests(held);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// A preview heard nowhere says so until the callback has put it on a path: a path chosen and No
+/// Output chosen again before the callback's next buffer leave it heard nowhere, and a path chosen
+/// is said only once the callback has taken it.
+#[test]
+fn a_path_chosen_and_unchosen_between_two_buffers_leaves_the_preview_said_unheard() {
+    let (mut h, _dir) = workspace_on_silent_clock(60);
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.run_steps(2);
+    preview(&mut h, "Bass.wav");
+    until(&mut h, |h| h.state().player().unwrap().preview_heard() == Some(false));
+    let unheard = "Previewing Bass.wav (Audition Path: No Output, nothing is heard)";
+    assert_eq!(h.state().ui.status, unheard);
+    hold_callback(&h, true);
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": null})).unwrap();
+    h.run_steps(1);
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.run_steps(1);
+    assert_eq!(h.state().ui.status, unheard, "the callback never put it on the path");
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": null})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, unheard, "said heard before the callback has it on the path");
+    hold_callback(&h, false);
+    until(&mut h, |h| h.state().ui.status == "Previewing Bass.wav");
+    assert_eq!(h.state().player().unwrap().preview_heard(), Some(true));
+}
+
+/// A preview asked for in the same pass as a change of the Audition Path starts only after the
+/// player has that change, and waits for the session that has it: with No Output chosen just
+/// before, it is heard nowhere, never on the path the session before had.
+#[test]
+fn a_preview_asked_for_with_a_change_of_the_audition_path_waits_for_that_session() {
+    let (mut h, dir) = workspace_on_silent_clock(60);
+    hold_callback(&h, true);
+    let (_, before) = h.state().player().unwrap().preview_session_for_tests();
+    h.state_mut().run("setup.audition_path", serde_json::json!({"path": "none"})).unwrap();
+    h.state_mut().run("file.preview_audio", serde_json::json!({"path": dir.path().join("Bass.wav")})).unwrap();
+    h.run_steps(1);
+    assert!(sounding(&h), "{}", h.state().ui.status);
+    let (waits_for, handed_over) = h.state().player().unwrap().preview_session_for_tests();
+    assert!(handed_over > before, "the change was handed over");
+    assert_eq!(waits_for, handed_over, "the preview waits for the session that has the change");
+    assert_eq!(h.state().player().unwrap().preview_heard(), None, "the callback hasn't taken it up");
+    hold_callback(&h, false);
+    until(&mut h, |h| h.state().player().unwrap().preview_heard().is_some());
+    assert_eq!(h.state().player().unwrap().preview_heard(), Some(false), "heard nowhere");
+    assert_eq!(h.state().ui.status, "Previewing Bass.wav (Audition Path: No Output, nothing is heard)");
 }

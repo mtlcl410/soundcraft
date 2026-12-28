@@ -13,6 +13,11 @@
 //! preview stays where it began: a new path is taken by the next one, so nothing jumps between
 //! speakers while it plays. One heard nowhere (No Output) has nowhere to jump from: it fades in on
 //! a path chosen while it plays.
+//!
+//! A preview is begun against the session the app last handed the player: the callback takes it
+//! up only once it plays that session or a later one, so one begun right after the Audition Path
+//! changed never starts on the old path. The callback then says whether the preview it took up is
+//! heard ([`PreviewRing::heard`]), which the app's status line follows.
 
 use soundcraft_dsp::offline::StreamResampler;
 use soundcraft_mix::{PreviewTarget, itu_stereo_fold};
@@ -76,6 +81,12 @@ pub(crate) struct PreviewRing {
     /// end of what was written and the count as one ([`PreviewRing::cut_end_and_count`]), so it
     /// never pairs one preview's cut or audio with another's count.
     begun: AtomicU64,
+    /// The session revision the preview begun last was started against, read with the count: the
+    /// callback takes that preview up only once it plays this revision or a later one.
+    session: AtomicU64,
+    /// What the callback last said of the preview it plays: its count, shifted left by one, and
+    /// whether it is heard somewhere in the lowest bit.
+    heard: AtomicU64,
     /// The level, as an `f32`.
     gain: AtomicU32,
     looped: AtomicBool,
@@ -101,6 +112,8 @@ impl PreviewRing {
             read: AtomicUsize::new(0),
             cut: AtomicUsize::new(0),
             begun: AtomicU64::new(0),
+            session: AtomicU64::new(0),
+            heard: AtomicU64::new(0),
             gain: AtomicU32::new(1.0f32.to_bits()),
             looped: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
@@ -119,31 +132,35 @@ impl PreviewRing {
     }
 
     /// Ends the preview under way, if any, and makes room for one at `rate` from second `at` of
-    /// its file on. Returns its number.
-    fn begin(&self, rate: u32, at: f64) -> u64 {
+    /// its file on, to be played once the callback has session revision `session`. Returns its
+    /// number.
+    fn begin(&self, rate: u32, at: f64, session: u64) -> u64 {
         let mut c = self.control();
         let start = self.write.load(Ordering::Relaxed);
-        // The cut moves between two counts: odd while it moves, so the callback takes the cut and
-        // the count of the same preview, and puts nothing of one where the other is to play.
+        // The cut moves between two counts: odd while it moves, so the callback takes the cut, the
+        // session and the count of the same preview, and puts nothing of one where the other is to
+        // play.
         self.begun.fetch_add(1, Ordering::SeqCst);
         self.cut.store(start, Ordering::SeqCst);
+        self.session.store(session, Ordering::SeqCst);
         self.begun.fetch_add(1, Ordering::SeqCst);
         *c = Control { turn: c.turn.wrapping_add(1), running: true, starts: VecDeque::from([(start, at)]), rate, ..Control::default() };
         c.turn
     }
 
-    /// Audio thread: the cut, the end of what was written and how many previews were begun, read
-    /// together; `None` while a preview is being begun, for the few instructions that takes, after
-    /// a few tries. A worker writes a new preview only after it was begun, so an end that holds
-    /// any of it comes with its count.
-    fn cut_end_and_count(&self) -> Option<(usize, usize, u64)> {
+    /// Audio thread: the cut, the end of what was written, how many previews were begun and the
+    /// session revision the last of them waits for, read together; `None` while a preview is being
+    /// begun, for the few instructions that takes, after a few tries. A worker writes a new
+    /// preview only after it was begun, so an end that holds any of it comes with its count.
+    fn cut_end_and_count(&self) -> Option<(usize, usize, u64, u64)> {
         for _ in 0..8 {
             let count = self.begun.load(Ordering::SeqCst);
             if count.is_multiple_of(2) {
                 let cut = self.cut.load(Ordering::SeqCst);
                 let end = self.write.load(Ordering::SeqCst);
+                let session = self.session.load(Ordering::SeqCst);
                 if self.begun.load(Ordering::SeqCst) == count {
-                    return Some((cut, end, count / 2));
+                    return Some((cut, end, count / 2, session));
                 }
             }
             std::hint::spin_loop();
@@ -163,6 +180,7 @@ impl PreviewRing {
         let mut c = self.control();
         let start = self.write.load(Ordering::Relaxed);
         self.cut.store(start, Ordering::SeqCst);
+        self.session.store(0, Ordering::SeqCst);
         self.begun.fetch_add(1, Ordering::SeqCst);
         *c = Control { turn: c.turn.wrapping_add(1), running: true, starts: VecDeque::from([(start, 0.0)]), rate: 48_000, ..Control::default() };
         c.turn
@@ -184,6 +202,19 @@ impl PreviewRing {
         let played = if before(read, place) { 0 } else { read.wrapping_sub(place) };
         let over = c.ended && !before(read, write);
         (c.running && !over).then(|| PreviewStatus { position: second + played as f64 / f64::from(c.rate.max(1)), length: c.length })
+    }
+
+    /// Whether the preview begun last is heard somewhere, as the callback last said: `None` until
+    /// the callback has taken it up (it waits for its session, and for its cut to be passed).
+    pub(crate) fn heard(&self) -> Option<bool> {
+        let count = self.begun.load(Ordering::Acquire);
+        let said = self.heard.load(Ordering::Acquire);
+        (count.is_multiple_of(2) && said >> 1 == count / 2).then_some(said & 1 == 1)
+    }
+
+    /// The session revision the preview begun last waits for.
+    pub(crate) fn started_against(&self) -> u64 {
+        self.session.load(Ordering::Acquire)
     }
 
     /// Why the last preview could not be played, or not to its end; told once.
@@ -219,7 +250,13 @@ impl PreviewRing {
     /// Begins a preview of `sides` as they are, as a worker would write them.
     #[cfg(test)]
     pub(crate) fn hold(&self, sides: &[Vec<f32>; 2]) {
-        let turn = self.begin(48_000, 0.0);
+        self.hold_after(0, sides);
+    }
+
+    /// [`Self::hold`], for a preview started against session revision `session`.
+    #[cfg(test)]
+    pub(crate) fn hold_after(&self, session: u64, sides: &[Vec<f32>; 2]) {
+        let turn = self.begin(48_000, 0.0, session);
         self.push(turn, sides, 0);
     }
 
@@ -299,12 +336,14 @@ fn before(at: usize, place: usize) -> bool {
 pub(crate) struct Aim {
     pub(crate) target: PreviewTarget,
     pub(crate) main_gain: f32,
+    /// The revision of that session: a preview started against a later one waits for it.
+    pub(crate) session: u64,
 }
 
 impl Aim {
     /// Device channels 1 and 2 at the level the preview asks for.
     #[cfg(test)]
-    pub(crate) const FRONT: Aim = Aim { target: PreviewTarget::FRONT, main_gain: 1.0 };
+    pub(crate) const FRONT: Aim = Aim { target: PreviewTarget::FRONT, main_gain: 1.0, session: 0 };
 }
 
 /// What dies away of a preview that was cut off, and where.
@@ -356,9 +395,16 @@ impl PreviewOut {
         let mut read = ring.read.load(Ordering::Relaxed);
         // The cut, the end and the count of the same preview. While one is being begun, nothing of
         // the ring is played this buffer: the one under way is being ended, so it breaks off and
-        // dies away where it played, and the next buffer takes the new one at its cut.
+        // dies away where it played, and the next buffer takes the new one at its cut. A new one
+        // started against a session this callback doesn't play yet waits the same way, so it
+        // never starts where the session before put it.
+        let mut waits = false;
         let (snapshot, end) = match ring.cut_end_and_count() {
-            Some((cut, end, begun)) => (Some((cut, begun)), end),
+            Some((_, _, begun, session)) if begun != self.seen && session > aim.session => {
+                waits = true;
+                (None, read)
+            }
+            Some((cut, end, begun, _)) => (Some((cut, begun)), end),
             None => (None, read),
         };
         let mut fresh = false;
@@ -382,7 +428,7 @@ impl PreviewOut {
         // A preview heard nowhere (No Output) has nowhere to jump from: it takes a path as soon as
         // one is chosen, and fades in there, as it is in the middle of its file.
         let mut fade_in = false;
-        if !fresh && self.target.width == 0 && aim.target.width > 0 {
+        if !fresh && !waits && self.target.width == 0 && aim.target.width > 0 {
             fade_in = true;
             self.rising = true;
             // Nothing of it was heard, so nothing of it dies away.
@@ -405,6 +451,7 @@ impl PreviewOut {
                 self.gain = gain;
             }
             ring.read.store(read, Ordering::Release);
+            self.say_heard(ring);
             return;
         }
         for frame in out.chunks_mut(channels.max(1)) {
@@ -447,6 +494,12 @@ impl PreviewOut {
             in_range(frame, &self.target);
         }
         ring.read.store(read, Ordering::Release);
+        self.say_heard(ring);
+    }
+
+    /// Says whether the preview taken up last is heard somewhere: on a path, not No Output.
+    fn say_heard(&self, ring: &PreviewRing) {
+        ring.heard.store((self.seen << 1) | u64::from(self.target.width > 0), Ordering::Release);
     }
 
     /// The preview breaks off here: its last frame dies away where it played. Nothing new breaks
@@ -521,9 +574,10 @@ pub type Wanted = Box<dyn Fn() -> bool + Send + Sync>;
 /// A file's audio and the speakers its channels are for.
 pub type PreviewFile = (craft_audio::Decoder<'static>, ChannelFormat);
 
-/// Starts a preview at `rate`, from second `at` of the file on: `open` opens the file, on the worker thread. That can take long, so
+/// Starts a preview at `rate`, from second `at` of the file on, to be played once the callback has
+/// session revision `session`: `open` opens the file, on the worker thread. That can take long, so
 /// it is told when to give up.
-pub(crate) fn start<F>(ring: &Arc<PreviewRing>, rate: u32, at: f64, open: F) -> Result<(), String>
+pub(crate) fn start<F>(ring: &Arc<PreviewRing>, rate: u32, at: f64, session: u64, open: F) -> Result<(), String>
 where
     F: FnOnce(Wanted) -> Result<PreviewFile, String> + Send + 'static,
 {
@@ -531,7 +585,7 @@ where
         ring.stop();
         return Err("the drive isn't answering".into());
     }
-    let turn = ring.begin(rate, at);
+    let turn = ring.begin(rate, at, session);
     let feed = Arc::clone(ring);
     ring.workers.fetch_add(1, Ordering::Relaxed);
     let work = move || {
@@ -631,12 +685,12 @@ mod tests {
     #[test]
     fn a_new_preview_replaces_the_last_and_its_worker_is_told() {
         let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());
-        let first = ring.begin(48_000, 0.0);
+        let first = ring.begin(48_000, 0.0, 0);
         assert_eq!(ring.push(first, &level(800, 0.5), 0), Some(800));
         let mut buf = vec![0.0; 200];
         out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf.iter().all(|x| *x == 0.5));
-        let second = ring.begin(48_000, 0.0);
+        let second = ring.begin(48_000, 0.0, 0);
         assert_eq!(ring.push(first, &level(8, 0.5), 0), None, "the first preview's worker ends");
         ring.push(second, &level(300, -0.25), 0);
         assert_eq!(ring.status().map(|s| s.position), Some(0.0), "nothing of the second was heard yet");
@@ -653,7 +707,7 @@ mod tests {
     #[test]
     fn a_stopped_preview_fades_and_then_leaves_the_output_alone() {
         let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(4096, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 256], 2, Aim::FRONT);
         ring.stop();
@@ -671,12 +725,12 @@ mod tests {
     /// its cut before any of it is written.
     #[test]
     fn a_replaced_preview_dies_away_where_it_played_while_the_next_one_is_still_opening() {
-        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 0 };
         let (ring, mut out) = (PreviewRing::with_frames(4096), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(4096, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 256], 4, Aim::FRONT);
-        let next = ring.begin(48_000, 0.0);
+        let next = ring.begin(48_000, 0.0, 0);
         let mut buf = vec![0.0f32; 4 * 256];
         out.mix(&ring, &mut buf, 4, phones);
         let frames = buf.as_chunks::<4>().0;
@@ -693,11 +747,11 @@ mod tests {
     /// one dies away where it played, none moves onto the next one's channels.
     #[test]
     fn previews_cut_one_after_another_each_die_away_where_they_played() {
-        let aims = [0, 2, 4].map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 });
+        let aims = [0, 2, 4].map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0, session: 0 });
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         let mut frames = Vec::new();
         for aim in aims {
-            let turn = ring.begin(48_000, 0.0);
+            let turn = ring.begin(48_000, 0.0, 0);
             ring.push(turn, &level(64, 0.8), 0);
             let mut buf = vec![0.0f32; 8 * 32];
             out.mix(&ring, &mut buf, 8, aim);
@@ -724,10 +778,10 @@ mod tests {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         let mut buf = vec![0.0f32; 12 * 32];
         for first in [0, 2, 4, 6, 8, 10] {
-            let turn = ring.begin(48_000, 0.0);
+            let turn = ring.begin(48_000, 0.0, 0);
             ring.push(turn, &level(64, 0.8), 0);
             buf.fill(0.0);
-            out.mix(&ring, &mut buf, 12, Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 });
+            out.mix(&ring, &mut buf, 12, Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0, session: 0 });
         }
         // The sixth preview's first frame: where the fifth was cut and had no slot of its own.
         let frame = &buf[..12];
@@ -741,16 +795,16 @@ mod tests {
     /// are not clipped first.
     #[test]
     fn previews_on_shared_channels_are_summed_before_they_are_held_in_range() {
-        let main = Aim { target: PreviewTarget::pair(0, 0, 1, false), main_gain: 1.0 };
-        let over = Aim { target: PreviewTarget::pair(1, 0, 1, false), main_gain: 1.0 };
-        let mono = Aim { target: PreviewTarget::pair(1, 0, 0, false), main_gain: 1.0 };
+        let main = Aim { target: PreviewTarget::pair(0, 0, 1, false), main_gain: 1.0, session: 0 };
+        let over = Aim { target: PreviewTarget::pair(1, 0, 1, false), main_gain: 1.0, session: 0 };
+        let mono = Aim { target: PreviewTarget::pair(1, 0, 0, false), main_gain: 1.0, session: 0 };
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         for (aim, v) in [(main, 0.8), (over, 0.8)] {
-            let turn = ring.begin(48_000, 0.0);
+            let turn = ring.begin(48_000, 0.0, 0);
             ring.push(turn, &level(64, v), 0);
             out.mix(&ring, &mut [0.0f32; 4], 4, aim);
         }
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(64, -0.8), 0);
         let mut frame = [0.0f32; 4];
         out.mix(&ring, &mut frame, 4, mono);
@@ -767,15 +821,15 @@ mod tests {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
         let aims = [
             Aim::FRONT,
-            Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 0.5 },
-            Aim { target: PreviewTarget::pair(5, 0, 0, false), main_gain: 1.0 },
+            Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 0.5, session: 0 },
+            Aim { target: PreviewTarget::pair(5, 0, 0, false), main_gain: 1.0, session: 0 },
         ];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let (mut started, mut refused, mut heard_some) = (0, 0, 0);
         let mut buf = vec![0.0f32; 8 * 256];
         for i in 0..1000 {
             // Near the end of the ramp, close to full scale.
-            match start(&ring, 8_000, 0.9, ramp) {
+            match start(&ring, 8_000, 0.9, 0, ramp) {
                 Ok(()) => started += 1,
                 // Too many workers still giving up: the busy drive's answer, not a failure.
                 Err(_) => refused += 1,
@@ -809,8 +863,8 @@ mod tests {
         assert!(quiet.iter().all(|x| *x == 0.25), "nothing left playing");
         assert_eq!(ring.status(), None);
         let _ = ring.take_error();
-        start(&ring, 8_000, 0.0, ramp).unwrap();
-        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        start(&ring, 8_000, 0.0, 0, ramp).unwrap();
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 0 };
         let mut heard = Vec::new();
         while heard.len() < 4_000 {
             assert!(std::time::Instant::now() < deadline, "the last preview never came");
@@ -833,14 +887,14 @@ mod tests {
     #[test]
     fn a_preview_heard_nowhere_takes_no_tail_slot() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0 };
+        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0, session: 0 };
         let mut frames = Vec::new();
         for aim in [0, 2, 4, 6]
-            .map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0 })
+            .map(|first| Aim { target: PreviewTarget::pair(first, 0, 1, false), main_gain: 1.0, session: 0 })
             .into_iter()
-            .chain([silent, Aim { target: PreviewTarget::pair(8, 0, 1, false), main_gain: 1.0 }])
+            .chain([silent, Aim { target: PreviewTarget::pair(8, 0, 1, false), main_gain: 1.0, session: 0 }])
         {
-            let turn = ring.begin(48_000, 0.0);
+            let turn = ring.begin(48_000, 0.0, 0);
             ring.push(turn, &level(64, 0.8), 0);
             let mut buf = vec![0.0f32; 10 * 32];
             out.mix(&ring, &mut buf, 10, aim);
@@ -857,11 +911,11 @@ mod tests {
     /// it was waiting for more audio meanwhile.
     #[test]
     fn a_path_chosen_for_a_preview_heard_nowhere_never_starts_with_a_step() {
-        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0 };
-        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0, session: 0 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 0 };
         // Its audio ends on the buffer's last frame.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(32, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 32], 4, silent);
         let mut buf = vec![0.0f32; 4 * 64];
@@ -869,7 +923,7 @@ mod tests {
         assert!(buf.iter().all(|x| *x == 0.0), "{:?}: a burst of what was never heard", &buf[..8]);
         // It runs dry, a path is chosen while it waits, then its audio comes.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(32, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
         out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
@@ -883,7 +937,7 @@ mod tests {
         assert!(buf.chunks(4).all(|f| f[0] == 0.0 && f[1] == 0.0 && f[3] == f[2]), "on its path only");
         // It runs dry in the middle of fading in, long enough for what died away to go, then comes.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(64, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 32], 4, silent);
         let mut heard = vec![0.0f32; 4 * 64];
@@ -910,10 +964,10 @@ mod tests {
     /// one doesn't come back; and the next buffer takes the new one on its own path.
     #[test]
     fn a_preview_being_begun_plays_nothing_of_the_ring_on_either_path() {
-        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 0 };
         // An old preview not heard yet: the callback stands at its cut.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(4096, 0.8), 0);
         ring.begin_halfway();
         let mut buf = vec![0.0f32; 4 * 64];
@@ -922,7 +976,7 @@ mod tests {
         assert_eq!(ring.read.load(Ordering::Relaxed), 0, "nothing of the ring read");
         // One heard, then stopped, then another begun: what was heard dies away where it played.
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(4096, 0.8), 0);
         out.mix(&ring, &mut vec![0.0; 4 * 64], 4, Aim::FRONT);
         ring.stop();
@@ -942,13 +996,42 @@ mod tests {
         assert!(buf.chunks(4).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[1] <= w[0]), "only the tail on the old path");
     }
 
+    /// The callback says whether the preview it took up is heard, for that preview only: nothing
+    /// for one it hasn't taken up (it waits for its session), and no "heard" for one heard nowhere
+    /// whose path was chosen and unchosen between two buffers.
+    #[test]
+    fn the_callback_says_whether_the_preview_it_took_up_is_heard() {
+        let silent = Aim { target: PreviewTarget::SILENT, main_gain: 1.0, session: 3 };
+        let phones = Aim { target: PreviewTarget::pair(2, 0, 1, false), main_gain: 1.0, session: 3 };
+        let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
+        let turn = ring.begin(48_000, 0.0, 3);
+        assert_eq!(ring.heard(), None, "before the callback took it up");
+        ring.push(turn, &level(4096, 0.8), 0);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
+        assert_eq!(ring.heard(), Some(false));
+        // A path chosen and No Output again before the next buffer: the callback never saw the path.
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, silent);
+        assert_eq!(ring.heard(), Some(false), "not heard");
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, phones);
+        assert_eq!(ring.heard(), Some(true), "heard once the callback put it on the path");
+        // The next one waits for a session the callback doesn't play yet.
+        let next = ring.begin(48_000, 0.0, 4);
+        ring.push(next, &level(4096, 0.5), 0);
+        let mut buf = vec![0.0f32; 4 * 64];
+        out.mix(&ring, &mut buf, 4, phones);
+        assert_eq!(ring.heard(), None, "the next one waits");
+        assert!(buf.chunks(4).all(|f| f[2] < 0.8 && f[0] == 0.0), "{:?}: only the last one dying away", &buf[..4]);
+        out.mix(&ring, &mut vec![0.0; 4 * 64], 4, Aim { session: 4, ..silent });
+        assert_eq!(ring.heard(), Some(false), "taken up with the session it waited for");
+    }
+
     #[test]
     fn a_preview_cut_off_where_all_of_it_was_played_fades_too() {
         let (ring, mut out) = (PreviewRing::with_frames(1024), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(100, 0.8), 0);
         out.mix(&ring, &mut [0.0; 200], 2, Aim::FRONT);
-        let next = ring.begin(48_000, 0.0);
+        let next = ring.begin(48_000, 0.0, 0);
         ring.push(next, &level(500, 0.0), 0);
         let mut buf = [0.0f32; 1000];
         out.mix(&ring, &mut buf, 2, Aim::FRONT);
@@ -964,7 +1047,7 @@ mod tests {
         flac[22..26].fill(0);
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
         out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
-        start(&ring, 8_000, 30.0, move |_| {
+        start(&ring, 8_000, 30.0, 0, move |_| {
             let dec = craft_audio::Decoder::open(flac, None, &Default::default()).map_err(|e| e.to_string())?;
             assert!(!dec.length_known());
             Ok((dec, ChannelFormat::for_channels(1)))
@@ -977,7 +1060,7 @@ mod tests {
     #[test]
     fn a_full_ring_takes_no_more_until_the_callback_reads() {
         let (ring, mut out) = (PreviewRing::with_frames(64), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         assert_eq!(ring.push(turn, &level(100, 0.1), 0), Some(64));
         assert_eq!(ring.push(turn, &level(100, 0.1), 64), Some(0));
         out.mix(&ring, &mut [0.0; 32], 1, Aim::FRONT);
@@ -996,7 +1079,7 @@ mod tests {
         )
         .unwrap();
         let ring = Arc::new(PreviewRing::default());
-        start(&ring, 48_000, 0.0, move |_| {
+        start(&ring, 48_000, 0.0, 0, move |_| {
             let dec = craft_audio::Decoder::open(wav, None, &Default::default()).map_err(|e| e.to_string())?;
             Ok((dec, ChannelFormat::for_channels(6)))
         })
@@ -1050,7 +1133,7 @@ mod tests {
     fn a_preview_plays_from_where_it_is_asked_to() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
         out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
-        start(&ring, 8_000, 0.5, ramp).unwrap();
+        start(&ring, 8_000, 0.5, 0, ramp).unwrap();
         assert_eq!(ring.status().map(|s| s.position), Some(0.5));
         let heard = hear(&ring, &mut out, 2_000);
         // (one channel is in the middle, so both sides have it at the same level)
@@ -1063,7 +1146,7 @@ mod tests {
     fn a_looped_file_starts_over_without_a_gap_until_it_is_switched_off() {
         let (ring, mut out) = (Arc::new(PreviewRing::default()), PreviewOut::default());
         out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
-        start(&ring, 8_000, 0.75, ramp).unwrap();
+        start(&ring, 8_000, 0.75, 0, ramp).unwrap();
         // Switched on while it plays.
         hear(&ring, &mut out, 100);
         ring.set(1.0, true);
@@ -1086,7 +1169,7 @@ mod tests {
     fn a_new_level_is_reached_without_a_jump() {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &level(8192, 0.5), 0);
         out.mix(&ring, &mut [0.0; 128], 2, Aim::FRONT);
         ring.set(0.0, false);
@@ -1099,7 +1182,7 @@ mod tests {
     #[test]
     fn samples_past_what_a_number_holds_die_away_like_any_other() {
         let (ring, mut out) = (PreviewRing::with_frames(256), PreviewOut::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         // The left and centre of a surround file add up to infinity.
         let block = vec![vec![f32::MAX; 8]; 6];
         let sides = fold(&block, ChannelFormat::for_channels(6));
@@ -1111,7 +1194,7 @@ mod tests {
         let mut buf = vec![0.0f32; 4096];
         out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf.iter().all(|x| x.is_finite()) && buf[4095] == 0.0);
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         ring.push(turn, &sides, 0);
         let mut buf = vec![0.0f32; 4096];
         out.mix(&ring, &mut buf, 2, Aim::FRONT);
@@ -1121,7 +1204,7 @@ mod tests {
     #[test]
     fn a_file_that_does_not_open_says_why_once() {
         let ring = Arc::new(PreviewRing::default());
-        start(&ring, 48_000, 0.0, |_| Err("damaged".into())).unwrap();
+        start(&ring, 48_000, 0.0, 0, |_| Err("damaged".into())).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while ring.status().is_some() {
             assert!(std::time::Instant::now() < deadline);
@@ -1140,7 +1223,7 @@ mod tests {
         )
         .unwrap();
         let ring = Arc::new(PreviewRing::default());
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         let open = |_: Wanted| Ok((craft_audio::Decoder::open(wav, None, &Default::default()).unwrap(), ChannelFormat::for_channels(1)));
         assert!(play(&ring, turn, 48_000, 0.0, open).unwrap_err().contains("too low"));
     }
@@ -1151,7 +1234,7 @@ mod tests {
     fn a_file_still_being_opened_holds_nothing_up() {
         let ring = Arc::new(PreviewRing::default());
         let (gave_up, given_up) = std::sync::mpsc::channel();
-        start(&ring, 48_000, 0.0, move |wanted| {
+        start(&ring, 48_000, 0.0, 0, move |wanted| {
             while wanted() {
                 std::thread::yield_now();
             }
@@ -1171,7 +1254,7 @@ mod tests {
         let (ring, mut out) = (PreviewRing::with_frames(8192), PreviewOut::default());
         ring.set(0.25, false);
         out.mix(&ring, &mut [0.0; 2], 2, Aim::FRONT);
-        let turn = ring.begin(48_000, 0.0);
+        let turn = ring.begin(48_000, 0.0, 0);
         let sine: Vec<f32> = (0..8192).map(|i| 2.0 * (i as f32 * 0.05).sin()).collect();
         ring.push(turn, &[sine.clone(), sine.clone()], 0);
         let mut buf = vec![0.0f32; 16_384];

@@ -86,6 +86,7 @@ mod tests {
                 audition: Default::default(),
                 heard: Default::default(),
                 preview: Default::default(),
+                clock_held: Default::default(),
             });
             let (tx, sent) = channel();
             let (to_callback, rx) = channel();

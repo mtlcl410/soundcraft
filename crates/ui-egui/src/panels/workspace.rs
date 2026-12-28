@@ -47,8 +47,12 @@ pub struct WorkspacePanel {
     pub(crate) previewing: Option<PathBuf>,
     /// Whether that may download it when it is kept online: Auto Play may not.
     pub(crate) downloading: bool,
-    /// That preview is heard nowhere: it began with No Output and no path was chosen since.
+    /// That preview is heard nowhere, as its line says: it began with No Output, or the callback
+    /// said so since.
     pub(crate) previewing_unheard: bool,
+    /// A preview asked for in this pass, from that second of its file on: it starts once the
+    /// player has the session it was asked against.
+    pub(crate) starting: Option<f64>,
     /// The Audition Path setting as last seen, to notice a change from anywhere (a command, Undo,
     /// another session).
     pub(crate) audition_seen: Option<Option<String>>,

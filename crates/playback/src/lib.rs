@@ -299,6 +299,8 @@ struct Shared {
     audition: audition::AuditionQueue,
     /// The file being listened to ([`Player::preview`]).
     preview: Arc<preview::PreviewRing>,
+    /// The silent clock fills nothing while this is set ([`Player::hold_clock_for_tests`]).
+    clock_held: AtomicBool,
 }
 
 impl Shared {
@@ -313,6 +315,7 @@ impl Shared {
             heard: latency::HeardStamps::default(),
             audition: audition::AuditionQueue::default(),
             preview: Arc::default(),
+            clock_held: AtomicBool::new(false),
         })
     }
 }
@@ -841,6 +844,9 @@ impl Player {
                 let now = std::time::Instant::now();
                 let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
                 last = now;
+                if state.shared.clock_held.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let n = (frames * 2).min(buf.len());
                 if let Some(b) = buf.get_mut(..n) {
                     let shared = Arc::clone(&state.shared);
@@ -1315,6 +1321,30 @@ impl Player {
         p
     }
 
+    /// The session revision the preview started last waits for, and the revision of the session
+    /// last handed over. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn preview_session_for_tests(&self) -> (u64, u64) {
+        (self.shared.preview.started_against(), self.side().published)
+    }
+
+    /// A player on the silent clock whatever devices there are, with `session`, for tests that
+    /// hold its callback back ([`Player::hold_clock_for_tests`]). Not for use outside tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn silent_for_tests(session: Arc<Session>) -> Player {
+        let mut p = Player::on(Tried::NoDevice, &session).started(session, &StateGenerations::new());
+        p.silent = false;
+        p
+    }
+
+    /// While `held`, a player on the silent clock runs no callback: what it is sent waits, as for
+    /// a device that has yet to ask for its next buffer. Not for use outside tests.
+    #[doc(hidden)]
+    pub fn hold_clock_for_tests(&self, held: bool) {
+        self.shared.clock_held.store(held, Ordering::Relaxed);
+    }
+
     /// True while the output cannot play until the device is reopened: its stream was lost, the
     /// device stopped asking for audio, or the engine hit an internal error. Unlike
     /// [`Player::trouble`], it keeps answering after the problem has been reported.
@@ -1353,12 +1383,23 @@ impl Player {
 
     /// Listen to a file that is not in the session, from second `at` of it on: `open` opens it, on a thread of its own, and
     /// gives up once [`Wanted`] says no. It is added to the device's output as it is, past the
-    /// session's mix, and replaces the preview under way. A Play or Stop ends it.
+    /// session's mix, and replaces the preview under way. A Play or Stop ends it. It plays where
+    /// the session last handed over ([`Player::update_session`]) puts it: the callback takes it up
+    /// only once it has that session, also where the session still waits to be taken or was put
+    /// in the place of one that waited. Hand over a changed session first.
     pub fn preview<F>(&self, at: f64, open: F) -> Result<(), String>
     where
         F: FnOnce(Wanted) -> Result<PreviewFile, String> + Send + 'static,
     {
-        preview::start(&self.shared.preview, self.device_rate, at, open)
+        let session = self.side().published;
+        preview::start(&self.shared.preview, self.device_rate, at, session, open)
+    }
+
+    /// Whether the preview started last is heard somewhere, as the callback last said: `Some(false)`
+    /// where the Audition Path it plays on is No Output. `None` until the callback has taken it
+    /// up, as while it waits for its session, and before any preview.
+    pub fn preview_heard(&self) -> Option<bool> {
+        self.shared.preview.heard()
     }
 
     /// How previews sound from here on, also the one under way: their level, as a factor, and

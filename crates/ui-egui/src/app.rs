@@ -482,6 +482,8 @@ impl SoundApp {
         if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.update_player_session();
         }
+        // After the player has the session the preview was asked against.
+        self.start_asked_preview();
         // After the player has the session as it is now: the plugin states a late output takes
         // over are read from the player's instances and stored by track and slot, so they must
         // be the instances of the plugins the session has there, not of ones just replaced.

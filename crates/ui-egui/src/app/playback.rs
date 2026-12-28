@@ -2019,6 +2019,19 @@ impl SoundApp {
         p.audition(track, event)
     }
 
+    /// Starts the preview asked for in this pass ([`TransportRequest::Preview`]), after the
+    /// player was handed the session as it is now: the callback plays it only once it has that
+    /// session, so a preview asked for together with a change of the Audition Path never starts
+    /// where the path was before.
+    pub(crate) fn start_asked_preview(&mut self) {
+        let Some(at) = self.workspace.starting.take() else { return };
+        // Not after `handle_transport` in the frame's logic (a test's own order): hand it over now.
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
+            self.update_player_session();
+        }
+        self.start_preview(at);
+    }
+
     /// Plays the file `file.preview_audio` opened, unless playback began meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_preview(&mut self, at: f64) {
@@ -2036,7 +2049,9 @@ impl SoundApp {
         self.set_preview_sound(p);
         match p.preview(at, move |wanted| source.decoder(wanted)) {
             Ok(()) => {
-                // Played on no output: said, so it isn't taken for a silent file.
+                // Played on no output: said, so it isn't taken for a silent file. Until the
+                // callback says otherwise ([`Self::follow_preview_heard`]), as the session it
+                // plays it with has it.
                 let unheard = soundcraft_mix::audition_off(self.engine.session());
                 self.ui.say(previewing_line(&path, unheard));
                 self.workspace.previewing_unheard = unheard;
@@ -2073,7 +2088,7 @@ impl SoundApp {
         let running = self.player.as_ref().is_some_and(|p| p.preview_status().is_some());
         self.follow_audition_path(running);
         if running {
-            return;
+            return self.follow_preview_heard();
         }
         let Some(path) = self.workspace.previewing.take() else { return };
         if let Some(e) = self.player.as_ref().and_then(soundcraft_playback::Player::take_preview_error) {
@@ -2098,11 +2113,29 @@ impl SoundApp {
         }
     }
 
+    /// The line about the preview under way takes the form the callback says it is in: heard on a
+    /// path, or heard nowhere (No Output). A preview heard nowhere is heard once the callback has
+    /// put it on a path chosen meanwhile, not as soon as one is chosen: a path chosen and
+    /// unchosen before the callback took it leaves it heard nowhere. Until the callback has
+    /// taken the preview up, the line keeps the form it was said in. A newer line stays.
+    fn follow_preview_heard(&mut self) {
+        let Some(heard) = self.player.as_ref().and_then(soundcraft_playback::Player::preview_heard) else { return };
+        let Some(path) = self.workspace.previewing.clone() else { return };
+        let (was, unheard) = (self.workspace.previewing_unheard, !heard);
+        if was == unheard {
+            return;
+        }
+        self.workspace.previewing_unheard = unheard;
+        if self.ui.status == previewing_line(&path, was) {
+            self.ui.say(previewing_line(&path, unheard));
+        }
+    }
+
     /// Keeps the status line true when the Audition Path changes, by a command or by Undo or Redo,
-    /// and says nothing otherwise. A preview `running` heard nowhere is heard once a path is chosen
-    /// (it fades in there), and its line says so; one heard keeps its path, and its line. A note an
-    /// I/O Setup edit said (No Output, its path deleted) stays while it holds; once a path is
-    /// chosen again, as by Undo, it gives way to the preview's line, or goes.
+    /// and says nothing otherwise; whether the preview under way is heard is the callback's to say
+    /// ([`Self::follow_preview_heard`]). A note an I/O Setup edit said (No Output, its path
+    /// deleted) stays while it holds; once a path is chosen again, as by Undo, it gives way to the
+    /// preview's line, or goes.
     fn follow_audition_path(&mut self, running: bool) {
         let session = self.engine.session();
         let now = soundcraft_mix::path_setting(session, soundcraft_mix::AUDITION_PATH_KEY);
@@ -2118,11 +2151,8 @@ impl SoundApp {
             return;
         }
         let showing_note = self.workspace.audition_note.take().is_some_and(|note| self.ui.status == note);
-        let was_unheard = std::mem::take(&mut self.workspace.previewing_unheard);
         match self.workspace.previewing.clone().filter(|_| running) {
-            Some(path) if showing_note || (was_unheard && self.ui.status == previewing_line(&path, true)) => {
-                self.ui.say(previewing_line(&path, false));
-            }
+            Some(path) if showing_note => self.ui.say(previewing_line(&path, self.workspace.previewing_unheard)),
             None if showing_note => self.ui.status.clear(),
             _ => {}
         }
@@ -2284,7 +2314,8 @@ impl SoundApp {
                     #[cfg(not(target_arch = "wasm32"))]
                     drop(self.engine.take_preview());
                 }
-                TransportRequest::Preview { at, .. } => self.start_preview(at),
+                // Once the player has the session it is asked against ([`Self::start_asked_preview`]).
+                TransportRequest::Preview { at, .. } => self.workspace.starting = Some(at),
                 TransportRequest::PreviewStop => self.stop_preview(),
             }
             self.drop_cut_auditions(cuts, &mut auditions, reqs.as_slice());

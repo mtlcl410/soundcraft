@@ -1598,7 +1598,8 @@ impl AudioState {
         self.fill_session(out, channels);
         // Where a preview that begins now plays, and at what level on the main path: from the
         // session this fill played, so the two always agree. The master faders are read where the
-        // main mix reads them, at the block it renders next (where the transport stands).
+        // main mix reads them, at the block it renders next (where the transport stands). A
+        // preview started against a later session waits for it.
         let target = match self.preview_target {
             Some((known, target)) if known == channels => target,
             _ => {
@@ -1607,7 +1608,8 @@ impl AudioState {
                 target
             }
         };
-        let aim = crate::preview::Aim { target, main_gain: soundcraft_mix::main_fader_gain(&self.session, self.next) };
+        let aim =
+            crate::preview::Aim { target, main_gain: soundcraft_mix::main_fader_gain(&self.session, self.next), session: self.session_generation };
         self.preview.mix(&self.shared.preview, out, channels, aim);
     }
 
@@ -2405,6 +2407,9 @@ pub(crate) struct Side {
     tracks: HashSet<TrackId>,
     /// The number the MIDI outputs know the next session by (0 where there are none).
     pub(crate) revision: u64,
+    /// The revision of the session last handed to the callback, sent or put in the place of one
+    /// that waits: a preview started now waits for it ([`crate::Player::preview`]).
+    pub(crate) published: u64,
     /// What the engine holds after that session, to make ahead what the next one needs.
     maker: PartsMaker,
     /// How many plugins the engine can retire at its next synchronization: what it held at the last one, and every
@@ -2515,6 +2520,7 @@ impl Side {
             hardware: 0,
             tracks: HashSet::new(),
             revision: 0,
+            published: 0,
             maker: PartsMaker::default(),
             may_retire: 0,
             #[cfg(test)]
@@ -3070,6 +3076,7 @@ impl Side {
             }
             self.path_key = Some(key);
             self.tracks = tracks;
+            self.published = self.revision;
             return true;
         }
         if same_hosted && self.replace_waiting(&session, &tracks, &mut path, auditions) {
@@ -3078,6 +3085,7 @@ impl Side {
             }
             self.path_key = Some(key);
             self.tracks = tracks;
+            self.published = self.revision;
             return true;
         }
         // If the previous slot had already been consumed, it cannot be replaced.
@@ -3122,6 +3130,7 @@ impl Side {
         if new_plan {
             self.withdraw_waiting_plans();
         }
+        self.published = self.revision;
         true
     }
 
