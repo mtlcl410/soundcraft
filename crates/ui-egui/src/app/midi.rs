@@ -665,7 +665,7 @@ impl SoundApp {
             MidiPass::Loop { .. } => self.retro.looped,
             MidiPass::Linear => None,
         };
-        let events: Vec<MidiTakeEvent> = played
+        let mut events: Vec<MidiTakeEvent> = played
             .iter()
             .map(|e| MidiTakeEvent {
                 at: e.at,
@@ -692,6 +692,12 @@ impl SoundApp {
             None => (from.min(lo), stop.max(hi.saturating_add(1))),
         };
         let range = Range::new(start.max(0), end.max(start.max(0) + 1));
+        // Made while the transport still plays, a key still down ends at the playhead, and goes on
+        // from there in what is kept next, where its release closes it.
+        let playing = self.retro_playing();
+        let held = if playing { keys_down(&events) } else { Vec::new() };
+        let at = stop.clamp(range.start, range.end.saturating_sub(1).max(range.start));
+        events.extend(held.iter().map(|on| MidiTakeEvent { at, status: 0x80 | (on.status & 0x0F), data2: 64, ..*on }));
         let devices: Vec<String> = self
             .midi_inputs
             .as_ref()
@@ -728,8 +734,12 @@ impl SoundApp {
         } else {
             // Still playing: what is played from here on is kept for the next one, as after a
             // punch-out.
-            if self.retro_playing() {
+            if playing {
                 self.retro_begin(self.engine.transport.position, self.play_loop, None);
+                let from = self.engine.transport.position;
+                for on in &held {
+                    self.retro.events.push_back(RetroMidi { at: from, port: on.device, status: on.status, data1: on.data1, data2: on.data2 });
+                }
             } else {
                 self.retro.clear();
             }
@@ -779,6 +789,27 @@ impl SoundApp {
         );
         Ok(out)
     }
+}
+
+/// The note-ons in `events` whose key is still down at the end: not released, nor ended by a loss
+/// of their device.
+fn keys_down(events: &[MidiTakeEvent]) -> Vec<MidiTakeEvent> {
+    let mut down: Vec<MidiTakeEvent> = Vec::new();
+    for e in events {
+        if e.status == MidiTakeEvent::LOST {
+            down.retain(|d| d.device != e.device);
+            continue;
+        }
+        if e.status == MidiTakeEvent::WRAP || !matches!(e.status & 0xF0, 0x80 | 0x90) {
+            continue;
+        }
+        let same = |d: &MidiTakeEvent| d.device == e.device && d.status & 0x0F == e.status & 0x0F && d.data1 & 0x7F == e.data1 & 0x7F;
+        down.retain(|d| !same(d));
+        if e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0 {
+            down.push(*e);
+        }
+    }
+    down
 }
 
 /// `round`, played round the loop `l`, read in a line, as a loop take reads it: a key held over
@@ -1552,6 +1583,24 @@ mod tests {
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["recorded"], 1, "{r}");
             assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 240)]), (48_000, 48_000, vec![(960, 320)])]);
+        }
+
+        /// A key held while Retrospective Record is made during playback: the first clip's note
+        /// ends at the playhead, and the next clip's note goes on from there to its release.
+        #[test]
+        fn a_key_held_across_a_retrospective_record_made_while_playing_ends_and_goes_on_at_the_playhead() {
+            let (mut app, keys, _) = app();
+            app.run("transport.play", json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100)]);
+            app.engine.transport.position = 48_000;
+            app.run("event.retrospective_record", json!({})).unwrap();
+            app.retro.keep(&[ev(60_000, 0x80, 60, 0)]);
+            app.engine.transport.position = 96_000;
+            app.stop_play();
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 1, "{r}");
+            assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 960)]), (48_000, 48_000, vec![(0, 480)])]);
         }
 
         #[test]
