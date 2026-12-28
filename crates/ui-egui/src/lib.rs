@@ -1125,6 +1125,9 @@ pub struct SoundApp {
     /// When the plugin editors' reports being stored were read, for a poll that placed a take in
     /// its tail between reading and storing them: their echoes are judged as of then.
     editor_reports_at: Option<web_time::Instant>,
+    /// Where a record pass whose capture ended without a tail stopped, and its loop end, as
+    /// `end_capture_at` read them for the take it places next.
+    capture_stop: Option<(Samples, Option<Samples>)>,
     /// Tests read which plugin values were sent again.
     #[cfg(test)]
     resent_params: Vec<(TrackId, usize, &'static str)>,

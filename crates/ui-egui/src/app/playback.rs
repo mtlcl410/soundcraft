@@ -564,6 +564,7 @@ impl SoundApp {
         let placement_offset = Samples::default().saturating_sub(self.ui.record_offset);
         self.pass_moved = false;
         self.pass_ended = false;
+        self.capture_stop = None;
         self.take_plan = Some(soundcraft_engine::io::Recording {
             start: self.record_start,
             pass,
@@ -839,8 +840,11 @@ impl SoundApp {
             let grace = (3 * period + device_round_trip(output, input).unwrap_or_default()).min(std::time::Duration::from_secs(1));
             let bound = until.checked_add(grace).unwrap_or(until);
             self.take_tail = Some(TakeTail { until, frames, bound, end });
-        } else if let Some(r) = &self.recorder {
-            r.stop_capture();
+        } else {
+            if let Some(r) = &self.recorder {
+                r.stop_capture();
+            }
+            self.capture_stop = Some((end.stopped_at, end.loop_end));
         }
         midi_pass
     }
@@ -875,21 +879,31 @@ impl SoundApp {
                 // Where the pass stopped as the tail was sized for it (`end_capture_at`).
                 end.stopped_at = tail.end.stopped_at;
                 end.loop_end = tail.end.loop_end;
+                self.capture_stop = None;
                 tail.end = end;
                 // The transport goes elsewhere next: the take is finished before it does.
                 if cut {
                     self.settle_take_tail();
                 }
             }
-            None => self.complete_take(end),
+            None => {
+                // Where the pass stopped as its capture ended (`end_capture_at`), as the plan holds.
+                if let Some((stopped_at, loop_end)) = self.capture_stop.take() {
+                    end.stopped_at = stopped_at;
+                    end.loop_end = loop_end;
+                }
+                self.complete_take(end)
+            }
         }
     }
 
     /// How a record pass that ends now is finished (see [`TakeEnd`]). The player may run on while
     /// the take is finished: where it is now is where the pass ended, not where it is after that.
     fn take_end(&self, midi_pass: Option<u64>, cut: bool) -> TakeEnd {
-        let stopped_at = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        let loop_end = self.loop_end(stopped_at);
+        // The player is read once: where the pass stopped and a loop's end go by the same place.
+        let engine = self.player.as_ref().map(|p| p.position());
+        let stopped_at = super::midi::pass_stop(engine, self.engine.transport.position);
+        let loop_end = self.loop_end(engine.unwrap_or(stopped_at));
         TakeEnd { midi_pass, play_loop: self.play_loop, record_offset: self.ui.record_offset, cut, reached: self.punch_reached, stopped_at, loop_end }
     }
 
@@ -943,8 +957,9 @@ impl SoundApp {
     /// or an input.
     #[cfg(test)]
     fn punch_frames(&self) -> Option<u64> {
-        let rendered = super::midi::pass_stop(self.player.as_ref().map(|p| p.position()), self.engine.transport.position);
-        self.punch_frames_until(rendered, self.loop_end(rendered))
+        let engine = self.player.as_ref().map(|p| p.position());
+        let rendered = super::midi::pass_stop(engine, self.engine.transport.position);
+        self.punch_frames_until(rendered, self.loop_end(engine.unwrap_or(rendered)))
     }
 
     /// [`Self::punch_frames`] of a pass that stopped at `rendered`, a loop pass at `loop_end`
@@ -973,13 +988,12 @@ impl SoundApp {
     /// The record offset changes what the input's samples hold, not how many came, so it is left
     /// out. The take holds up to there once its tail is in (`punch_frames`), and its last round
     /// ends there. `None` without a loop pass, before the loop start (a Stop in the pre-roll) or
-    /// without an input. With a player, where the player is: the UI's copy (`rendered`) is a
-    /// frame behind, so just after the loop goes round it is still near the loop end, and the
-    /// later of the two is the older one.
+    /// without an input. `rendered` is the player's own position, the UI's copy only with no
+    /// player: that copy is a frame behind, so just after the loop goes round it is still near the
+    /// loop end, and the later of the two is the older one.
     fn loop_end(&self, rendered: Samples) -> Option<Samples> {
         let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0)?;
         let punch = self.punch?;
-        let rendered = self.player.as_ref().map_or(rendered, |p| p.position());
         if rendered < punch.start {
             return None;
         }
@@ -5938,6 +5952,56 @@ mod tests {
         assert_eq!(end, Some(144_100));
         assert_eq!(planned, Some(144_100), "the plan recovery would place by holds it");
         assert_eq!(frames, Some(144_100 - 48_000 + 142));
+    }
+
+    /// A loop take placed at once, with no tail (no record offset, the input complete): it is laid
+    /// out by where the pass stopped as its capture ended, 100 into the third round, though the
+    /// player has moved on (to 95 000) before the take is placed. Both finished rounds stay whole.
+    #[test]
+    fn a_loop_take_placed_without_a_tail_keeps_where_its_capture_ended() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-no-tail-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let path = dir.join("Take_01.wav");
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], path.clone())], files).unwrap();
+        app.recorder = Some(recorder);
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.play_loop = app.punch;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(48_000),
+            punch: app.punch,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            loop_end: None,
+            takes: vec![soundcraft_engine::io::Take { track, path, channels: 1 }],
+        });
+        let player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.locate(48_100);
+        app.player = Some(player);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_100;
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; 2 * 48_000 + 100]);
+        let midi_pass = app.end_capture();
+        assert!(app.take_tail.is_none(), "nothing to wait for");
+        app.player.as_ref().unwrap().locate(95_000);
+        app.finish_recording(midi_pass);
+        let lists = &app.engine.session().track(track).unwrap().playlists;
+        let clips: Vec<_> = lists.iter().flat_map(|p| p.clips.iter().map(|c| (c.start, c.length))).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 48_000)]);
     }
 
     /// A loop whose round is short beside how far the input lags: the rounds gone by are counted

@@ -239,6 +239,7 @@ impl SoundApp {
             #[cfg(test)]
             tail_wait_fixture: None,
             editor_reports_at: None,
+            capture_stop: None,
             #[cfg(test)]
             resent_params: Vec::new(),
             #[cfg(test)]
