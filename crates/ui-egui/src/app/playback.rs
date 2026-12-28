@@ -927,10 +927,13 @@ impl SoundApp {
 
     /// Where a loop recording's pass stopped, with the rounds gone by unfolded: `rendered` is
     /// folded into the loop, so the rounds are counted from what the input has taken in. That
-    /// input reaches the audio played a round trip and the delay compensation before `rendered`,
-    /// less than a round: the pass stopped at the first place at or after it that `rendered`
-    /// folds to. The take holds up to there once its tail is in (`punch_frames`), and its last
-    /// round ends there. `None` without a loop pass, before the loop start (a Stop in the
+    /// input reaches the audio played a round trip and the delay compensation before `rendered`
+    /// (the record offset says how much more the devices are behind): with that lag added back,
+    /// the pass stopped at the place `rendered` folds to that is up to three quarters of a round
+    /// after it, or a quarter before it. So a lag the devices do not report, or input counted a
+    /// little ahead of the playhead (no device timing), still finds the round the Stop came in,
+    /// and so does a lag of more than a round that is known. The take holds up to there once its
+    /// tail is in (`punch_frames`), and its last round ends there. `None` without a loop pass, before the loop start (a Stop in the
     /// pre-roll) or without an input. With a player, where the player is: the UI's copy
     /// (`rendered`) is a frame behind, so just after the loop goes round it is still near the loop
     /// end, and the later of the two is the older one.
@@ -948,7 +951,12 @@ impl SoundApp {
         // audio played up to a round trip and the delay compensation before the Stop.
         let measured = self.placement_offset_logged(self.record_start, None, 0, false);
         let heard = self.record_start.saturating_sub(measured).saturating_add(taken);
-        let rounds = heard.saturating_sub(rendered).max(0).saturating_add(pass - 1) / pass;
+        let output = self.player.as_ref().and_then(|p| p.output_latency());
+        let round_trip = device_round_trip(output, recorder.input_latency()).map_or(0, |d| (d.as_secs_f64() * rate).round() as Samples);
+        let compensation = self.player.as_ref().map_or(0, |p| p.take_start_compensation(self.record_start, rate));
+        let lag = round_trip.saturating_add(compensation).saturating_sub(self.ui.record_offset);
+        let past = heard.saturating_add(lag).saturating_sub(rendered).saturating_sub(pass / 4);
+        let rounds = if past <= 0 { 0 } else { past.saturating_add(pass - 1) / pass };
         Some(rendered.saturating_add(rounds.saturating_mul(pass)))
     }
 
@@ -5693,6 +5701,55 @@ mod tests {
         let heard = 2 * 48_000 + 100 - 960;
         let clips = loop_take_stopped_with_player("loop-stop-after-wrap", heard, 95_900, Some(48_100), 960 + 142);
         assert_eq!(clips, [(48_000, 48_000), (48_000, 48_000)]);
+    }
+
+    /// Input counted a little ahead of the playhead, as without device timing when the input was
+    /// armed before the pass started: 30 000 into the second round with 500 frames more than were
+    /// played. The pass stopped in the second round, and that round ends at the Stop; not a round
+    /// later, running on by what the tail took in.
+    #[test]
+    fn a_loop_take_whose_input_is_a_little_ahead_ends_at_the_stop() {
+        let clips = loop_take_stopped("loop-input-ahead", 48_000 + 30_000 + 500, 78_000, 2_400);
+        assert_eq!(clips, [(48_000, 48_000), (48_000, 30_000)]);
+    }
+
+    /// The input more than a round behind a short loop, by a lag that is known (the record offset
+    /// says the devices are 6 000 behind): loop 48 000..52 800, stopped 1 000 into the fourth
+    /// round. The take must hold 3 rounds and 1 000, and the 6 000 the record offset moves it by.
+    #[test]
+    fn a_short_loop_with_the_input_more_than_a_round_behind_counts_every_round() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-round-behind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut recorder = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        recorder.arm(vec![(track, vec![0], dir.join("Take_01.wav"))], files).unwrap();
+        app.recorder = Some(recorder);
+        app.ui.record_offset = -6_000;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 52_800));
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 48_000,
+            pass: Some(4_800),
+            punch: app.punch,
+            placement_offset: 6_000,
+            record_offset: -6_000,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: "Take_01.wav".into(), channels: 1 }],
+        });
+        app.engine.transport.position = 49_000;
+        // Stopped at 63 400 unfolded; the input has the audio up to 6 000 before it.
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; 63_400 - 6_000 - 48_000]);
+        let frames = app.punch_frames();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(frames, Some(3 * 4_800 + 1_000 + 6_000));
     }
 
     /// A loop whose round is short beside how far the input lags: the rounds gone by are counted
