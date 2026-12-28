@@ -732,7 +732,7 @@ impl SoundApp {
                     compensation
                 } else {
                     let speed = player.map_or(1.0, |p| take_start_speed(p.record_start_heard(start, rate), p.heard_at(start, rate)));
-                    offset_at_speed(offset, speed)
+                    return timed_placement(offset, record_offset, speed);
                 }
             }
             None if !log => compensation,
@@ -3552,48 +3552,48 @@ mod tests {
     }
 
     /// A take a record offset set wrong moves wholly out of what is recorded (a 1 s punch with
-    /// +96,000) places nothing, keeps its file, and the status says so and where the file is, not
-    /// that the tracks received no input. In a session never saved the file is in the autosave
-    /// folder's media folder, beside the session's autosave rather than in it, so it is still
-    /// there after Quit. (A loop's passes go round the loop wherever the offset moves them; see
-    /// `a_loop_take_with_a_negative_offset_is_judged_where_stop_was_heard`.)
+    /// +96,000, a loop pass stopped within 2 s with -96,000) places nothing, keeps its file, and
+    /// the status says so and where the file is, not that the tracks received no input. In a
+    /// session never saved the file is in the autosave folder's media folder, beside the
+    /// session's autosave rather than in it, so it is still there after Quit.
     #[test]
     fn a_take_the_offset_moves_out_keeps_its_file_and_says_where() {
-        let (punch, record_offset) = (Range::new(48_000, 96_000), 96_000);
-        let dir = std::env::temp_dir().join(format!("soundcraft-offset-kept-punch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let root = dir.join("Autosave");
-        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-        app.autosave_dir = Some(root.clone());
-        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
-        let track = app.engine.session().tracks[0].id;
-        let take = app.unsaved_media_dir().unwrap().join("Audio Files/Audio 1_01.wav");
-        write_wav(&take, 91_200);
-        let start = punch.start;
-        app.ui.record_offset = record_offset;
-        app.record_start = start;
-        app.punch = Some(punch);
-        app.take_plan = Some(soundcraft_engine::io::Recording {
-            start,
-            pass: None,
-            punch: Some(punch),
-            placement_offset: -record_offset,
-            record_offset,
-            rate: 48_000,
-            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
-        });
-        let end = TakeEnd { record_offset, ..app.take_end(None, false) };
-        app.complete_take(end);
-        assert!(app.engine.session().track(track).unwrap().clips().is_empty());
-        assert!(take.exists(), "the take stays on disk");
-        let status = app.ui.status.clone();
-        assert!(status.contains("record offset") && status.contains(&take.display().to_string()), "{status}");
-        assert!(!status.contains("received no input") && !status.contains("Loop-recorded"), "{status}");
-        // Quit, with nothing to save.
-        crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
-        app.close_autosave();
-        assert!(take.exists(), "Quit leaves the kept take");
-        let _ = std::fs::remove_dir_all(&dir);
+        for (case, pass, punch, record_offset) in [("punch", None, Some(Range::new(48_000, 96_000)), 96_000), ("loop", Some(48_000), None, -96_000)] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-offset-kept-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let root = dir.join("Autosave");
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let take = app.unsaved_media_dir().unwrap().join("Audio Files/Audio 1_01.wav");
+            write_wav(&take, 91_200);
+            let start = punch.map_or(0, |p: Range| p.start);
+            app.ui.record_offset = record_offset;
+            app.record_start = start;
+            app.punch = punch;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start,
+                pass,
+                punch,
+                placement_offset: -record_offset,
+                record_offset,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            let end = TakeEnd { record_offset, ..app.take_end(None, false) };
+            app.complete_take(end);
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "{case}");
+            assert!(take.exists(), "{case}: the take stays on disk");
+            let status = app.ui.status.clone();
+            assert!(status.contains("record offset") && status.contains(&take.display().to_string()), "{case}: {status}");
+            assert!(!status.contains("received no input") && !status.contains("Loop-recorded"), "{case}: {status}");
+            // Quit, with nothing to save.
+            crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+            app.close_autosave();
+            assert!(take.exists(), "{case}: Quit leaves the kept take");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// With no autosave folder a session never saved records into a temporary folder: a take the
