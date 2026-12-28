@@ -451,7 +451,7 @@ impl SoundApp {
         changed.extend(&settled);
         // A plugin window's edit while a punch is in its tail comes after the take, as an edit
         // made in the app does (`settle_take_tail_for`): a parameter it reported, and a state it
-        // said changed (a preset chosen in its window) or that is read as a gesture settles.
+        // said changed (a preset chosen in its window) or that of a frozen track's plugin read once more (`take_settled`).
         if !(reports.is_empty() && changed.is_empty()) && self.take_tail.is_some() {
             self.settle_take_tail();
         }

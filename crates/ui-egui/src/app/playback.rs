@@ -69,6 +69,18 @@ fn timed_placement(measured: Samples, record_offset: Samples, speed: f64) -> Sam
     offset_at_speed(measured.saturating_sub(record_offset), speed)
 }
 
+/// The rounds of `pass` samples a loop recording went past `rendered` (folded into the loop) by
+/// its Stop, from where its input's last sample was played (`heard`, unfolded) and how far that
+/// is behind the Stop (`lag`): the Stop is taken at the place `rendered` folds to from a quarter
+/// round before `heard + lag` to three quarters after it. So input counted a little ahead of the
+/// playhead (no device timing), or a lag the devices do not report, still finds its round, and a
+/// known lag of more than a round counts every round. A loop shorter than four times the error
+/// can still miscount.
+fn loop_rounds(heard: Samples, lag: Samples, rendered: Samples, pass: Samples) -> Samples {
+    let past = heard.saturating_add(lag).saturating_sub(rendered).saturating_sub(pass / 4);
+    if past <= 0 { 0 } else { past.saturating_add(pass - 1) / pass }
+}
+
 /// The status of a loop recording that placed no audio clip. A take file that could not be read
 /// or decoded is reported as such, with its error; only a take that was read and stopped before
 /// the middle of its first pass is reported as discarded, as stopped before the loop start when
@@ -706,6 +718,14 @@ impl SoundApp {
     /// [`Self::placement_offset`], saying in the log why the device timing was not used only with
     /// `log`.
     fn placement_offset_logged(&self, start: Samples, looped: Option<Range>, record_offset: Samples, log: bool) -> Samples {
+        let (measured, speed, _) = self.device_offset(start, looped, log);
+        timed_placement(measured, record_offset, speed)
+    }
+
+    /// What the devices measured for a take that starts at `start`, the record offset left out:
+    /// its offset in input samples, the speed its pass played at, and the round trip it was timed
+    /// with. Without the device timing (`None`) the offset is the delay compensation, at speed 1.
+    fn device_offset(&self, start: Samples, looped: Option<Range>, log: bool) -> (Samples, f64, Option<std::time::Duration>) {
         let rate = self.engine.session().sample_rate.as_f64();
         let captured = self.recorder.as_ref().and_then(|r| r.first_capture());
         let player = self.player.as_ref();
@@ -722,20 +742,20 @@ impl SoundApp {
         // waits for no round trip (see `punch_tail`): the take is placed without the devices. So
         // is it with a round trip of a second or more, which the punch-out does not wait for. The
         // delay compensation still moves it.
-        let measured = match heard.zip(captured).filter(|_| round_trip.is_some()) {
+        match heard.zip(captured).filter(|_| round_trip.is_some()) {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
                 if offset.unsigned_abs() as f64 >= rate {
                     if log {
                         log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
                     }
-                    compensation
+                    (compensation, 1.0, None)
                 } else {
                     let speed = player.map_or(1.0, |p| take_start_speed(p.record_start_heard(start, rate), p.heard_at(start, rate)));
-                    return timed_placement(offset, record_offset, speed);
+                    (offset, speed, round_trip)
                 }
             }
-            None if !log => compensation,
+            None if !log => (compensation, 1.0, None),
             None => {
                 log::info!(
                     "recording placed without device timing (heard {}, captured {}, latencies {})",
@@ -743,10 +763,9 @@ impl SoundApp {
                     captured.is_some(),
                     round_trip.is_some()
                 );
-                compensation
+                (compensation, 1.0, None)
             }
-        };
-        measured.saturating_sub(record_offset)
+        }
     }
 
     /// Ends what the record pass takes in, MIDI and audio, without placing the takes: what is
@@ -927,16 +946,15 @@ impl SoundApp {
 
     /// Where a loop recording's pass stopped, with the rounds gone by unfolded: `rendered` is
     /// folded into the loop, so the rounds are counted from what the input has taken in. That
-    /// input reaches the audio played a round trip and the delay compensation before `rendered`
-    /// (the record offset says how much more the devices are behind): with that lag added back,
-    /// the pass stopped at the place `rendered` folds to that is up to three quarters of a round
-    /// after it, or a quarter before it. So a lag the devices do not report, or input counted a
-    /// little ahead of the playhead (no device timing), still finds the round the Stop came in,
-    /// and so does a lag of more than a round that is known. The take holds up to there once its
-    /// tail is in (`punch_frames`), and its last round ends there. `None` without a loop pass, before the loop start (a Stop in the
-    /// pre-roll) or without an input. With a player, where the player is: the UI's copy
-    /// (`rendered`) is a frame behind, so just after the loop goes round it is still near the loop
-    /// end, and the later of the two is the older one.
+    /// input reaches the audio played the timed round trip and the delay compensation before
+    /// `rendered`; with that lag added back, the pass stopped at the place `rendered` folds to
+    /// that is up to three quarters of a round after it, or a quarter before it ([`loop_rounds`]).
+    /// The record offset changes what the input's samples hold, not how many came, so it is left
+    /// out. The take holds up to there once its tail is in (`punch_frames`), and its last round
+    /// ends there. `None` without a loop pass, before the loop start (a Stop in the pre-roll) or
+    /// without an input. With a player, where the player is: the UI's copy (`rendered`) is a
+    /// frame behind, so just after the loop goes round it is still near the loop end, and the
+    /// later of the two is the older one.
     fn loop_end(&self, rendered: Samples) -> Option<Samples> {
         let pass = self.take_plan.as_ref().and_then(|p| p.pass).filter(|p| *p > 0)?;
         let punch = self.punch?;
@@ -949,14 +967,12 @@ impl SoundApp {
         let taken = (recorder.taken() as f64 * rate / f64::from(recorder.sample_rate).max(1.0)) as Samples;
         // The input's last sample as the devices place it, the record offset left out: it is the
         // audio played up to a round trip and the delay compensation before the Stop.
-        let measured = self.placement_offset_logged(self.record_start, None, 0, false);
-        let heard = self.record_start.saturating_sub(measured).saturating_add(taken);
-        let output = self.player.as_ref().and_then(|p| p.output_latency());
-        let round_trip = device_round_trip(output, recorder.input_latency()).map_or(0, |d| (d.as_secs_f64() * rate).round() as Samples);
+        let (measured, speed, round_trip) = self.device_offset(self.record_start, None, false);
+        let heard = self.record_start.saturating_sub(offset_at_speed(measured, speed)).saturating_add(taken);
+        // The round trip only where it timed the take: without it the placement has no device share to add back.
+        let round_trip = round_trip.map_or(0, |d| (d.as_secs_f64() * rate).round() as Samples);
         let compensation = self.player.as_ref().map_or(0, |p| p.take_start_compensation(self.record_start, rate));
-        let lag = round_trip.saturating_add(compensation).saturating_sub(self.ui.record_offset);
-        let past = heard.saturating_add(lag).saturating_sub(rendered).saturating_sub(pass / 4);
-        let rounds = if past <= 0 { 0 } else { past.saturating_add(pass - 1) / pass };
+        let rounds = loop_rounds(heard, round_trip.saturating_add(compensation), rendered, pass);
         Some(rendered.saturating_add(rounds.saturating_mul(pass)))
     }
 
@@ -5713,11 +5729,12 @@ mod tests {
         assert_eq!(clips, [(48_000, 48_000), (48_000, 30_000)]);
     }
 
-    /// The input more than a round behind a short loop, by a lag that is known (the record offset
-    /// says the devices are 6 000 behind): loop 48 000..52 800, stopped 1 000 into the fourth
-    /// round. The take must hold 3 rounds and 1 000, and the 6 000 the record offset moves it by.
+    /// A record offset changes what the input's samples hold, not how many came: a short loop
+    /// 48 000..52 800 at a record offset of −6 000, stopped 1 000 into the fourth round with the
+    /// input up to the Stop, counts 3 rounds and 1 000, and the take holds the 6 000 the offset
+    /// moves it by on top; not a round more.
     #[test]
-    fn a_short_loop_with_the_input_more_than_a_round_behind_counts_every_round() {
+    fn a_large_negative_record_offset_adds_no_round_to_a_short_loop() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
         let track = app.engine.session().tracks[0].id;
@@ -5745,11 +5762,23 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: "Take_01.wav".into(), channels: 1 }],
         });
         app.engine.transport.position = 49_000;
-        // Stopped at 63 400 unfolded; the input has the audio up to 6 000 before it.
-        app.recorder.as_ref().unwrap().feed(&vec![0.1; 63_400 - 6_000 - 48_000]);
+        // Stopped at 63 400 unfolded; the input has every frame up to it.
+        app.recorder.as_ref().unwrap().feed(&vec![0.1; 63_400 - 48_000]);
         let frames = app.punch_frames();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(frames, Some(3 * 4_800 + 1_000 + 6_000));
+    }
+
+    /// The rounds a loop recording went past where its Stop folds to: the input more than a round
+    /// behind a short loop (4 800) by a known lag (6 000 of round trip and delay compensation),
+    /// a little ahead of the playhead with no lag known, and a lag the devices do not report.
+    #[test]
+    fn a_loop_counts_its_rounds_from_the_input_and_its_lag() {
+        // Stopped 1 000 into the fourth round of 48 000..52 800: 63 400 unfolded, 49 000 folded.
+        assert_eq!(loop_rounds(63_400 - 6_000, 6_000, 49_000, 4_800), 3, "a known lag of more than a round");
+        assert_eq!(loop_rounds(63_400 + 500, 0, 49_000, 4_800), 3, "input a little ahead");
+        assert_eq!(loop_rounds(63_400 - 3_000, 0, 49_000, 4_800), 3, "3 000 behind, not reported");
+        assert_eq!(loop_rounds(48_000, 0, 48_000, 4_800), 0, "stopped on the loop start");
     }
 
     /// A loop whose round is short beside how far the input lags: the rounds gone by are counted
