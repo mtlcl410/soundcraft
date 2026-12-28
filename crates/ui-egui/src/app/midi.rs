@@ -1535,7 +1535,7 @@ mod tests {
             app.retro.begin(0, None);
             app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(30_000, 0x80, 60, 0)]);
             app.retro.end(48_000);
-            app.run("session.new", json!({})).unwrap();
+            app.run("session.new", json!({"replace": true})).unwrap();
             assert!(app.retro.is_empty());
             assert!(app.retro.pass.is_none());
         }
