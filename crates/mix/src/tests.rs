@@ -9396,3 +9396,98 @@ fn zz_adv_muted_subgroup_cue_does_not_wait() {
         }
     }
 }
+
+/// A monitored track on a subgroup with 480 samples of look-ahead (its dry way to the main mix),
+/// with a send to a reverb aux without latency that returns to the main mix, and a send to a cue
+/// on the main mix's first channel; 240 on the master. The faster wet return does not set the
+/// cue's time: the dry cue lands with the dry copy through the subgroup.
+#[test]
+fn zz_adv_a_faster_reverb_does_not_set_the_dry_cue() {
+    for mode in ADV_MODES {
+        let mode = adv_mode(mode);
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let sub = s.add_bus("Sub", ChannelFormat::Mono);
+            let g = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Sub"));
+            let a = &mut s.track_mut(g).unwrap().mixer;
+            (a.input, a.output, a.inserts[0], a.inserts[1]) = (Route::Bus(sub), Route::Main, Some(lookahead()), Some(lookahead()));
+            let verb = s.add_bus("Verb", ChannelFormat::Mono);
+            let v = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+            let a = &mut s.track_mut(v).unwrap().mixer;
+            (a.input, a.output) = (Route::Bus(verb), Route::Main);
+            let (t, mut eng) = adv_listening_track(&mut s, Route::Bus(sub), punch);
+            let open = |to: Route| soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(to) };
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.sends[0] = Some(open(Route::Bus(verb)));
+            m.sends[1] = Some(open(Route::Hardware("Cue".into())));
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            let case = format!("{mode}, punch {punch:?}");
+            let heard = impulse_at(&main);
+            let dry: Vec<usize> = impulses.iter().map(|at| at + 480 + 240).collect();
+            assert!(dry.iter().all(|at| heard.contains(at)), "{case}: the dry copies through the subgroup at {dry:?}, heard at {heard:?}");
+            assert_eq!(impulse_at(&physical[0]), dry, "{case}: the dry cue with the dry main copy");
+        }
+    }
+}
+
+/// A monitored track muted (no mute automation), on the main mix, with a pre-fader send to a cue on
+/// the main mix's first channel and a look-ahead on the master fader: nothing of it plays on the main
+/// mix, so the cue plays the input at once, as before #4067.
+#[test]
+fn zz_adv_muted_track_pre_fader_cue_does_not_wait() {
+    for mode in ADV_MODES {
+        let mode = adv_mode(mode);
+        for (punch, impulses) in adv_cases() {
+            let mut s = Session::default();
+            s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+            let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+            s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+            let (t, mut eng) = adv_listening_track(&mut s, Route::Main, punch);
+            let m = &mut s.track_mut(t).unwrap().mixer;
+            m.mute = true;
+            let send = soundcraft_model::SendSlot::new(Route::Hardware("Cue".into()));
+            m.sends[0] = Some(soundcraft_model::SendSlot { level_db: 0.0, pre_fader: true, ..send });
+            let (main, physical) = adv_render(&s, &mut eng, impulses);
+            assert_eq!(impulse_at(&main), Vec::<usize>::new(), "{mode}, punch {punch:?}: the main mix is silent");
+            assert_eq!(impulse_at(&physical[0]), impulses.to_vec(), "{mode}, punch {punch:?}: the cue plays the input at once");
+        }
+    }
+}
+
+/// A monitored track on the main mix and a cue on the main mix's first channel, 240 on the master;
+/// an impulse at 1500, and input monitoring switched off with the block at 1536. The cue plays out
+/// the input it still holds, with the main mix: once, at 1740.
+#[test]
+fn zz_adv_monitoring_off_plays_the_cue_out_with_the_main_mix() {
+    for mode in ADV_MODES {
+        let mode = adv_mode(mode);
+        let mut s = Session::default();
+        s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+        let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+        let (t, mut eng) = adv_listening_track(&mut s, Route::Main, None);
+        let send = soundcraft_model::SendSlot { level_db: 0.0, ..soundcraft_model::SendSlot::new(Route::Hardware("Cue".into())) };
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(send);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        let (mut main, mut cue) = (Vec::new(), Vec::new());
+        for pos in (0..4096).step_by(512) {
+            let mut input = vec![0.0f32; 512];
+            if (pos..pos + 512).contains(&1500) {
+                input[1500 - pos] = 0.25;
+            }
+            if pos == 1536 {
+                s.track_mut(t).unwrap().mixer.input_monitor = false;
+            }
+            eng.input = vec![input];
+            eng.clear_hardware_output(512);
+            eng.render(&s, pos as i64, 512, &mut out);
+            main.extend_from_slice(&out[0][..512]);
+            cue.extend_from_slice(&eng.hardware_output()[0][..512]);
+        }
+        assert_eq!(impulse_at(&main), vec![1740], "{mode}: the main mix plays the input out through the master");
+        assert_eq!(impulse_at(&cue), vec![1740], "{mode}: the cue with it");
+    }
+}

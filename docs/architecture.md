@@ -56,7 +56,7 @@ automation) → post-fader sends → pan → busses → aux inputs → master fa
 process in parallel (in a bounce, a strip whose hosted plugin gets knob changes stays on the calling thread, as some plugins take them only there); plugin delay compensation aligns every path, the master faders' inserts included, except a monitored input,
 which is heard without waiting for the slowest track (as Pro Tools suspends compensation on it), though heard once on a
 path that shares a device channel with the main mix: there it lands with its dry copy on the main mix, after the master
-inserts; the return of an aux it feeds comes later by that aux's latency. The same engine renders
+inserts; the return of an aux it feeds comes later. The same engine renders
 bounces offline (`RangeRender`, streamed to the file block by block) and realtime playback
 (`soundcraft_playback::Player`, which owns it on the audio thread and receives new session
 snapshots through a channel).

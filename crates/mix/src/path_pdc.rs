@@ -331,9 +331,9 @@ impl PreparedPathPdc {
                     Route::Hardware(name) => Route::Hardware(name.to_ascii_lowercase()),
                     other => other.clone(),
                 };
-                // A track's route to an output path other than the main mix's has a line for its live
-                // input as well, within the same budget.
-                let live = !is_aux(t) && target > s.busses.len();
+                // An audio track's route on a hardware input to an output path other than the main
+                // mix's has a line for its live input as well, within the same budget.
+                let live = t.kind == super::TrackKind::Audio && matches!(t.mixer.input, Route::Hardware(_)) && target > s.busses.len();
                 if live {
                     total_channels = total_channels.checked_add(ch)?;
                 }
@@ -697,14 +697,18 @@ impl PreparedPathPdc {
             (false, false) => SignalAge::Empty,
         }
     }
-    /// Flush only the outgoing histories of a track leaving live input monitoring.
-    pub(crate) fn forget_track(&mut self, id: TrackId) {
+    /// Flush only the outgoing histories of a track leaving live input monitoring. Its live lines
+    /// play out the input they still hold, as the main mix plays it on through the master inserts,
+    /// unless the interface takes the input over (`interface`).
+    pub(crate) fn forget_track(&mut self, id: TrackId, interface: bool) {
         if let Some(&i) = self.tracks.get(&id) {
             let node = &self.nodes[i];
             for edge in &mut self.edges[node.first..node.end] {
                 edge.ring.reset();
                 edge.ring.discard_input = true;
-                edge.live.iter_mut().for_each(AheadLine::clear);
+                if interface {
+                    edge.live.iter_mut().for_each(AheadLine::clear);
+                }
             }
         }
     }

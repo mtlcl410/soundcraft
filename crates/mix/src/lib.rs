@@ -1172,7 +1172,7 @@ impl MixEngine {
                     && st.listening
                     && !strip::listens(s, t, &live_in)
                 {
-                    p.forget_track(t.id);
+                    p.forget_track(t.id, false);
                 }
             }
         }
@@ -1756,9 +1756,10 @@ impl MixEngine {
     /// (heard without a wait) its dry copy first reaches the main mix's sum. By its output or an
     /// audible send (see [`audible_routes`]) at once; through a bus to a live aux, after that aux:
     /// with a path plan, the aux's own latency and its route's delay there, else the auxes'
-    /// alignment, one per aux on the way. The earliest of its ways there: the dry copy on the main
-    /// mix is the one a cue on the same channels has to meet, never the later return of an aux the
-    /// track also feeds (a reverb). Only auxes and such tracks are followed, not an aux muted for
+    /// alignment, one per aux on the way. The earliest of its dry ways there (its output, and sends
+    /// straight to the main mix; its bus sends only when it has none): the dry copy on the main mix
+    /// is the one a cue on the same channels has to meet, never the return of an aux the track
+    /// feeds (a reverb), earlier or later. Only auxes and such tracks are followed, not one muted for
     /// good. Passes until nothing changes, at most one per track; no allocation.
     fn find_on_main(&mut self, s: &Session, plan: Option<&PreparedPathPdc>) {
         let main_like = |r: &Route| match r {
@@ -1772,31 +1773,34 @@ impl MixEngine {
             Some(p) => p.latency(t.id).unwrap_or(0).saturating_add(p.edge(t.id, slot).map_or(0, |e| p.delay(e))),
             None => self.aux_latency,
         };
-        // A muted aux that no mute automation can open plays nothing on the main mix.
+        // A muted track or aux that no mute automation can open plays nothing on the main mix.
         let silent = |t: &Track| t.mixer.mute && strip::mute_automation_at(t, active_vca(s, t)).is_none();
-        let followed = |t: &Track| is_live(t) && ((is_aux(t) && !silent(t)) || strip::may_hear_input(s, t));
+        let followed = |t: &Track| is_live(t) && !silent(t) && (is_aux(t) || strip::may_hear_input(s, t));
         let mut at = std::mem::take(&mut self.on_main);
         at.fill(None);
         for _ in 0..=s.tracks.len() {
             let mut changed = false;
             for i in 0..at.len().min(s.tracks.len()) {
                 let Some(t) = s.tracks.get(i).filter(|t| followed(t)) else { continue };
-                let earliest = audible_routes(s, t)
-                    .filter_map(|(slot, r)| {
-                        let after = match r {
-                            _ if main_like(r) => Some(0),
-                            Route::Bus(b) => s
-                                .tracks
-                                .iter()
-                                .zip(&at)
-                                .filter(|(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(*b))
-                                .filter_map(|(_, x)| *x)
-                                .min(),
-                            _ => None,
-                        };
-                        after.map(|x| x.saturating_add(step(t, slot)))
-                    })
-                    .min();
+                let way = |(slot, r): (usize, &Route)| {
+                    let after = match r {
+                        _ if main_like(r) => Some(0),
+                        Route::Bus(b) => s
+                            .tracks
+                            .iter()
+                            .zip(&at)
+                            .filter(|(a, _)| is_aux(a) && is_live(a) && a.mixer.input == Route::Bus(*b))
+                            .filter_map(|(_, x)| *x)
+                            .min(),
+                        _ => None,
+                    };
+                    after.map(|x| x.saturating_add(step(t, slot)))
+                };
+                // A track's dry copy goes by its output and its sends straight to the main mix; a send
+                // to a bus feeds an effect (a faster reverb must not set the time), and counts only when
+                // there is no dry way.
+                let dry = |(slot, r): &(usize, &Route)| is_aux(t) || *slot == 0 || main_like(r);
+                let earliest = audible_routes(s, t).filter(dry).filter_map(way).min().or_else(|| audible_routes(s, t).filter_map(way).min());
                 if let Some(earliest) = earliest
                     && let Some(slot) = at.get_mut(i)
                     && slot.is_none_or(|x| x > earliest)
@@ -1818,7 +1822,7 @@ impl MixEngine {
             if strip.direct_monitor {
                 // The interface owns this input. Keep metering it, but discard queued
                 // disk audio and keep the meter signal out of both delay histories.
-                p.forget_track(t.id);
+                p.forget_track(t.id, true);
             } else {
                 let rejoins = strip.joins_frozen && strip.frozen.is_some();
                 if rejoins {

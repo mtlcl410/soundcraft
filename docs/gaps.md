@@ -82,8 +82,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   p.1504), so a latent plugin on another track no longer delays what the performer hears (#1754).
   On macOS with an RME UFX at 256 frames and a 71-sample plugin elsewhere: 950 → 879 samples.
   On a path that shares a device channel with the main mix's own path, the input waits as long as
-  its dry copy on the main mix does (its earliest way there, through a subgroup as well, then the
-  master inserts), so it is heard once there; a path that reaches those channels only through
+  its dry copy on the main mix does (its earliest dry way there, its output or a send straight to
+  the main mix, through a subgroup as well, then the master inserts), so it is heard once there; a path that reaches those channels only through
   another path the track does not play on keeps no wait. Known limits: the return of an aux the
   monitored input feeds is not waited for, on the main mix or such a path: for a reverb that is
   extra pre-delay; for a track sent both to the main mix and to a subgroup that returns it there,
@@ -95,8 +95,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   never plays anything twice on such a path: its delay lines are written ahead, so a change only
   moves where new frames go. A longer wait leaves that much silence; a shorter one drops that much
   of what was waiting (input heard just before the change, or the clip at a punch-in, as before).
-  Monitoring switched off with a latency change right after it can still play an input impulse
-  twice (9 of 1,500 random runs in review).
+  With the fallback lines, monitoring switched off with a latency change right after it can still
+  play an input impulse twice (reported in review at an earlier head; not re-measured since).
   Options › Low Latency Monitoring (p.785, hardware-mixer monitoring) mutes SoundCraft's own copy of a
   monitored input when one interface both records and plays, its effect sends included. SoundCraft can't
   switch on an interface's own monitor mix, and with two devices the option does nothing.
