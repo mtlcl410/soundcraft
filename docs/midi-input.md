@@ -166,19 +166,24 @@ What you play on a MIDI input while the transport runs without recording is kept
 along is not lost. **Event › Retrospective Record** (Option-Shift-Z) turns it into a clip on each
 record-enabled or input-monitored MIDI or instrument track whose input took it (with none of those,
 on the first selected MIDI or instrument track). The notes go where you heard them on the timeline,
-as a record pass would have put them, and the clip spans the playback, from where it started to
-where it stopped. Round a loop, the clip is the loop, and a key held over the loop end goes on from
+as a record pass would have put them (the MIDI Input Filter keeps out what it keeps out of a
+take), and the clip spans the playback, from where it started to where it stopped (made while the
+transport still plays, to the playhead). Round a loop, the clip is the loop, and a key held over the loop end goes on from
 the loop start; one held for a whole round or longer covers the loop. Playing on from somewhere
-else leaves the loop: the clip then spans everything played, and a key held over the loop end
+else leaves the loop, and so does a Locate ahead of it: the clip then spans everything played, and a key held over the loop end
 before that still goes on from the loop start, as long as it is let go before you play on (one
 still held then is read in a line, from where it was pressed).
 
 Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
 Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
 (a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest
-(Retrospective Record then says that some of what was played was lost, also when it makes no clip). A record pass empties it,
-and so does Retrospective Record once it made a clip, so a second Retrospective Record adds nothing.
-Punching out while the transport plays on starts it over from there. Opening or starting another session lets it go. Input Quantize applies, on the
+(Retrospective Record then says that some of what was played was lost, also when it makes no clip
+or nothing was kept). Where the MIDI input itself dropped messages, a key held on that port ends
+there, and that counts as lost too. A record pass empties it, and so does Retrospective Record once
+it made a clip, so a second Retrospective Record adds nothing. Made while the transport still plays,
+it starts over from the playhead: what you play next is kept for the next one. Punching out while
+the transport plays on starts it over from there, and so does a record pass that ends as the
+transport goes on from somewhere else. Opening or starting another session lets it go. Input Quantize applies, on the
 session's grid (a note it would move out of the clip stays where it was played), and Event › Restore
 Performance brings back the notes as played. One **Undo** removes the clip.
 
