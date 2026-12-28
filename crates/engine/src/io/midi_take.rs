@@ -674,20 +674,26 @@ pub fn add_retro_recording(
 }
 
 /// A key pressed and not released later in `events` gets a release where it was pressed: the
-/// shortest note.
+/// shortest note. One whose device lost events later ([`MidiTakeEvent::LOST`]) is left to the
+/// take, which ends it there, where its release may have gone.
 fn release_keys_still_down(events: &mut Vec<MidiTakeEvent>) {
     let key = |e: &MidiTakeEvent| (e.device, e.status & 0x0F, e.data1 & 0x7F);
     let is_on = |e: &MidiTakeEvent| e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0;
-    let is_note = |e: &MidiTakeEvent| matches!(e.status & 0xF0, 0x80 | 0x90);
+    let is_note = |e: &MidiTakeEvent| e.status != MidiTakeEvent::LOST && matches!(e.status & 0xF0, 0x80 | 0x90);
     // From the end: whether a later note message of the same key follows (a release, or a
-    // press that ends this one).
+    // press that ends this one), and the devices that lose events later.
     let mut later = std::collections::HashSet::new();
+    let mut lost_later = std::collections::HashSet::new();
     let mut unreleased = Vec::new();
     for (i, e) in events.iter().enumerate().rev() {
+        if e.status == MidiTakeEvent::LOST {
+            lost_later.insert(e.device);
+            continue;
+        }
         if !is_note(e) {
             continue;
         }
-        if is_on(e) && !later.contains(&key(e)) {
+        if is_on(e) && !later.contains(&key(e)) && !lost_later.contains(&e.device) {
             unreleased.push(i);
         }
         later.insert(key(e));
@@ -1157,6 +1163,25 @@ mod tests {
         assert_eq!(e.undo_label(), Some("Retrospective Record"));
         e.run("edit.undo").unwrap();
         assert!(e.session().track(keys).unwrap().clips().is_empty());
+    }
+
+    /// A key whose release the device queue may have dropped ends where the loss was, as in a
+    /// record pass; the loss is counted with the take.
+    #[test]
+    fn a_retrospective_take_ends_a_key_where_its_device_lost_events() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        let events =
+            [ev(1_000, 0, 0x90, 60, 100), ev(12_000, 0, MidiTakeEvent::LOST, 0, 0), ev(20_000, 0, 0x90, 62, 100), ev(30_000, 0, 0x80, 62, 0)];
+        let range = Range::new(0, 48_000);
+        let inputs = retro_record_inputs(&e, &[keys]);
+        let take = add_retro_recording(&mut e, range, MidiPass::Linear, &events, &["Keys".to_string()], &inputs);
+        assert_eq!(take.gaps, 1);
+        let seq = sequence(&e, keys, range);
+        let tempo = &e.session().tempo;
+        let rate = e.session().sample_rate;
+        let first = seq.notes.iter().find(|n| n.pitch == 60).unwrap();
+        assert_eq!(first.start + first.length, tempo.samples_to_ticks(12_000, rate), "{seq:?}");
     }
 
     /// A retrospective clip is what a record pass would have taken in: the MIDI Input Filter keeps
