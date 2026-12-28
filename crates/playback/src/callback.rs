@@ -441,6 +441,12 @@ pub(crate) struct AudioState {
     /// The round (counted like `laps`) the last event kept for Retrospective Record was heard in:
     /// one heard in a later round goes after a mark for each round between (`MidiFeed::retro`).
     retro_lap: u32,
+    /// Marks for Retrospective Record the queue had no room for yet.
+    retro_owed: midi::RetroOwed,
+    /// A playback that ran to its end, whose Stop mark for Retrospective Record waits: where it
+    /// stopped, and the MIDI clock when it was rendered. What arrives within the output latency
+    /// after that was heard before the end, and goes in ahead of the mark (`capture_midi`).
+    retro_tail: Option<(Samples, i64)>,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -597,6 +603,8 @@ impl AudioState {
             went_round: false,
             laps: 0,
             retro_lap: 0,
+            retro_owed: midi::RetroOwed::default(),
+            retro_tail: None,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -746,8 +754,9 @@ impl AudioState {
                 Cmd::Taken(count) => self.taken = Some(count),
                 Cmd::Play { id, from, end, looped } => {
                     // What was played before this Play is in the queue ahead of its mark.
+                    self.end_retro_tail();
                     if let Some(feed) = &self.midi {
-                        feed.retro_mark(i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
+                        feed.retro_mark(&mut self.retro_owed, i64::try_from(id).unwrap_or(i64::MAX), midi::RetroMidi::PLAY);
                     }
                     if rolling {
                         self.latch_record_before_jump(speed);
@@ -779,10 +788,11 @@ impl AudioState {
                 Cmd::Stop => {
                     // Everything played up to the Stop is in the queue ahead of its mark: what
                     // Retrospective Record waits for.
+                    self.end_retro_tail();
                     if self.playing
                         && let Some(feed) = &self.midi
                     {
-                        feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+                        feed.retro_mark(&mut self.retro_owed, self.pos, midi::RetroMidi::STOP);
                     }
                     rolling = false;
                     self.break_heard();
@@ -1131,6 +1141,24 @@ impl AudioState {
         }
         let per_us = pass.rate / 1e6 * speed;
         let frames = |since: i64| (now.saturating_sub(since).max(0) as f64 * per_us) as i64;
+        // Marks for Retrospective Record still owed go in first.
+        feed.pay_retro(&mut self.retro_owed);
+        // Where an entry stamped `stamp`, that arrived `age` frames ago, was heard, for
+        // Retrospective Record, with the round it was heard in: while the transport runs, outside
+        // a pass; after a playback ran to its end, within the output latency of the end, which it
+        // was heard before. Nothing is kept while the transport stands still.
+        let tail = self.retro_tail;
+        let retro_at = |take: &TakeWriter<'_>, stamp: i64, age: i64| -> Option<(Samples, u32)> {
+            if take.within(stamp) {
+                return None;
+            }
+            if pass.playing && !pass.stopped {
+                return Some(take.heard_at(age));
+            }
+            let (end, rendered) = tail?;
+            let at = end.saturating_sub(lag).saturating_add((stamp.saturating_sub(rendered) as f64 * per_us) as i64);
+            (at < end).then(|| (at.max(pass.floor).min(end.saturating_sub(1)), pass.laps))
+        };
         // For the take, ages are counted up to when the transport stopped, if it has: the
         // playhead stands still since then, and the time gone by since is not part of an age.
         let take_now = now.min(pass.until);
@@ -1203,6 +1231,15 @@ impl AudioState {
                     }
                     take.lost(stamp, take_age, bit);
                 }
+                // Retrospective Record is told too: a key held on the port may have lost its
+                // release here.
+                if let Some((at, lap)) = retro_at(&take, stamp, take_age) {
+                    let lost = LiveMidi { offset: 0, port: e.port, status: midi::RetroMidi::LOST, data1: 0, data2: 0 };
+                    let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
+                    if feed.retro(&mut self.retro_owed, at, &lost, wraps, pass.looped.map_or(at, |l| l.end)) {
+                        self.retro_lap = self.retro_lap.max(lap);
+                    }
+                }
                 self.midi_pending.retain(|(_, p)| bit & midi_port_bit(p.port) == 0);
                 self.midi_lost |= bit;
                 if let Some(seen) = self.midi_loss_seen.get_mut(place) {
@@ -1225,13 +1262,11 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
-            // Outside a pass, while the transport runs, it is kept for Retrospective Record where
-            // it was heard. Nothing is kept while the transport stands still.
+            // Outside a pass, it is kept for Retrospective Record where it was heard (`retro_at`).
             // A round the loop went since the last one kept is marked ahead of it.
-            if !take.within(stamp) && pass.playing && !pass.stopped {
-                let (at, lap) = take.heard_at(take_age);
+            if let Some((at, lap)) = retro_at(&take, stamp, take_age) {
                 let wraps = u8::try_from(lap.saturating_sub(self.retro_lap).min(2)).unwrap_or(2);
-                if feed.retro(at, &e, wraps, pass.looped.map_or(at, |l| l.end)) {
+                if feed.retro(&mut self.retro_owed, at, &e, wraps, pass.looped.map_or(at, |l| l.end)) {
                     self.retro_lap = self.retro_lap.max(lap);
                 }
             }
@@ -1263,6 +1298,14 @@ impl AudioState {
             self.midi_wraps = self.midi_wraps.saturating_add(owed);
         }
         let heard = take.heard();
+        // The output latency after a playback's end has gone by: all that was heard before the
+        // end is in, and its Stop mark follows.
+        if let Some((end, rendered)) = self.retro_tail
+            && frames(rendered) >= lag
+        {
+            feed.retro_mark(&mut self.retro_owed, end, midi::RetroMidi::STOP);
+            self.retro_tail = None;
+        }
         self.midi_reach = take.reach;
         self.midi_read_at = feed.clock();
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
@@ -1384,6 +1427,16 @@ impl AudioState {
         }
     }
 
+    /// The Stop mark of a playback that ran to its end goes in now, if it still waits
+    /// (`retro_tail`): what follows belongs to the next command.
+    fn end_retro_tail(&mut self) {
+        if let Some((end, _)) = self.retro_tail.take()
+            && let Some(feed) = &self.midi
+        {
+            feed.retro_mark(&mut self.retro_owed, end, midi::RetroMidi::STOP);
+        }
+    }
+
     /// Move the playhead to the next frame out: `next`, less the frames that wait. Halfway between two
     /// frames it is at the later one, since the one before was played. It stands at the end of the loop
     /// until a frame of the next round was played.
@@ -1438,10 +1491,12 @@ impl AudioState {
                     self.midi_stopped_loop = None;
                 }
                 self.move_playhead();
+                // Its Stop mark for Retrospective Record waits for what is still heard before
+                // the end (`capture_midi`).
                 if self.playing
                     && let Some(feed) = &self.midi
                 {
-                    feed.retro_mark(self.pos, midi::RetroMidi::STOP);
+                    self.retro_tail = Some((self.pos, feed.clock()));
                 }
                 self.playing = false;
                 self.end = None;

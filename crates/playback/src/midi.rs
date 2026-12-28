@@ -211,6 +211,9 @@ impl RetroMidi {
     /// The `status` of a mark that says the audio thread applied Play number `at`: what follows
     /// was played after it, and what is ahead of it belongs to what played before.
     pub const PLAY: u8 = 0xFC;
+    /// The `status` of an entry that says the queue from the MIDI devices dropped events of
+    /// `port` here (its [`RecordedMidi::LOST`]): a key held on that port may have lost its release.
+    pub const LOST: u8 = 0xFF;
 
     /// Whether this entry marks the loop going round.
     pub fn is_wrap(&self) -> bool {
@@ -222,9 +225,44 @@ impl RetroMidi {
         self.status == Self::STOP
     }
 
+    /// Whether this entry says events of its port were dropped here.
+    pub fn is_lost(&self) -> bool {
+        self.status == Self::LOST
+    }
+
     /// The number of the Play this entry marks, if it is such a mark.
     pub fn play(&self) -> Option<u64> {
         (self.status == Self::PLAY).then(|| u64::try_from(self.at).unwrap_or(0))
+    }
+}
+
+/// Marks for Retrospective Record the queue had no room for ([`MidiFeed::retro_mark`]), oldest
+/// first. The audio thread's own: nothing is allocated.
+#[derive(Debug, Default)]
+pub(crate) struct RetroOwed {
+    marks: [(i64, u8); RETRO_MARKS],
+    len: usize,
+}
+
+impl RetroOwed {
+    /// Owe the mark `status` at `at`. With [`RETRO_MARKS`] owed already, the oldest gives way and
+    /// counts as lost (in `lost`): a later Play or Stop says more about what follows.
+    fn add(&mut self, at: i64, status: u8, lost: &AtomicU32) {
+        if self.len == self.marks.len() {
+            self.marks.copy_within(1.., 0);
+            self.len -= 1;
+            lost.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(m) = self.marks.get_mut(self.len) {
+            *m = (at, status);
+            self.len += 1;
+        }
+    }
+
+    /// How many marks are owed.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 }
 
@@ -1071,10 +1109,11 @@ impl MidiFeed {
     /// Audio thread: an event played outside a record pass while the transport runs, for
     /// Retrospective Record, at `at`, the timeline position the player was hearing when it arrived;
     /// after `wraps` marks of the loop going round ([`RetroMidi::WRAP`], at `wrap_at`), for the
-    /// rounds between the last event kept and this one. False when they do not fit: the event is
-    /// counted as lost and no mark is written (the rounds stay owed to the next event).
-    pub(crate) fn retro(&self, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
-        if self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
+    /// rounds between the last event kept and this one. False when they do not fit, or a mark is
+    /// still `owed` ahead of them: the event is counted as lost and no mark of a round is written
+    /// (the rounds stay owed to the next event).
+    pub(crate) fn retro(&self, owed: &mut RetroOwed, at: Samples, e: &LiveMidi, wraps: u8, wrap_at: Samples) -> bool {
+        if !self.pay_retro(owed) || self.retro_played.room() <= usize::from(wraps) + RETRO_MARKS {
             self.retro_lost.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -1086,12 +1125,29 @@ impl MidiFeed {
     }
 
     /// Audio thread: a mark for Retrospective Record ([`RetroMidi::PLAY`] or
-    /// [`RetroMidi::STOP`]) at `at`. It may use
-    /// the room events leave free.
-    pub(crate) fn retro_mark(&self, at: i64, status: u8) {
-        if !self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
-            self.retro_lost.fetch_add(1, Ordering::Relaxed);
+    /// [`RetroMidi::STOP`]) at `at`. It may use the room events leave free. When even that is
+    /// full, it is `owed`: it goes in ahead of anything kept after it, once there is room
+    /// ([`Self::pay_retro`]), so what was played after a Play never comes ahead of its mark.
+    pub(crate) fn retro_mark(&self, owed: &mut RetroOwed, at: i64, status: u8) {
+        if self.pay_retro(owed) && self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 })) {
+            return;
         }
+        owed.add(at, status, &self.retro_lost);
+    }
+
+    /// Audio thread: put the marks `owed` into the queue, oldest first, as far as there is room.
+    /// Whether none is owed any more.
+    pub(crate) fn pay_retro(&self, owed: &mut RetroOwed) -> bool {
+        let mut paid = 0;
+        while paid < owed.len
+            && let Some(&(at, status)) = owed.marks.get(paid)
+            && self.retro_played.push(at, pack(&LiveMidi { offset: 0, port: 0, status, data1: 0, data2: 0 }))
+        {
+            paid += 1;
+        }
+        owed.marks.copy_within(paid..owed.len, 0);
+        owed.len -= paid;
+        owed.len == 0
     }
 
     /// UI thread: move what was played outside record passes since the last call to the end of

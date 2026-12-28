@@ -4027,6 +4027,112 @@ fn the_stop_of_a_playback_is_marked_after_what_was_played_up_to_it() {
     assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, midi::RetroMidi::STOP]);
 }
 
+/// What arrives after the callback that played a range to its end took the MIDI in, while that
+/// end is still being rendered, was heard before the end: it goes in ahead of the Stop mark.
+#[test]
+fn what_is_played_as_a_range_plays_to_its_end_is_kept_ahead_of_its_stop() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    let f = Arc::clone(&feed);
+    let mut once = true;
+    // The key comes in after the MIDI was taken in, before the end of the range is rendered.
+    st.before_commands = Some(Box::new(move || {
+        if std::mem::take(&mut once) {
+            f.receive(0, &[0x90, 60, 100]);
+            f.set_clock(1_000);
+        }
+    }));
+    tx.send(Cmd::Play { id: 3, from: 0, end: Some(1000), looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    assert_eq!(retro.iter().map(|e| e.status).collect::<Vec<_>>(), [midi::RetroMidi::PLAY, 0x90, midi::RetroMidi::STOP], "{retro:?}");
+    let note = retro.iter().find(|e| e.status == 0x90).unwrap();
+    assert!((0..1000).contains(&note.at), "heard before the end: {note:?}");
+    // What comes in after that was not heard before the end.
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert!(retro.is_empty(), "{retro:?}");
+}
+
+/// The queue for Retrospective Record has no room left even for marks: a Play's mark waits, and
+/// what is played after it is let go (counted) rather than put ahead of it.
+#[test]
+fn a_mark_the_retrospective_queue_has_no_room_for_goes_in_ahead_of_what_follows() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    // Nothing is collected: what is played fills the queue up to the room kept for marks.
+    for _ in 0..5 {
+        for _ in 0..1000 {
+            feed.receive(0, &[0xB0, 1, 0]);
+        }
+        st.fill(&mut out, 2);
+    }
+    // Marks fill that room.
+    for id in 2..6 {
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Play { id, from: 0, end: None, looped: None }).unwrap();
+        st.fill(&mut out, 2);
+    }
+    // No room for these marks, nor for the key played after them.
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Play { id: 9, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    let lost = feed.take_retro(&mut retro);
+    assert!(retro.iter().all(|e| e.play() != Some(9)), "the mark waits");
+    assert!(lost >= 1, "the key is counted as lost");
+    // Room again: the marks go in first, then what is played next.
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    retro.clear();
+    feed.take_retro(&mut retro);
+    assert_eq!(
+        retro.iter().map(|e| (e.status, e.play())).collect::<Vec<_>>(),
+        [(midi::RetroMidi::STOP, None), (midi::RetroMidi::PLAY, Some(9)), (0x80, None)]
+    );
+}
+
+/// Events of a port the queue from the devices dropped during playback: Retrospective Record is
+/// told where, as a record pass is.
+#[test]
+fn a_loss_in_the_midi_queue_during_playback_reaches_retrospective_record() {
+    let (mut st, tx, feed, ..) = keyboard_session();
+    feed.set_clock(1);
+    let mut out = vec![0.0f32; 2048];
+    tx.send(Cmd::Play { id: 1, from: 0, end: None, looped: None }).unwrap();
+    st.fill(&mut out, 2);
+    feed.receive(0, &[0x90, 60, 100]);
+    st.fill(&mut out, 2);
+    // The queue from the devices fills: the release does not get through.
+    for _ in 0..midi::INCOMING {
+        feed.receive(0, &[0xB0, 1, 0]);
+    }
+    feed.receive(0, &[0x80, 60, 0]);
+    st.fill(&mut out, 2);
+    // The loss goes into the queue ahead of the next event that fits.
+    feed.receive(0, &[0x90, 62, 100]);
+    st.fill(&mut out, 2);
+    let mut retro = Vec::new();
+    feed.take_retro(&mut retro);
+    let statuses: Vec<u8> = retro.iter().filter(|e| e.status != 0xB0).map(|e| e.status).collect();
+    assert_eq!(statuses, [midi::RetroMidi::PLAY, 0x90, midi::RecordedMidi::LOST, 0x90], "{retro:?}");
+    assert!(
+        retro.iter().any(|e| e.status == midi::RecordedMidi::LOST && e.port == 0),
+        "{:?}",
+        retro.iter().map(|e| e.status).collect::<std::collections::BTreeSet<_>>()
+    );
+}
+
 #[test]
 fn a_new_play_is_marked_after_what_was_played_before_it() {
     let (mut st, tx, feed, ..) = keyboard_session();
