@@ -4412,6 +4412,30 @@ fn a_late_echo_read_before_a_take_tail_settles_is_still_an_echo() {
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
 }
 
+/// A plugin knob turned while a take is in its tail: the report read before the settle is stored
+/// after the take, and the turn goes on from then, so its next report a frame later is the same
+/// undo step, not a new one because the settle took 2 s.
+#[test]
+fn a_turn_read_before_a_take_tail_settles_stays_one_undo_step() {
+    let (mut app, kick, _) = linked_gain_pair();
+    app.editor_poll_fixture = Some(Box::new(move |_| (vec![(kick, 1, "gain".to_string(), -3.0)], Vec::new(), Vec::new())));
+    app.take_editor_edits_for_export();
+    app.editor_poll_fixture = None;
+    app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+    let now = app.clock_now();
+    let end = crate::TakeEnd { midi_pass: None, play_loop: None, record_offset: 0, cut: false, reached: false, stopped_at: 0, loop_end: None };
+    app.take_tail = Some(crate::TakeTail { until: now, frames: None, bound: now, end });
+    app.tail_wait_fixture = Some(std::time::Duration::from_secs(2));
+    app.editor_poll_due = true;
+    let undo = app.engine.undo_history().len();
+    app.apply_editor_edits();
+    assert_eq!(linked_gain(&app, kick), -3.0);
+    app.advance_test_clock(std::time::Duration::from_millis(16));
+    gain_report(&mut app, kick, -4.0);
+    assert_eq!(linked_gain(&app, kick), -4.0);
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "one turn, one undo step");
+}
+
 /// Snare's editor reports the newer linked value first and the older one late, out of order: the
 /// late report is still an echo and must not take the pair back to the older value.
 #[test]

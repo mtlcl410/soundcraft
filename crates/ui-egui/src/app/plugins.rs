@@ -521,9 +521,11 @@ impl SoundApp {
         edits: Vec<soundcraft_playback::EditorEdit>,
         states: soundcraft_playback::PluginStates,
     ) -> Vec<(TrackId, usize)> {
-        let now = self.editor_reports_at.take().unwrap_or_else(|| self.clock_now());
+        let now = self.clock_now();
+        // Echoes are judged as of when the reports were read; a turn goes on from now.
+        let read_at = self.editor_reports_at.take().unwrap_or(now);
         let session = self.engine.session();
-        self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
+        self.linked_echoes.prune(read_at, |(t, slot, param)| insert_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {
             // A plugin can report NaN or infinity. JSON has no such number, so the value would be
             // sent as null: an insert command fails, and a queued instrument value would fail on
@@ -536,7 +538,7 @@ impl SoundApp {
             if self.live_generation(t, slot).is_some_and(|g| g != self.engine.state_generation(t, slot)) {
                 continue;
             }
-            if self.is_history_echo(t, slot, &param, value, now) {
+            if self.is_history_echo(t, slot, &param, value, read_at) {
                 continue;
             }
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
