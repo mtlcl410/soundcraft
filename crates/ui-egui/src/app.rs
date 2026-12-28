@@ -237,6 +237,9 @@ impl SoundApp {
             #[cfg(test)]
             changed_states_fixture: Vec::new(),
             #[cfg(test)]
+            tail_wait_fixture: None,
+            editor_reports_at: None,
+            #[cfg(test)]
             resent_params: Vec::new(),
             #[cfg(test)]
             live_generation_fixture: None,

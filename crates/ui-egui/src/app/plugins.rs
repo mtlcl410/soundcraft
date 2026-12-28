@@ -452,10 +452,17 @@ impl SoundApp {
         // A plugin window's edit while a punch is in its tail comes after the take, as an edit
         // made in the app does (`settle_take_tail_for`): a parameter it reported, and a state it
         // said changed (a preset chosen in its window) or that of a frozen track's plugin read once more (`take_settled`).
+        // The settle can wait up to about 2 s: the reports already read are still judged as of now, so
+        // a linked value's echo among them is not taken for a new edit after its guard ran out.
         if !(reports.is_empty() && changed.is_empty()) && self.take_tail.is_some() {
+            let read_at = self.clock_now();
             self.settle_take_tail();
+            self.editor_reports_at = Some(read_at);
         }
-        let Some(p) = &self.player else { return };
+        let Some(p) = &self.player else {
+            self.editor_reports_at = None;
+            return;
+        };
         let mut read = Vec::new();
         let (edits, states, missed) = editor_changes(
             &mut self.editor_states,
@@ -471,6 +478,7 @@ impl SoundApp {
         // One that can't give a state at all has nothing to read: what its editor reported is all there is.
         read.retain(|k| !states.iter().any(|(t, slot, _)| (*t, *slot) == *k) && !settled.contains(k) && p.reads_state(k.0, k.1));
         self.finish_editor_capture(edits, states, &missed, read);
+        self.editor_reports_at = None;
     }
 
     /// As [`Self::apply_editor_edits`], now and with every open window given its turn first: for a
@@ -513,7 +521,7 @@ impl SoundApp {
         edits: Vec<soundcraft_playback::EditorEdit>,
         states: soundcraft_playback::PluginStates,
     ) -> Vec<(TrackId, usize)> {
-        let now = self.clock_now();
+        let now = self.editor_reports_at.take().unwrap_or_else(|| self.clock_now());
         let session = self.engine.session();
         self.linked_echoes.prune(now, |(t, slot, param)| insert_value(session, *t, *slot, param));
         for (t, slot, param, value) in edits {

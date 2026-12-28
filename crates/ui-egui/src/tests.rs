@@ -4390,6 +4390,28 @@ fn a_late_echo_of_an_older_link_does_not_override_a_newer_edit() {
     assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
 }
 
+/// A late echo read by the editor poll just before a take in its tail is placed: the settle waits
+/// (here 2 s, past the echo guard's 1.5 s), and the report is still judged as of when it was read,
+/// so it stays an echo and does not take the pair back to the older value.
+#[test]
+fn a_late_echo_read_before_a_take_tail_settles_is_still_an_echo() {
+    let (mut app, kick, snare) = linked_gain_pair();
+    gain_report(&mut app, kick, -3.0);
+    gain_report(&mut app, kick, -6.0);
+    app.editor_poll_fixture = Some(Box::new(move |_| (vec![(snare, 1, "gain".to_string(), -3.0)], Vec::new(), Vec::new())));
+    app.take_editor_edits_for_export();
+    app.editor_poll_fixture = None;
+    app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+    let now = app.clock_now();
+    let end = crate::TakeEnd { midi_pass: None, play_loop: None, record_offset: 0, cut: false, reached: false, stopped_at: 0, loop_end: None };
+    app.take_tail = Some(crate::TakeTail { until: now, frames: None, bound: now, end });
+    app.tail_wait_fixture = Some(std::time::Duration::from_secs(2));
+    app.editor_poll_due = true;
+    app.apply_editor_edits();
+    assert!(app.take_tail.is_none(), "the take was placed first");
+    assert_eq!((linked_gain(&app, kick), linked_gain(&app, snare)), (-6.0, -6.0));
+}
+
 /// Snare's editor reports the newer linked value first and the older one late, out of order: the
 /// late report is still an echo and must not take the pair back to the older value.
 #[test]

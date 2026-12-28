@@ -1025,6 +1025,10 @@ impl SoundApp {
     /// It waits no longer than the tail's bound, also when the clock is a test's.
     pub(crate) fn settle_take_tail(&mut self) {
         let Some(bound) = self.take_tail.as_ref().map(|t| t.bound) else { return };
+        #[cfg(test)]
+        if let Some(wait) = self.tail_wait_fixture {
+            self.advance_test_clock(wait);
+        }
         let deadline = std::time::Instant::now() + bound.saturating_duration_since(self.clock_now());
         while let Some(left) = self.poll_take_tail() {
             let rest = deadline.saturating_duration_since(std::time::Instant::now());

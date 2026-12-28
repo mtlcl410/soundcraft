@@ -1119,6 +1119,12 @@ pub struct SoundApp {
     /// Tests stand in for plugins that said their state changed, read with the player's own.
     #[cfg(test)]
     changed_states_fixture: Vec<(TrackId, usize)>,
+    /// Tests stand in for the time a take tail's settle waits, on the test clock.
+    #[cfg(test)]
+    tail_wait_fixture: Option<std::time::Duration>,
+    /// When the plugin editors' reports being stored were read, for a poll that placed a take in
+    /// its tail between reading and storing them: their echoes are judged as of then.
+    editor_reports_at: Option<web_time::Instant>,
     /// Tests read which plugin values were sent again.
     #[cfg(test)]
     resent_params: Vec<(TrackId, usize, &'static str)>,
