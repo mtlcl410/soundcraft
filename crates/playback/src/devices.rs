@@ -1343,7 +1343,7 @@ mod tests {
         assert!(!one("ALSA", "desk", cpal::InterfaceType::Unknown));
     }
 
-    /// Under ASIO a device's id is its driver's name, and an input opened on the open output's
+    /// Under ASIO a device's id is its driver's name (cpal's ASIO `Device::id`), and an input opened on the open output's
     /// driver has that id too: it is the interface that plays, so Low Latency Monitoring can leave
     /// its monitored inputs to it. Another driver's input is not.
     #[test]
