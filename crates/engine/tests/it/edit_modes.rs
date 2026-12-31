@@ -2095,6 +2095,7 @@ fn a_held_loop_pass_is_placed_on_the_playlist_it_was_recorded_on() {
         rate: 48_000,
         takes: Vec::new(),
         new_playlists: true,
+        placed: Vec::new(),
     };
     let placed = soundcraft_engine::io::place_recording(&mut e, &plan, vec![(t, take)]);
     assert_eq!(placed.clips.len(), 1, "the first take, on its new playlist");
@@ -3336,6 +3337,7 @@ fn a_held_take_is_not_blamed_on_the_record_offset() {
         rate: 48_000,
         takes: vec![Take { track: t, path: path.clone(), channels: 1, bus: false }],
         new_playlists: false,
+        placed: Vec::new(),
     };
     let done = finish_recording(&mut e, &plan, vec![(t, path)]);
     assert_eq!((e.locked_takes.held.len(), done.kept_for_offset), (1, vec![]));
@@ -3460,4 +3462,30 @@ fn redo_of_a_clear_of_a_held_take_takes_its_file_out_again() {
     assert!(e.undo() && e.undo());
     assert_eq!(entries(&e, "Take_01").len(), 1, "Undo of the Clear and the lock keeps the file");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Sub counter can be put away and shown again in the format it had.
+#[test]
+fn the_sub_counter_is_shown_and_hidden() {
+    let mut e = Engine::default();
+    let mut run = |p| {
+        let r = e.execute("view.sub_counter", &p).unwrap();
+        (r["visible"] == true, r["format"].clone())
+    };
+    let (shown, timecode) = run(json!({"format": "timecode"}));
+    assert!(shown && !timecode.is_null(), "choosing a format shows it");
+    assert_eq!(run(json!({"visible": false})), (false, timecode.clone()));
+    assert_eq!(run(json!({"visible": true})), (true, timecode));
+}
+
+/// A session saved before the Sub counter could be put away keeps the one that was chosen there.
+#[test]
+fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
+    let mut e = Engine::default();
+    let shown = |e: &Engine| soundcraft_engine::cmd::shows_sub_counter(&e.session().edit);
+    assert!(!shown(&e), "nothing was chosen");
+    e.session_mut().edit.sub_counter = Some(soundcraft_time::TimeFormat::FeetFrames);
+    assert!(shown(&e));
+    e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
+    assert!(!shown(&e));
 }
