@@ -3363,8 +3363,8 @@ fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
 /// taken, in order, up to the first that holds nothing. A file already in `s` (Stop placed it
 /// before a later one couldn't be read) isn't repaired; when a later file of its take is taken,
 /// so is it, and it is returned with the files already placed: it only holds its place in the
-/// take, for the files after it to go where they were recorded. So does one after the last file taken,
-/// for the take's length. A take file the plan names that
+/// take, for the files after it to go where they were recorded (or, of a take Stop held, is held again with
+/// them: [`Recording::held`]). So does one after the last file taken, for the take's length. A take file the plan names that
 /// isn't a take SoundCraft recorded, in a folder it records into (for `e`, in its Media
 /// Folders), is left untouched and added to `skipped`, and ends its take there. So does a Media
 /// Folder that isn't available while its take's next part is looked for ([`next_part`]). For a
@@ -5571,6 +5571,7 @@ mod tests {
                 takes: vec![Take { track, path: file, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
@@ -5950,6 +5951,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -5992,6 +5994,7 @@ mod tests {
                 takes: vec![Take { track, path: take, channels: 1, bus: rate == 48_000 }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -6028,6 +6031,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: true,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6072,6 +6076,7 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             }),
         );
         drop(w);
@@ -6106,6 +6111,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
@@ -6157,6 +6163,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write_plan(e.session_arc(), None, Some(plan), true);
@@ -6200,6 +6207,7 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let part = |n| take_part(&take, n);
         fail_reads_of(&part(3), false);
@@ -6244,6 +6252,7 @@ mod tests {
                 takes: vec![Take { track, path: take, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
@@ -6286,6 +6295,7 @@ mod tests {
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             }
         };
         let writer = Autosaver::new(root.clone());
@@ -6337,6 +6347,7 @@ mod tests {
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             }
         };
         let first = plan("First");
@@ -6376,6 +6387,7 @@ mod tests {
             takes: vec![Take { track, path: dir.0.join(folder).join("Audio Files/Vox_01.wav"), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
@@ -6418,6 +6430,7 @@ mod tests {
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             }
         };
         let w = Autosaver::new(root.clone());
@@ -6456,6 +6469,7 @@ mod tests {
             takes: Vec::new(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
@@ -6528,6 +6542,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6569,6 +6584,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6610,6 +6626,7 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -6657,6 +6674,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6725,6 +6743,7 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6789,6 +6808,7 @@ mod tests {
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let aside = dir.join("aside.wav");
             std::fs::rename(&take, &aside).unwrap();
@@ -6837,6 +6857,7 @@ mod tests {
             takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, false);
@@ -6881,6 +6902,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part)]);
         let clips: Vec<_> = e.session().track(track).unwrap().playlists.iter().flat_map(|p| &p.clips).map(|c| (c.start, c.length)).collect();
@@ -6947,6 +6969,7 @@ mod tests {
             ],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -7013,6 +7036,7 @@ mod tests {
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
@@ -7071,6 +7095,7 @@ mod tests {
                 takes: plan_takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
@@ -7119,6 +7144,7 @@ mod tests {
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let part = take_part(&take, 2);
             fail_reads_of(&part, false);
@@ -7168,6 +7194,101 @@ mod tests {
         }
     }
 
+    /// A take (no loop) in a Media Folder whose second file Stop can't read, held because it would change an
+    /// edit-locked clip: the plan Stop keeps says so, and recovering it holds the whole take again, the file Stop
+    /// held with the rest, rather than placing the rest alone and leaving the first file only in the Clip List.
+    /// Place Held Takes then places all of it. Once the held file was placed before the autosave (Place Held Takes
+    /// after Stop), recovery leaves it as it is and adds only the rest. A plan written before it said so still loads.
+    #[test]
+    fn a_held_take_with_an_unreadable_file_is_held_whole_again() {
+        use crate::io::{OverEditLocked, Take};
+        for placed_since in [false, true] {
+            let dir = folder(&format!("autosave-managed-held-take-{placed_since}"));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let s = e.session_mut();
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_000]] };
+            let source = crate::io::add_source(s, "Bed", audio, None, soundcraft_model::FileFormat::Wav);
+            let bed = s.new_clip_id();
+            s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(bed, "Bed", source, 0, 0, 4_000));
+            e.execute("clip.edit_lock", &json!({"clips": [bed.0]})).unwrap();
+            e.over_edit_locked = OverEditLocked::Keep;
+            let voice: Vec<f32> = (0..1_600).map(|i| (i + 1) as f32 / 1_600.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+                new_playlists: false,
+                placed: Vec::new(),
+                held: Vec::new(),
+            };
+            let part = take_part(&take, 2);
+            fail_reads_of(&part, false);
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+            crate::io::FAIL_TAKE_READ_OF.set(None);
+            assert_eq!((placed.clips.len(), placed.load_errors.len(), e.locked_takes.held.len()), (0, 1, 1), "the first file is held");
+            let kept = kept.expect("the plan of the rest is kept");
+            assert_eq!((kept.placed.len(), kept.held.clone()), (1, vec![vox]), "the plan names the file Stop held, and that it held it");
+
+            // A plan written before `held` reads as holding nothing.
+            let mut older = serde_json::to_value(&kept).unwrap();
+            older.as_object_mut().unwrap().remove("held");
+            let older: Recording = serde_json::from_value(older).unwrap();
+            assert_eq!(older, Recording { held: Vec::new(), ..kept.clone() });
+
+            if placed_since {
+                assert_eq!(crate::io::place_held_takes(&mut e).clips.len(), 1);
+            }
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, Some(kept));
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            let mut r = engine();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
+            let clips = |r: &Engine| r.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect::<Vec<_>>();
+            let takes = r.session().sources.iter().filter(|src| src.name.starts_with("Vox_01")).count();
+            assert_eq!(takes, 2, "placed since {placed_since}: the file Stop held isn't added again");
+            let held: Vec<_> = r.locked_takes.held.iter().map(|h| (h.take, h.clip.start, h.clip.length)).collect();
+            if placed_since {
+                // The rest still covers a piece of the edit-locked clip, so it is held, alone; the first file keeps its one clip.
+                assert_eq!(clips(&r), [(0, 120, true), (120, 1_200, false), (1_320, 2_680, true)], "the first file is not placed again");
+                assert_eq!(held, [(0, 1_320, 400)], "only the rest is held");
+                continue;
+            }
+            assert_eq!(clips(&r), [(0, 4_000, true)], "the edit-locked clip is whole");
+            assert_eq!(held, [(0, 120, 1_200), (0, 1_320, 400)], "the whole take is held, as one");
+
+            let done = crate::io::place_held_takes(&mut r);
+            assert_eq!((done.clips.len(), done.left_out), (2, 0), "Place Held Takes places all of it");
+            let heard: Vec<f32> = {
+                let s = r.session();
+                let mut takes: Vec<_> = s.track(vox).unwrap().clips().iter().filter(|c| !c.edit_locked).collect();
+                takes.sort_by_key(|c| c.start);
+                takes
+                    .iter()
+                    .flat_map(|c| {
+                        s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][c.source_offset() as usize..][..c.length as usize].to_vec()
+                    })
+                    .collect()
+            };
+            assert_eq!(heard, voice, "the whole take, once");
+        }
+    }
+
     /// What Stop placed is only left alone while the session still has it: undone, or with its
     /// audio lost from the autosave, it is recovered with the rest.
     #[test]
@@ -7199,6 +7320,7 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let part = take_part(&take, 2);
             fail_reads_of(&part, true);
@@ -7266,6 +7388,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, false);
@@ -7320,6 +7443,7 @@ mod tests {
                 record_offset: 0,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let takes = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
             let last = files.last().unwrap();
@@ -7454,6 +7578,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let recorded = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
         // Each pass is a take of its own in the Clip List.
@@ -7534,6 +7659,7 @@ mod tests {
                 takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
@@ -7570,6 +7696,7 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -7620,6 +7747,7 @@ mod tests {
                 takes: vec![Take { track, path: take, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -7676,6 +7804,7 @@ mod tests {
             takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1, bus: false }).collect(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -8530,6 +8659,7 @@ mod tests {
             new_playlists: false,
             takes: vec![],
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let plan = SavedRecording { plan, take_folders: None };
         writer.write(&Session::default(), None, Some((&plan, false))).unwrap();
@@ -9283,6 +9413,7 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             fail_reads_of(&files[2], true);
             REFUSE_PUBLICATION.set(true);
@@ -9329,6 +9460,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, true);
@@ -9380,6 +9512,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
         let s = e.session_mut();
@@ -9426,6 +9559,7 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, true);
@@ -9517,6 +9651,7 @@ mod tests {
             takes: Vec::new(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let mut a = Autosave::create(root, "Song").unwrap();
         let plan = SavedRecording { plan, take_folders: None };

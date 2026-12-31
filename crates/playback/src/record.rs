@@ -2326,6 +2326,7 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
             };
             io::place_recording(&mut e, &recording, done);
 

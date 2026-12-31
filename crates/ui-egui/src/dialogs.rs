@@ -4801,6 +4801,7 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: later, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.stop_play();

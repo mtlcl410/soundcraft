@@ -2998,6 +2998,7 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         takes: vec![Take { track, path, channels: 1, bus: false }],
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -5813,6 +5814,7 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             takes: Vec::new(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");

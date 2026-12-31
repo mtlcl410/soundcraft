@@ -1055,6 +1055,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
         };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
@@ -1172,6 +1173,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         takes: vec![Take { track, path: take, channels: 1, bus: false }],
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));
@@ -1293,6 +1295,7 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
         takes: vec![take],
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
     };
     let w = Autosaver::new(root.clone());
     w.write(e.session_arc(), None, Some(plan));
