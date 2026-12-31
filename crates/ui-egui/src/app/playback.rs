@@ -1400,6 +1400,13 @@ impl SoundApp {
         let midi_punch = whole_punch.or(plan.punch);
         let midi_start = self.midi_record_start();
         self.record_heard_lag = 0;
+        // The takes an earlier pass held give way to this pass's; their files are still looked after. That is so from
+        // the Stop on, also while a long take is finished in the background: an earlier pass's question closes, and
+        // Place Held Takes doesn't place what it described.
+        let session = self.engine.session_arc();
+        self.engine.locked_takes.next_pass(&session);
+        drop(session);
+        self.dialogs.no_place_takes_due();
         let ended = EndedPass {
             plan,
             takes,
@@ -1542,7 +1549,7 @@ impl SoundApp {
             && (id.starts_with("session.")
                 || id.starts_with("file.")
                 || id.starts_with("edit.copy")
-                || matches!(id, "edit.undo" | "edit.redo" | "app.quit")
+                || matches!(id, "edit.undo" | "edit.redo" | "app.quit" | "transport.held_takes")
                 || matches!(id, "edit.select_all" | "edit.tab" | "transport.go_to_end" | "view.zoom_fit")
                 || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable))
         {
@@ -1587,12 +1594,8 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
-        // The takes an earlier pass held give way to this pass's; their files are still looked after.
-        let session = self.engine.session_arc();
-        self.engine.locked_takes.next_pass(&session);
-        drop(session);
-        // The takes go over edit-locked clips by their pass's choice: a Record asked while a punch was in its tail
-        // has set the next pass's already.
+        // The takes go over edit-locked clips by their pass's choice: a Record asked while a punch was in its tail, or
+        // while a long take was finished in the background, has set the next pass's already.
         let next_choice = std::mem::replace(&mut self.engine.over_edit_locked, over_edit_locked);
         let (mut placed, kept) = soundcraft_engine::io::finish_recording_published(&mut self.engine, &placing, takes, unasked, published);
         self.engine.over_edit_locked = next_choice;
@@ -9480,6 +9483,11 @@ mod tests {
             soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(track, base)], None);
             let clip = app.engine.session().tracks[0].clips()[0].id.0;
             app.run("clip.edit_lock", json!({"clips": [clip]})).unwrap();
+            // An earlier pass held a take and asked about it.
+            let earlier = dir.join("Earlier.wav");
+            write_wav(&earlier, 4_800);
+            assert!(soundcraft_engine::io::add_recording(&mut app.engine, 9_600, vec![(track, earlier)], None).is_empty());
+            app.dialogs.ask_place_takes();
             let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
             let frames = FINISH_IN_BACKGROUND / 4;
             let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
@@ -9502,9 +9510,18 @@ mod tests {
             app.engine.over_edit_locked = pass;
             app.stop_play();
             assert!(app.finishing.is_some(), "{pass:?}: Stop leaves the take to a thread");
+            let plan_left = || std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
+            assert!(plan_left(), "{pass:?}: the plan is autosaved until the take is placed");
+            // The earlier pass's take gives way at the Stop: its question isn't asked, and Place Held Takes can't place
+            // this pass's take for it.
+            assert!(app.engine.locked_takes.held.is_empty() && !app.dialogs.place_takes_waiting(), "{pass:?}");
             // The next pass's Record came in while the take was being finished.
             app.engine.over_edit_locked = next;
-            app.finish_waiting_pass();
+            // Asking for the held takes waits for this one.
+            let held = app.run("transport.held_takes", json!({})).unwrap();
+            assert!(app.finishing.is_none(), "{pass:?}");
+            let starts: Vec<_> = held["takes"].as_array().unwrap().iter().map(|t| t["start"].as_i64()).collect();
+            assert_eq!(starts, if pass == OverEditLocked::Place { vec![] } else { vec![Some(48_000)] }, "{pass:?}: {held}");
             let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
             if pass == OverEditLocked::Place {
                 assert_eq!(clips, [(0, 48_000, true), (48_000, frames as i64, false)], "{pass:?}: the locked clip is cut");
@@ -9517,8 +9534,7 @@ mod tests {
             assert_eq!(app.dialogs.place_takes_waiting(), pass == OverEditLocked::Ask, "{pass:?}: the question");
             assert_eq!(app.engine.over_edit_locked, next, "{pass:?}: the next pass keeps its choice");
             assert!(app.take_plan.is_none() && app.autosaved_rev == app.engine.revision, "{pass:?}: autosaved once placed");
-            let plan_left = std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
-            assert!(!plan_left, "{pass:?}: the autosave keeps no plan of the placed take");
+            assert!(!plan_left(), "{pass:?}: the autosave keeps no plan of the placed take");
             app.close_autosave();
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);

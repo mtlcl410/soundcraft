@@ -7157,7 +7157,14 @@ mod tests {
             names.sort();
             names.dedup();
             assert_eq!(names.len(), r.session().sources.len(), "{}: no two takes share a name", over.name());
-            assert_eq!(r.session().track(vox).unwrap().playlists[0].clips.iter().filter(|c| c.id == bed).count(), 1, "{}", over.name());
+            // As for any loop take recovered after part of it, the rest goes on a playlist of its own: the edit-locked
+            // clip, on the playlist the pass recorded on, is left as it was.
+            let t = r.session().track(vox).unwrap();
+            let clips = |p: usize| t.playlists[p].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect::<Vec<_>>();
+            if over == OverEditLocked::Keep {
+                assert_eq!(clips(0), [(0, 4_000, true)], "the edit-locked clip is whole");
+            }
+            assert_eq!((t.playlists.len(), t.active_playlist, r.locked_takes.held.len()), (2, 1, 0), "{}", over.name());
         }
     }
 
