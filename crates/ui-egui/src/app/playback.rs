@@ -8774,6 +8774,17 @@ mod tests {
         track
     }
 
+    /// The status of a held take names the edit lock, and doesn't say the record offset moved the take out.
+    #[test]
+    fn a_held_take_is_not_said_to_be_moved_out_by_the_record_offset() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        take_over_an_edit_locked_clip(&mut app, "held-offset");
+        app.ui.record_offset = 100;
+        let end = app.take_end(None, false);
+        app.complete_take(end);
+        assert_eq!(app.ui.status, "1 take(s) not placed: they would change an edit-locked clip (they stay in the Clip List)");
+    }
+
     /// A pass's takes go over edit-locked clips as that pass chose, also when a Record with another choice came in
     /// during the punch's tail (a control client starting the next pass): an `ask` pass holds and asks, a `place`
     /// pass cuts. The next pass keeps its own choice.

@@ -2556,7 +2556,9 @@ fn a_take_held_before_keeps_its_file_in_the_clip_list_through_undo() {
         assert!(e.redo());
         let file = entries(&e, "Take_01")[0].0;
         run(&mut e, "clip.clear", json!({"sources": [file]}));
-        assert!(e.undo() && e.redo());
+        assert!(e.undo() && e.undo());
+        assert_eq!(entries(&e, "Take_01").len(), 1, "{place_first}: the Clear and the lock are undone");
+        assert!(e.redo() && e.redo());
         assert!(entries(&e, "Take_01").is_empty(), "{place_first}: the Clear is redone");
         // A held take's track deleted by a command: a later Undo, which does not take the track away itself,
         // does not let the take and its file go.
@@ -2565,6 +2567,32 @@ fn a_take_held_before_keeps_its_file_in_the_clip_list_through_undo() {
         assert!(e.undo() && e.undo());
         assert_eq!(e.locked_takes.held.len(), 1, "{place_first}: the take on the track is still held");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clip List › Clear of an earlier take's file, undone, gives the file back to the care of the held takes: Undo of an
+/// edit from before the take still keeps it in the Clip List, and Redo of the Clear still takes it out.
+#[test]
+fn an_undone_clear_keeps_an_earlier_take_file_through_undo() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-clear-undone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, second) = (dir.join("Take_01.wav"), dir.join("Take_02.wav"));
+    std::fs::write(&first, wav_24k()).unwrap();
+    std::fs::write(&second, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, first.clone())], None).is_empty());
+    let s = e.session_arc();
+    e.locked_takes.next_pass(&s);
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, second.clone())], None).is_empty());
+    let file = entries(&e, "Take_01")[0].0;
+    run(&mut e, "clip.clear", json!({"sources": [file]}));
+    assert!(entries(&e, "Take_01").is_empty());
+    assert!(e.undo(), "undo the Clear");
+    assert!(e.undo(), "undo the lock");
+    assert_eq!((entries(&e, "Take_01").len(), entries(&e, "Take_02").len()), (1, 1));
+    assert!(e.redo() && e.redo());
+    assert!(entries(&e, "Take_01").is_empty(), "the Clear is redone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3286,5 +3314,58 @@ fn a_held_take_keeps_its_file_when_a_gesture_around_its_pass_is_canceled() {
     assert!(e.has_unsaved_recording(), "closing without saving still warns about the take");
     let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
     assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take held over an edit-locked clip was not moved out of the pass by the record offset.
+#[test]
+fn a_held_take_is_not_blamed_on_the_record_offset() {
+    use soundcraft_engine::io::{Recording, Take, finish_recording};
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-offset-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Take_01.wav");
+    std::fs::write(&path, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let plan = Recording {
+        start: 12_000,
+        pass: None,
+        punch: None,
+        placement_offset: 100,
+        record_offset: 100,
+        rate: 48_000,
+        takes: vec![Take { track: t, path: path.clone(), channels: 1, bus: false }],
+        new_playlists: false,
+    };
+    let done = finish_recording(&mut e, &plan, vec![(t, path)]);
+    assert_eq!((e.locked_takes.held.len(), done.kept_for_offset), (1, vec![]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loop recording whose last take is held makes no undo step: Undo of an earlier edit leaves its numbered takes in
+/// the Clip List, and closing without saving still warns about them.
+#[test]
+fn undo_of_an_earlier_edit_keeps_a_held_loop_recording() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-loop-undo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Take_01.wav");
+    std::fs::write(&path, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, path)], Some(8_000)).is_empty());
+    let count = |e: &Engine| ["Take_01", "Take_01-01", "Take_01-02", "Take_01-03"].map(|name| entries(e, name).len());
+    assert_eq!(count(&e), [1; 4]);
+    assert!(e.undo());
+    assert_eq!(count(&e), [1; 4], "after Undo of the lock");
+    assert!(e.has_unsaved_recording());
+    assert!(e.redo());
+    assert_eq!(count(&e), [1; 4], "after Redo");
+    for folder in ["song", "copy"] {
+        soundcraft_engine::io::save_session(&mut e, dir.join(folder).join("s.scraft").to_str().unwrap()).unwrap();
+        assert!(e.undo());
+        assert_eq!(count(&e), [1; 4], "{folder}: after Undo past the Save");
+        assert!(!e.has_unsaved_recording(), "{folder}: the file has them");
+        assert!(e.redo());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -91,6 +91,8 @@ struct History {
     /// The audio the take's file has had in the session: which recording it is, whatever Save
     /// names the file (Save As opens a new stream for a take that plays from its file).
     audios: Vec<Arc<SourceAudio>>,
+    /// Clip List › Clear took the file out of the session after the take was held: Redo of the Clear does so again.
+    cleared: bool,
 }
 
 impl History {
@@ -137,15 +139,39 @@ impl LockedTakes {
         self.cut = 0;
     }
 
+    /// A pass in `s` held a loop take and placed nothing, so it makes no undo step: `sources`, its numbered takes, are
+    /// only in the Clip List, and their files are looked after like that of the take held.
+    pub(crate) fn keep_loop_takes(&mut self, s: &Session, sources: &[SourceId]) {
+        let Some(held) = self.held.last().cloned() else { return };
+        let known = self.sources();
+        for src in sources.iter().filter(|id| !known.contains(id)).filter_map(|id| s.source(*id)) {
+            let len = i64::try_from(src.frames).unwrap_or(i64::MAX);
+            self.earlier.push(HeldTake {
+                clip: Clip::audio(ClipId(0), src.name.as_str(), src.id, 0, 0, len),
+                file: Some(file_at(s, &src.path).to_string_lossy().into_owned()),
+                history: History { audios: s.pool.get(src.id).cloned().into_iter().collect(), ..History::default() },
+                ..held.clone()
+            });
+        }
+    }
+
+    /// Whether `s` has the file of a take held now or before that `saved`, the session as last saved, does not.
+    pub(crate) fn unsaved(&self, s: &Session, saved: &Session) -> bool {
+        let unsaved = |(id, file)| names_file(s, id, file) && saved.source(id).is_none();
+        self.held.iter().chain(&self.earlier).any(|h| h.clip.source().zip(h.file.as_deref()).is_some_and(unsaved))
+    }
+
     /// The sources of the takes held now or before, whose files [`Self::keep_files`] looks after.
     pub(crate) fn sources(&self) -> Vec<SourceId> {
         self.held.iter().chain(&self.earlier).filter_map(|h| h.clip.source()).collect()
     }
 
-    /// Clip List › Clear took `sources` out of the session: the files of takes no longer held are
-    /// ordinary entries again, so Redo of the Clear takes them out.
+    /// Clip List › Clear took `sources` out of the session: Redo of the Clear takes out the files of takes no longer
+    /// held too. Once the Clear is undone, Undo of an earlier step still keeps them.
     pub(crate) fn files_cleared(&mut self, sources: &BTreeSet<SourceId>) {
-        self.earlier.retain(|h| h.clip.source().is_none_or(|id| !sources.contains(&id)));
+        for h in self.earlier.iter_mut().filter(|h| h.clip.source().is_some_and(|id| sources.contains(&id))) {
+            h.history.cleared = true;
+        }
     }
 
     /// Undo or Redo replaced `before` with `after`: let go of the takes whose track it takes away
@@ -209,11 +235,12 @@ impl LockedTakes {
     /// undone take whose file left the folder, so the held take was written under its name. When
     /// `after` has the take's own recording under another name (a step from before a Save), the
     /// take follows that entry instead of getting a second one. The held takes whose track went
-    /// are already let go.
-    pub(crate) fn keep_files(&mut self, before: &Session, after: &mut Arc<Session>) {
+    /// are already let go. A `redo` takes out the files it clears again ([`Self::files_cleared`]): the Clear dropped every
+    /// older step to redo, so no other Redo leaves such a file out.
+    pub(crate) fn keep_files(&mut self, before: &Session, after: &mut Arc<Session>, redo: bool) {
         // (the id in `before`, the id in `after`, the name the take takes over there)
         let mut moved: Vec<(SourceId, SourceId, Option<String>)> = Vec::new();
-        for h in self.held.iter_mut().chain(&mut self.earlier) {
+        for h in self.held.iter_mut().chain(&mut self.earlier).filter(|h| !(redo && h.history.cleared)) {
             let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
             let held = names_file(before, id, path);
             if names_file(after, id, path) && !(held && other_audio(before, after, id)) {

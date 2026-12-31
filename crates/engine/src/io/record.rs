@@ -652,6 +652,7 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
         let unshifted = shift.saturating_add(record_offset);
         let kept_without_offset = record_offset != 0 && held > 0 && !kept_spans(start, unshifted, held, pass, punch, ended).is_empty();
         let kept_without_offset = kept_without_offset && all_read && e.session().track(tid).is_some();
+        let held_so_far = locks.report.held.len();
         let PlacedTake {
             clips,
             unused: skipped,
@@ -662,8 +663,10 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
             recorder_sources,
             playlists,
         } = place_take(e.session_mut(), tid, files, start, shift, pass, punch, load, new_playlists, ended, &mut locks);
+        // A take held over an edit-locked clip has no clip either, but is in the session.
+        let nothing_kept = clips.is_empty() && locks.report.held.len() == held_so_far;
         let failed = !problems.is_empty() || !placing.is_empty();
-        if managed && failed && linked && !deleted && (pass.is_none() || clips.is_empty()) {
+        if managed && failed && linked && !deleted && (pass.is_none() || nothing_kept) {
             retry.push(tid);
         }
         for (path, error) in problems.into_iter().chain(placing) {
@@ -672,7 +675,7 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
         }
         // A take the offset alone threw away keeps its files: only a pre-roll, punch or loop
         // that keeps none of a take makes them unused.
-        let thrown_away = kept_without_offset && clips.is_empty();
+        let thrown_away = kept_without_offset && nothing_kept;
         if thrown_away {
             kept_for_offset.extend(first);
         }
@@ -699,6 +702,10 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
     // A take held off the timeline is a recording too, though it adds no undo step: closing without saving loses it.
     let held: Vec<SourceId> = e.locked_takes.held.iter().skip(held_before).filter_map(|h| h.clip.source()).collect();
     e.note_recorded_sources(&held);
+    if out.is_empty() && !held.is_empty() {
+        let s = e.session_arc();
+        e.locked_takes.keep_loop_takes(&s, &loop_sources);
+    }
     Placed { clips: out, unused, kept_for_offset, unread, retry, write_errors, loop_takes, take_sources, new_playlists: new_playlists_out }
 }
 

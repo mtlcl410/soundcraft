@@ -1729,7 +1729,9 @@ impl Engine {
             // warning once too often than a take lost without it.
             None => *midi_back,
         };
-        self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
+        // Undo takes back the note of a held take, but not its file.
+        self.locked_takes.unsaved(&self.doc, &self.saved)
+            || self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
     }
 
     /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
@@ -2123,7 +2125,7 @@ impl Engine {
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, true);
-        self.locked_takes.keep_files(&cur, &mut self.doc);
+        self.locked_takes.keep_files(&cur, &mut self.doc, false);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
@@ -2162,7 +2164,7 @@ impl Engine {
         let played_to = self.keep_timeline_selection(&cur, h.played_to);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, false);
-        self.locked_takes.keep_files(&cur, &mut self.doc);
+        self.locked_takes.keep_files(&cur, &mut self.doc, true);
         let past = self.history_doc(Arc::clone(&cur));
         self.keep_recording_inputs(&cur);
         self.keep_armed_input_monitoring(&cur);
@@ -2997,7 +2999,7 @@ impl Engine {
         // step can come before it), and so does the note that it is a recording, so closing without saving still
         // warns. No gesture command adds or deletes the playlists a take is held on, so the takes' places stay as
         // they are; `follow_history` would note an Undo that a later Redo would wrongly take back.
-        self.locked_takes.keep_files(&cur, &mut self.doc);
+        self.locked_takes.keep_files(&cur, &mut self.doc, false);
         let held = self.locked_takes.sources();
         let gone: Vec<RecordedTake> = noted
             .iter()

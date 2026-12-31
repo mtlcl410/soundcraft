@@ -6288,6 +6288,51 @@ mod tests {
         }
     }
 
+    /// A loop take in a Media Folder whose last file Stop can't read, held because it would change an edit-locked clip,
+    /// is in the session with its numbered takes: Stop keeps no plan for it, so recovery doesn't add them a second time.
+    /// One that cuts the clip (`place`) keeps none either.
+    #[test]
+    fn a_held_loop_take_with_an_unreadable_file_keeps_no_plan() {
+        use crate::io::{OverEditLocked, Take};
+        for over in [OverEditLocked::Keep, OverEditLocked::Place] {
+            let dir = folder(&format!("autosave-managed-held-loop-{}", over.name()));
+            let _gone = Gone(dir.clone());
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let s = e.session_mut();
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 4_000]] };
+            let source = crate::io::add_source(s, "Bed", audio, None, soundcraft_model::FileFormat::Wav);
+            let bed = s.new_clip_id();
+            s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(bed, "Bed", source, 0, 0, 4_000));
+            e.execute("clip.edit_lock", &json!({"clips": [bed.0]})).unwrap();
+            e.over_edit_locked = over;
+            let voice: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+            let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 400]);
+            let plan = Recording {
+                start: 120,
+                pass: Some(500),
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+                new_playlists: false,
+            };
+            let part = take_part(&take, 2);
+            // (a file that is gone from a connected folder counts as deleted: this one is there, unreadable)
+            std::fs::write(&part, b"unreadable").unwrap();
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+            assert_eq!(placed.load_errors.len(), 1, "{}: the unreadable file is reported: {:?}", over.name(), placed.load_errors);
+            let held = usize::from(over == OverEditLocked::Keep);
+            assert_eq!((e.locked_takes.held.len(), placed.clips.is_empty()), (held, held == 1), "{}", over.name());
+            assert_eq!(kept, None, "{}: the take is in the session", over.name());
+        }
+    }
+
     /// A take in a Media Folder a punch keeps nothing of isn't one Stop couldn't read: its plan
     /// isn't kept and its file is removed, as is a healthy take's plan.
     #[test]
