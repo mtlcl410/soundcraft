@@ -4802,6 +4802,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.stop_play();

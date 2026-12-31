@@ -213,6 +213,8 @@ fn audio_take(e: &mut Engine, d: &mut Dice, dir: &Path) -> Result<Option<Done>, 
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
     let placed = io::finish_recording(e, &plan, files);
     if !placed.load_errors.is_empty() {

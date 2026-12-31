@@ -1056,6 +1056,8 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let writer = autosave::Autosaver::new(root.clone());
         // Save As moved the session while this take was recording.
@@ -1174,6 +1176,8 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
     let writer = Autosaver::new(root.clone());
     writer.write(first.engine.session_arc(), None, Some(pending));
@@ -1296,6 +1300,8 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
     let w = Autosaver::new(root.clone());
     w.write(e.session_arc(), None, Some(plan));
@@ -1314,6 +1320,73 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
     let app = h.state();
     assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the locked clip stays whole");
     assert!(app.ui.status.starts_with("Recovered") && app.ui.status.contains("1 take(s) not placed"), "{}", app.ui.status);
+    assert_eq!(app.dialogs.open_name(), Some("place_takes"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A take whose first file Stop placed and whose second, over an edit-locked clip, it couldn't read: when the part
+/// Stop placed can't be taken back as it was placed (here the plan names no clip to take back, as when it was
+/// placed over another clip), recovery holds only the rest, and the status says the first part stays.
+#[test]
+fn a_recovered_take_held_only_in_part_says_so() {
+    use soundcraft_engine::{autosave::Autosaver, io};
+    let _one = one_at_a_time();
+    let dir = folder("recovery-locked-take-part");
+    let root = dir.join("Autosave");
+    let mut e = soundcraft_engine::Engine::default();
+    let new = e.execute("track.new", &json!({"name": "Vocal", "format": "mono"})).unwrap();
+    let track = soundcraft_model::TrackId(new["tracks"][0].as_u64().unwrap());
+    let takes = root.join(io::sanitize_name(&e.session().name)).join("Audio Files");
+    std::fs::create_dir_all(&takes).unwrap();
+    let wav = |path: &std::path::Path, frames: usize| {
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        bytes.resize(bytes.len() + frames * 4, 0);
+        std::fs::write(path, bytes).unwrap();
+    };
+    let base = takes.join("Base_01.wav");
+    wav(&base, 9_600);
+    let clip = io::add_recording(&mut e, 4_800, vec![(track, base)], None)[0];
+    e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
+    // Stop placed the first file, 2,400 to 3,600; the second, to 6,000, goes into the edit-locked clip.
+    let first = takes.join("Vocal_01.wav");
+    wav(&first, 1_200);
+    wav(&io::take_part(&first, 2), 2_400);
+    io::add_recording(&mut e, 2_400, vec![(track, first.clone())], None);
+    let source = e.session().sources.iter().find(|s| s.name.starts_with("Vocal_01")).unwrap().id;
+    let plan = io::Recording {
+        start: 2_400,
+        pass: None,
+        punch: None,
+        placement_offset: 0,
+        record_offset: 0,
+        rate: 48_000,
+        takes: vec![io::Take { track, path: first.clone(), channels: 1, bus: false }],
+        new_playlists: false,
+        placed: vec![(first, source)],
+        held: Vec::new(),
+        over_edit_locked: Some(io::OverEditLocked::Keep),
+        placed_clips: Vec::new(),
+    };
+    let w = Autosaver::new(root.clone());
+    w.write(e.session_arc(), None, Some(plan));
+    drop(w);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Recover").click();
+    h.run_steps(5);
+    let app = h.state();
+    let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+    assert_eq!(clips, [(2_400, 1_200), (4_800, 9_600)], "the first part stays, and the locked clip whole");
+    assert_eq!(app.engine.locked_takes.held.len(), 1, "the rest is held");
+    let status = &app.ui.status;
+    assert!(status.contains("1 take(s) not placed") && status.contains("Part of 1 of them was already on the timeline"), "{status}");
     assert_eq!(app.dialogs.open_name(), Some("place_takes"));
     let _ = std::fs::remove_dir_all(&dir);
 }

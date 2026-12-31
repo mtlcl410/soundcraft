@@ -844,6 +844,8 @@ impl SoundApp {
             new_playlists,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         self.take_plan_stopped = false;
         if let Some(root) = self.autosave_dir.clone() {
@@ -1381,6 +1383,8 @@ impl SoundApp {
             new_playlists: self.ui.loop_record_new_playlists,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
         // record start, which is stamped exactly.
@@ -3374,6 +3378,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -3461,6 +3467,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
@@ -3513,6 +3521,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             app.take_plan = Some(plan.clone());
             app.start_play(120, None, None);
@@ -3618,6 +3628,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3670,6 +3682,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -3725,6 +3739,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3828,6 +3844,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3888,6 +3906,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3932,6 +3952,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.punch = Some(range);
             app.start_play(0, None, pass.map(|_| range));
@@ -3983,6 +4005,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let before = app.ui.announcements;
             match how {
@@ -4020,6 +4044,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let waiting = app.take_plan.clone();
 
@@ -4076,6 +4102,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
@@ -4100,6 +4128,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.recover(&gone);
         assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
@@ -4146,6 +4176,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4202,6 +4234,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4247,6 +4281,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4290,6 +4326,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4447,6 +4485,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4585,6 +4625,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4639,6 +4681,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(120, None, None);
         app.engine.transport.recording = true;
@@ -4688,6 +4732,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -4783,6 +4829,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app
     }
@@ -4845,6 +4893,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let end = app.take_end(None, false);
             app.complete_take(end);
@@ -4884,6 +4934,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let end = TakeEnd { record_offset: 96_000, ..app.take_end(None, false) };
         app.complete_take(end);
@@ -4921,6 +4973,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let points = |app: &SoundApp| {
             app.engine
@@ -4979,6 +5033,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.advance_test_clock(std::time::Duration::ZERO);
             app.engine.transport.playing = true;
@@ -5593,6 +5649,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             if half_speed {
                 app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
@@ -5686,6 +5744,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(96_000, None, None);
             app.engine.transport.recording = true;
@@ -5798,6 +5858,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         let midi_pass = app.end_capture();
@@ -6010,6 +6072,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(looped.start, None, Some(looped));
             app.engine.transport.recording = true;
@@ -6413,6 +6477,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.engine.transport_requests.push(request.clone());
@@ -6453,6 +6519,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -6495,6 +6563,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -6562,6 +6632,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
             let lane = |app: &SoundApp| app.engine.session().track(ride).unwrap().lane(&AutoParam::Volume).map(|l| l.points.clone());
@@ -6673,6 +6745,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -6920,6 +6994,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(60_000, None, None);
         app.engine.transport.recording = true;
@@ -7231,6 +7307,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
@@ -7453,6 +7531,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, pass.map(|len| Range::new(0, len)));
         app.engine.transport.recording = true;
@@ -7770,6 +7850,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.finish_recording(None);
@@ -8119,6 +8201,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
@@ -8182,6 +8266,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -8217,6 +8303,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
@@ -8257,6 +8345,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.engine.transport.playing = true;
@@ -8313,6 +8403,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -8361,6 +8453,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -8420,6 +8514,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = 91_200;
@@ -8461,6 +8557,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.input_failed(crate::app::Trouble::Device("“USB mic” is unavailable".into()));
@@ -8508,6 +8606,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -8556,6 +8656,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.stop_play();
@@ -8837,6 +8939,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -8886,6 +8990,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.advance_test_clock(std::time::Duration::ZERO);
         app.start_play(0, None, None);
@@ -9053,6 +9159,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -9101,6 +9209,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -9141,6 +9251,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -9473,6 +9585,8 @@ mod tests {
             placed: Vec::new(),
             takes: vec![soundcraft_engine::io::Take { track, path: take, channels: 1, bus: false }],
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         track
     }
@@ -9580,6 +9694,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(48_000, None, None);
             app.engine.transport.recording = true;

@@ -2097,6 +2097,8 @@ fn a_held_loop_pass_is_placed_on_the_playlist_it_was_recorded_on() {
         new_playlists: true,
         placed: Vec::new(),
         held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
     let placed = soundcraft_engine::io::place_recording(&mut e, &plan, vec![(t, take)]);
     assert_eq!(placed.clips.len(), 1, "the first take, on its new playlist");
@@ -3340,6 +3342,8 @@ fn a_held_take_is_not_blamed_on_the_record_offset() {
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
     let done = finish_recording(&mut e, &plan, vec![(t, path)]);
     assert_eq!((e.locked_takes.held.len(), done.kept_for_offset), (1, vec![]));

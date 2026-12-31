@@ -3316,12 +3316,15 @@ fn recover_with_reader(
     e.id_floor = 0;
     e.file_seen = e.path.as_deref().and_then(|own| crate::io::held_by(Path::new(own)));
     if let Some((plan, takes, placed)) = unfinished {
-        // Nobody allowed this pass to cut an edit-locked clip: the choice of a pass run earlier in
-        // this process is not its choice, and the plan stores none.
-        e.over_edit_locked = crate::io::OverEditLocked::Keep;
+        // A plan kept at the end of its pass places the rest of its takes by that pass's choice, as the pass's end
+        // would have placed the whole take. Otherwise nobody allowed this pass to cut an edit-locked clip: the
+        // choice of a pass run earlier in this process is not its choice, and a running plan stores none.
+        e.over_edit_locked = plan.over_edit_locked.unwrap_or_default();
         // A take repaired on a drive that went away before it could be read is placed by recovering
         // again from the plan, once the drive is back.
-        for unread in crate::io::place_recording_reporting(e, &plan, takes, &placed, stopped).1 {
+        let recovered = crate::io::place_recording_reporting(e, &plan, takes, &placed, stopped).1;
+        e.over_edit_locked = crate::io::OverEditLocked::Keep;
+        for unread in recovered {
             if unread.managed {
                 keep_plan.get_or_insert(PlanKept::Away);
             } else if unread.away {
@@ -5572,6 +5575,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let root = dir.join("Plan");
             let mut a = Autosave::create(&root, "Vox").unwrap();
@@ -5952,6 +5957,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -5995,6 +6002,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -6032,6 +6041,8 @@ mod tests {
             new_playlists: true,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6077,6 +6088,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             }),
         );
         drop(w);
@@ -6112,6 +6125,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
@@ -6164,6 +6179,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write_plan(e.session_arc(), None, Some(plan), true);
@@ -6208,6 +6225,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let part = |n| take_part(&take, n);
         fail_reads_of(&part(3), false);
@@ -6253,6 +6272,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), origin, Some(plan.clone()));
@@ -6296,6 +6317,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             }
         };
         let writer = Autosaver::new(root.clone());
@@ -6348,6 +6371,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             }
         };
         let first = plan("First");
@@ -6388,6 +6413,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), Some(file("First")), Some(plan("First")));
@@ -6431,6 +6458,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             }
         };
         let w = Autosaver::new(root.clone());
@@ -6470,6 +6499,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan.clone()));
@@ -6543,6 +6574,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6585,6 +6618,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6627,6 +6662,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -6675,6 +6712,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6744,6 +6783,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -6809,6 +6850,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let aside = dir.join("aside.wav");
             std::fs::rename(&take, &aside).unwrap();
@@ -6858,6 +6901,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, false);
@@ -6903,6 +6948,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let (_, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(track, take), (track, part)]);
         let clips: Vec<_> = e.session().track(track).unwrap().playlists.iter().flat_map(|p| &p.clips).map(|c| (c.start, c.length)).collect();
@@ -6970,6 +7017,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let clips = |e: &Engine, t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
@@ -7037,6 +7086,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let clips = |e: &Engine| e.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             let (part, aside) = (take_part(&take, 2), dir.join("aside.wav"));
@@ -7096,6 +7147,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
@@ -7145,6 +7198,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let part = take_part(&take, 2);
             fail_reads_of(&part, false);
@@ -7235,6 +7290,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let part = take_part(&take, 2);
             fail_reads_of(&part, false);
@@ -7267,10 +7324,12 @@ mod tests {
                 // The rest still covers a piece of the edit-locked clip, so it is held, alone; the first file keeps its one clip.
                 assert_eq!(clips(&r), [(0, 120, true), (120, 1_200, false), (1_320, 2_680, true)], "the first file is not placed again");
                 assert_eq!(held, [(0, 1_320, 400)], "only the rest is held");
+                assert_eq!(r.locked_takes.split, 1, "and the held takes say so");
                 continue;
             }
             assert_eq!(clips(&r), [(0, 4_000, true)], "the edit-locked clip is whole");
             assert_eq!(held, [(0, 120, 1_200), (0, 1_320, 400)], "the whole take is held, as one");
+            assert_eq!(r.locked_takes.split, 0);
 
             let done = crate::io::place_held_takes(&mut r);
             assert_eq!((done.clips.len(), done.left_out), (2, 0), "Place Held Takes places all of it");
@@ -7286,6 +7345,155 @@ mod tests {
                     .collect()
             };
             assert_eq!(heard, voice, "the whole take, once");
+        }
+    }
+
+    /// A take (no loop) in a Media Folder whose first file Stop placed (it covers no edit-locked clip) and whose second,
+    /// which covers one, Stop can't read. Recovery judges the take whole, by its pass's choice, as Stop would have:
+    /// with `keep` or `ask` the part Stop placed is taken back off the timeline and held with the rest, as one take,
+    /// and the edit-locked clip is whole; with `place` the rest is placed, cutting it. When the part Stop placed was
+    /// changed before the crash, or was placed over another clip (taking it back wouldn't leave the timeline as it
+    /// was), it stays, only the rest is held, and the held takes say so (`split`). No audio is lost either way.
+    #[test]
+    fn a_take_stop_placed_part_of_is_held_whole_when_the_rest_is() {
+        use crate::io::{OverEditLocked, Take};
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Case {
+            Untouched,
+            Edited,
+            OverAnother,
+        }
+        let cases = [
+            (OverEditLocked::Keep, Case::Untouched),
+            (OverEditLocked::Ask, Case::Untouched),
+            (OverEditLocked::Place, Case::Untouched),
+            (OverEditLocked::Keep, Case::Edited),
+            (OverEditLocked::Ask, Case::OverAnother),
+        ];
+        for (over, case) in cases {
+            let what = format!("{} {case:?}", over.name());
+            let dir = folder(&format!("autosave-managed-placed-part-{}-{case:?}", over.name()));
+            let _gone = Gone(dir.clone());
+            let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+            std::fs::create_dir_all(&media).unwrap();
+            let engine = || {
+                let mut e = Engine::default();
+                e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+                e
+            };
+            let mut e = engine();
+            let vox =
+                soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+            let s = e.session_mut();
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 2_000]] };
+            let source = crate::io::add_source(s, "Bed", audio, None, soundcraft_model::FileFormat::Wav);
+            let bed = s.new_clip_id();
+            s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(bed, "Bed", source, 0, 2_000, 2_000));
+            if case == Case::OverAnother {
+                let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 600]] };
+                let source = crate::io::add_source(s, "Room", audio, None, soundcraft_model::FileFormat::Wav);
+                let room = s.new_clip_id();
+                s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(room, "Room", source, 0, 0, 600));
+                s.track_mut(vox).unwrap().playlist_mut().unwrap().sort();
+            }
+            e.execute("clip.edit_lock", &json!({"clips": [bed.0]})).unwrap();
+            e.over_edit_locked = over;
+            let voice: Vec<f32> = (0..2_800).map(|i| (i + 1) as f32 / 2_800.0).collect();
+            // The first file runs to 1,320, before the edit-locked clip; the second, to 2,920, goes into it.
+            let take = managed_take(&media, "Vox_01.wav", &voice, &[1_200, 1_600]);
+            let plan = Recording {
+                start: 120,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track: vox, path: take.clone(), channels: 1, bus: false }],
+                new_playlists: false,
+                placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
+            };
+            let part = take_part(&take, 2);
+            fail_reads_of(&part, false);
+            let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone()), (vox, part.clone())]);
+            crate::io::FAIL_TAKE_READ_OF.set(None);
+            assert_eq!((placed.clips.len(), placed.load_errors.len(), e.locked_takes.held.len()), (1, 1, 0), "{what}: Stop placed the first file");
+            let kept = kept.expect("the plan of the rest is kept");
+            assert_eq!((kept.placed.len(), kept.held.len(), kept.over_edit_locked), (1, 0, Some(over)), "{what}");
+            assert_eq!(kept.placed_clips.len(), usize::from(case != Case::OverAnother), "{what}: a clip placed over another can't be taken back");
+
+            // A plan written before these fields reads as holding (`keep`), with no clip to take back.
+            let mut older = serde_json::to_value(&kept).unwrap();
+            older.as_object_mut().unwrap().remove("over_edit_locked");
+            older.as_object_mut().unwrap().remove("placed_clips");
+            let older: Recording = serde_json::from_value(older).unwrap();
+            assert_eq!(older, Recording { over_edit_locked: None, placed_clips: Vec::new(), ..kept.clone() }, "{what}");
+
+            if case == Case::Edited {
+                let s = e.session_mut();
+                let c = s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.start == 120).unwrap();
+                c.name = "Edited".into();
+            }
+            let w = Autosaver::new(root.clone());
+            w.write(e.session_arc(), None, Some(kept));
+            drop(w);
+            let left = leftovers(&root).remove(0);
+            let mut r = engine();
+            assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None), "{what}");
+            assert_eq!(r.over_edit_locked, OverEditLocked::Keep, "{what}: the next pass's choice is its own");
+            let clips = |r: &Engine| {
+                let mut c: Vec<_> = r.session().track(vox).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+                c.sort_unstable();
+                c
+            };
+            let held: Vec<_> = r.locked_takes.held.iter().map(|h| (h.take, h.clip.start, h.clip.length)).collect();
+            let takes = r.session().sources.iter().filter(|src| src.name.starts_with("Vox_01")).count();
+            assert_eq!(takes, 2, "{what}: the file Stop placed isn't added again");
+            // All of the take, once: on the timeline, held, or both.
+            let heard = |r: &Engine, held: bool| -> Vec<f32> {
+                let s = r.session();
+                let mut parts: Vec<soundcraft_model::Clip> = if held {
+                    r.locked_takes.held.iter().map(|h| h.clip.clone()).collect()
+                } else {
+                    s.track(vox).unwrap().clips().iter().filter(|c| c.name.starts_with("Vox_01") || c.name == "Edited").cloned().collect()
+                };
+                parts.sort_by_key(|c| c.start);
+                parts
+                    .iter()
+                    .flat_map(|c| {
+                        s.pool.get(c.source().unwrap()).unwrap().buffer.channels[0][c.source_offset() as usize..][..c.length as usize].to_vec()
+                    })
+                    .collect()
+            };
+            match (over, case) {
+                (OverEditLocked::Place, _) => {
+                    // As Stop would have placed the whole take: the rest cuts the edit-locked clip.
+                    assert_eq!(clips(&r), [(120, 1_200, false), (1_320, 1_600, false), (2_920, 1_080, true)], "{what}");
+                    assert!(held.is_empty(), "{what}");
+                    assert_eq!(heard(&r, false), voice, "{what}: the whole take, once");
+                }
+                (_, Case::Untouched) => {
+                    assert_eq!(clips(&r), [(2_000, 2_000, true)], "{what}: the part Stop placed is taken back; the edit-locked clip is whole");
+                    assert_eq!(held, [(0, 120, 1_200), (0, 1_320, 1_600)], "{what}: the whole take is held, as one");
+                    assert_eq!(r.locked_takes.split, 0, "{what}");
+                    assert_eq!(heard(&r, true), voice, "{what}: the whole take, once");
+                    let done = crate::io::place_held_takes(&mut r);
+                    assert_eq!((done.clips.len(), done.left_out), (2, 0), "{what}: Place Held Takes places all of it");
+                    assert_eq!(heard(&r, false), voice, "{what}");
+                }
+                (_, Case::Edited | Case::OverAnother) => {
+                    let room: &[(i64, i64, bool)] = if case == Case::OverAnother { &[(0, 120, false)] } else { &[] };
+                    let want: Vec<_> = room.iter().copied().chain([(120, 1_200, false), (2_000, 2_000, true)]).collect();
+                    assert_eq!(clips(&r), want, "{what}: the part Stop placed stays");
+                    assert_eq!(held, [(0, 1_320, 1_600)], "{what}: only the rest is held");
+                    assert_eq!(r.locked_takes.split, 1, "{what}: and the held takes say so");
+                    let mut all = heard(&r, false);
+                    all.extend(heard(&r, true));
+                    assert_eq!(all, voice, "{what}: the whole take, once");
+                }
+            }
         }
     }
 
@@ -7321,6 +7529,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let part = take_part(&take, 2);
             fail_reads_of(&part, true);
@@ -7389,6 +7599,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, false);
@@ -7444,6 +7656,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let takes = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
             let last = files.last().unwrap();
@@ -7579,6 +7793,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let recorded = || files.iter().map(|f| (track, f.clone())).collect::<Vec<_>>();
         // Each pass is a take of its own in the Clip List.
@@ -7660,6 +7876,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, vec![(vox, take.clone())]);
             assert_eq!((placed.clips.len(), kept), (usize::from(punch.is_none()), None), "{punch:?}");
@@ -7697,6 +7915,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -7748,6 +7968,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -7805,6 +8027,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -8660,6 +8884,8 @@ mod tests {
             takes: vec![],
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let plan = SavedRecording { plan, take_folders: None };
         writer.write(&Session::default(), None, Some((&plan, false))).unwrap();
@@ -9414,6 +9640,8 @@ mod tests {
                 new_playlists: false,
                 placed: Vec::new(),
                 held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             fail_reads_of(&files[2], true);
             REFUSE_PUBLICATION.set(true);
@@ -9461,6 +9689,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, true);
@@ -9513,6 +9743,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         crate::io::finish_recording(&mut e, &plan, vec![(track, take.clone()), (track, take_part(&take, 2))]);
         let s = e.session_mut();
@@ -9560,6 +9792,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let part = take_part(&take, 2);
         fail_reads_of(&part, true);
@@ -9652,6 +9886,8 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let mut a = Autosave::create(root, "Song").unwrap();
         let plan = SavedRecording { plan, take_folders: None };

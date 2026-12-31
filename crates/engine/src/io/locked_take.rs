@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// What a record pass does with an audio take that would change an edit-locked clip: the
 /// `over_edit_locked` of `transport.record`. A MIDI take does not ask: it is recorded into the clip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OverEditLocked {
     /// Hold the take off the timeline ([`HeldTake`]): what a pass nobody can be asked about does.
@@ -128,6 +128,9 @@ impl std::fmt::Debug for History {
 pub struct LockedTakes {
     pub cut: usize,
     pub held: Vec<HeldTake>,
+    /// Held takes recovered after a crash of which only the rest is held: the part Stop placed, or
+    /// placed since, was changed or placed over other clips by then, so it stays on the timeline.
+    pub split: usize,
     /// Takes held before that no longer are (a later pass ended, or they were placed): only their
     /// files are still looked after.
     earlier: Vec<HeldTake>,
@@ -142,6 +145,7 @@ impl LockedTakes {
         let in_session = |h: &HeldTake| h.clip.source().zip(h.file.as_deref()).is_some_and(|(id, file)| names_file(s, id, file));
         self.earlier.extend(std::mem::take(&mut self.held).into_iter().filter(in_session));
         self.cut = 0;
+        self.split = 0;
     }
 
     /// A pass in `s` held the loop take at `held`: `sources`, the numbered takes and recorder files of its track, are in the Clip List
@@ -426,16 +430,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         let (playlist, playlist_name) =
             s.track(track).map_or((0, String::new()), |t| (t.active_playlist, t.playlist().map_or_else(String::new, |p| p.name.clone())));
         let take = locks.report.held.last().map_or(0, |h| h.take + 1);
-        let held = clips.into_iter().map(|clip| HeldTake {
-            file: clip.source().and_then(|id| s.source(id)).map(|src| file_at(s, &src.path).to_string_lossy().into_owned()),
-            track,
-            playlist: Some(playlist),
-            before_deletes: Vec::new(),
-            playlist_name: playlist_name.clone(),
-            take,
-            history: History { audios: clip.source().and_then(|id| s.pool.get(id)).cloned().into_iter().collect(), ..History::default() },
-            clip,
-        });
+        let held = clips.into_iter().map(|clip| held_take(s, track, playlist, &playlist_name, take, clip));
         locks.report.held.extend(held);
         return Vec::new();
     }
@@ -447,6 +442,38 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         }
     }
     ids
+}
+
+/// `clip` held as part of take `take` on `track`, recorded on the playlist at `playlist`, named `playlist_name`.
+fn held_take(s: &Session, track: TrackId, playlist: usize, playlist_name: &str, take: usize, clip: Clip) -> HeldTake {
+    HeldTake {
+        file: clip.source().and_then(|id| s.source(id)).map(|src| file_at(s, &src.path).to_string_lossy().into_owned()),
+        track,
+        playlist: Some(playlist),
+        before_deletes: Vec::new(),
+        playlist_name: playlist_name.to_string(),
+        take,
+        history: History { audios: clip.source().and_then(|id| s.pool.get(id)).cloned().into_iter().collect(), ..History::default() },
+        clip,
+    }
+}
+
+/// The take held at `at` is the rest of a take whose first part, `clips`, Stop placed before the crash: take
+/// those clips back off the playlist the take is held for and hold them before it, as one take, the way Stop
+/// holds a whole take. Only while each is on that playlist as Stop placed it (compared whole); otherwise
+/// nothing changes and `false` is returned.
+pub(crate) fn hold_placed_part(s: &mut Session, report: &mut LockedTakes, at: usize, clips: &[Clip]) -> bool {
+    let Some(rest) = report.held.get(at) else { return false };
+    let (track, take, name) = (rest.track, rest.take, rest.playlist_name.clone());
+    let Some((playlist, _)) = recorded_on(s, rest) else { return false };
+    let Some(p) = s.track_mut(track).and_then(|t| t.playlists.get_mut(playlist)) else { return false };
+    if clips.is_empty() || !clips.iter().all(|c| p.clips.contains(c)) {
+        return false;
+    }
+    p.clips.retain(|c| !clips.contains(c));
+    let part: Vec<HeldTake> = clips.iter().map(|c| held_take(s, track, playlist, &name, take, c.clone())).collect();
+    report.held.splice(at..at, part);
+    true
 }
 
 /// The playlist held take `h` was recorded on, and its place among its track's playlists, as

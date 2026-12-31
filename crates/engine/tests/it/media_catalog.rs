@@ -384,6 +384,8 @@ fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, 
             new_playlists: false,
             placed: Vec::new(),
             held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         },
         files,
     )
