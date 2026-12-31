@@ -574,6 +574,8 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
     let mut take_sources = Vec::new();
     // Every source a loop recording added: its takes aren't all on the playlist.
     let mut loop_sources = Vec::new();
+    // The loop takes held, by their place among the held takes, and the numbered takes and recorder files of their track.
+    let mut held_loops: Vec<(usize, Vec<SourceId>)> = Vec::new();
     let mut new_playlists_out = Vec::new();
     for (tid, paths) in tracks {
         // The mixer has already lined up a bus. Only device input needs the timing correction.
@@ -684,7 +686,9 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
         }
         write_errors.extend(written);
         loop_takes = loop_takes.max(taken);
-        loop_sources.extend(numbered.iter().copied().chain(recorder_sources));
+        let track_loop: Vec<SourceId> = numbered.iter().copied().chain(recorder_sources).collect();
+        held_loops.extend((held_so_far..locks.report.held.len()).map(|at| (at, track_loop.clone())));
+        loop_sources.extend(track_loop);
         take_sources.extend(numbered.into_iter().map(|source| (tid, source)));
         new_playlists_out.extend(playlists.into_iter().map(|clips| (tid, clips)));
         out.extend(clips);
@@ -702,9 +706,9 @@ fn add_recording_in(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathB
     // A take held off the timeline is a recording too, though it adds no undo step: closing without saving loses it.
     let held: Vec<SourceId> = e.locked_takes.held.iter().skip(held_before).filter_map(|h| h.clip.source()).collect();
     e.note_recorded_sources(&held);
-    if out.is_empty() && !held.is_empty() {
-        let s = e.session_arc();
-        e.locked_takes.keep_loop_takes(&s, &loop_sources);
+    let s = e.session_arc();
+    for (at, sources) in held_loops {
+        e.locked_takes.keep_loop_takes(&s, at, &sources);
     }
     Placed { clips: out, unused, kept_for_offset, unread, retry, write_errors, loop_takes, take_sources, new_playlists: new_playlists_out }
 }

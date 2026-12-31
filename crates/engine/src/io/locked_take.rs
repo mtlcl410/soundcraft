@@ -93,6 +93,9 @@ struct History {
     audios: Vec<Arc<SourceAudio>>,
     /// Clip List › Clear took the file out of the session after the take was held: Redo of the Clear does so again.
     cleared: bool,
+    /// A held loop take and its numbered takes share this mark ([`LockedTakes::keep_loop_takes`]): the numbered
+    /// takes go when Undo or Redo lets the held take go.
+    group: Option<usize>,
 }
 
 impl History {
@@ -128,6 +131,8 @@ pub struct LockedTakes {
     /// Takes held before that no longer are (a later pass ended, or they were placed): only their
     /// files are still looked after.
     earlier: Vec<HeldTake>,
+    /// The marks given so far to held loop takes and their numbered takes.
+    groups: usize,
 }
 
 impl LockedTakes {
@@ -139,26 +144,39 @@ impl LockedTakes {
         self.cut = 0;
     }
 
-    /// A pass in `s` held a loop take and placed nothing, so it makes no undo step: `sources`, its numbered takes, are
-    /// only in the Clip List, and their files are looked after like that of the take held.
-    pub(crate) fn keep_loop_takes(&mut self, s: &Session, sources: &[SourceId]) {
-        let Some(held) = self.held.last().cloned() else { return };
+    /// A pass in `s` held the loop take at `held`: `sources`, the numbered takes and recorder files of its track, are in the Clip List
+    /// though no undo step of the pass may know them (it made none when it placed nothing, and Undo of its step
+    /// keeps the held take). Their files are looked after like that of the take held, and go when it is let go.
+    pub(crate) fn keep_loop_takes(&mut self, s: &Session, held: usize, sources: &[SourceId]) {
         let known = self.sources();
-        for src in sources.iter().filter(|id| !known.contains(id)).filter_map(|id| s.source(*id)) {
+        let sources: Vec<&Source> = sources.iter().filter(|id| !known.contains(id)).filter_map(|id| s.source(*id)).collect();
+        let Some(take) = self.held.get_mut(held).filter(|_| !sources.is_empty()) else { return };
+        let group = *take.history.group.get_or_insert_with(|| {
+            self.groups += 1;
+            self.groups
+        });
+        let take = take.clone();
+        for src in sources {
             let len = i64::try_from(src.frames).unwrap_or(i64::MAX);
             self.earlier.push(HeldTake {
                 clip: Clip::audio(ClipId(0), src.name.as_str(), src.id, 0, 0, len),
                 file: Some(file_at(s, &src.path).to_string_lossy().into_owned()),
-                history: History { audios: s.pool.get(src.id).cloned().into_iter().collect(), ..History::default() },
-                ..held.clone()
+                history: History { audios: s.pool.get(src.id).cloned().into_iter().collect(), group: Some(group), ..History::default() },
+                ..take.clone()
             });
         }
     }
 
-    /// Whether `s` has the file of a take held now or before that `saved`, the session as last saved, does not.
-    pub(crate) fn unsaved(&self, s: &Session, saved: &Session) -> bool {
-        let unsaved = |(id, file)| names_file(s, id, file) && saved.source(id).is_none();
-        self.held.iter().chain(&self.earlier).any(|h| h.clip.source().zip(h.file.as_deref()).is_some_and(unsaved))
+    /// Whether `s` has the file of a take held now or before whose recording `saved`, the session as last saved, does
+    /// not have (by its audio: an id Undo past the Save freed can name another file there). `replaced`: the file
+    /// saved is another session's since, so it has none of them.
+    pub(crate) fn unsaved(&self, s: &Session, saved: &Session, replaced: bool) -> bool {
+        self.held.iter().chain(&self.earlier).any(|h| {
+            h.clip
+                .source()
+                .zip(h.file.as_deref())
+                .is_some_and(|(id, file)| names_file(s, id, file) && (replaced || same_recording(saved, id, &h.history).is_none()))
+        })
     }
 
     /// The sources of the takes held now or before, whose files [`Self::keep_files`] looks after.
@@ -166,10 +184,10 @@ impl LockedTakes {
         self.held.iter().chain(&self.earlier).filter_map(|h| h.clip.source()).collect()
     }
 
-    /// Clip List › Clear took `sources` out of the session: Redo of the Clear takes out the files of takes no longer
-    /// held too. Once the Clear is undone, Undo of an earlier step still keeps them.
+    /// Clip List › Clear took `sources` out of the session: Redo of the Clear takes them out again, held or not.
+    /// Once the Clear is undone, Undo of an earlier step still keeps them.
     pub(crate) fn files_cleared(&mut self, sources: &BTreeSet<SourceId>) {
-        for h in self.earlier.iter_mut().filter(|h| h.clip.source().is_some_and(|id| sources.contains(&id))) {
+        for h in self.held.iter_mut().chain(&mut self.earlier).filter(|h| h.clip.source().is_some_and(|id| sources.contains(&id))) {
             h.history.cleared = true;
         }
     }
@@ -189,8 +207,13 @@ impl LockedTakes {
     /// undone before the take was held does a Delete Unused Playlists again when it leaves fewer
     /// playlists.
     pub(crate) fn follow_history(&mut self, before: &Session, after: &Session, undo: bool) {
-        // A track a command deleted before this step is not one the step takes away.
-        self.held.retain(|h| after.track(h.track).is_some() || before.track(h.track).is_none());
+        // A track a command deleted before this step is not one the step takes away. A loop take's numbered takes go
+        // with it.
+        let (kept, gone): (Vec<HeldTake>, Vec<HeldTake>) =
+            std::mem::take(&mut self.held).into_iter().partition(|h| after.track(h.track).is_some() || before.track(h.track).is_none());
+        self.held = kept;
+        let gone: Vec<usize> = gone.iter().filter_map(|h| h.history.group).collect();
+        self.earlier.retain(|h| h.history.group.is_none_or(|g| !gone.contains(&g)));
         for h in &mut self.held {
             let (Some(b), Some(a)) = (before.track(h.track), after.track(h.track)) else { continue };
             let (was, now) = (b.playlists.len(), a.playlists.len());
@@ -235,12 +258,12 @@ impl LockedTakes {
     /// undone take whose file left the folder, so the held take was written under its name. When
     /// `after` has the take's own recording under another name (a step from before a Save), the
     /// take follows that entry instead of getting a second one. The held takes whose track went
-    /// are already let go. A `redo` takes out the files it clears again ([`Self::files_cleared`]): the Clear dropped every
-    /// older step to redo, so no other Redo leaves such a file out.
+    /// are already let go. A `redo` does not put back a file it clears again ([`Self::files_cleared`]): the Clear dropped
+    /// every older step to redo, so no other Redo leaves such a file out.
     pub(crate) fn keep_files(&mut self, before: &Session, after: &mut Arc<Session>, redo: bool) {
         // (the id in `before`, the id in `after`, the name the take takes over there)
         let mut moved: Vec<(SourceId, SourceId, Option<String>)> = Vec::new();
-        for h in self.held.iter_mut().chain(&mut self.earlier).filter(|h| !(redo && h.history.cleared)) {
+        for h in self.held.iter_mut().chain(&mut self.earlier) {
             let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
             let held = names_file(before, id, path);
             if names_file(after, id, path) && !(held && other_audio(before, after, id)) {
@@ -252,6 +275,7 @@ impl LockedTakes {
                 None => {
                     let (to, file) = match same_recording(after, id, &h.history) {
                         Some(own) => (own.id, Some(file_at(after, &own.path).to_string_lossy().into_owned())),
+                        None if redo && h.history.cleared => continue,
                         None => (put_back(before, after, src, path), None),
                     };
                     moved.push((id, to, file.clone()));
