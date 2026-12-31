@@ -350,6 +350,7 @@ impl SoundApp {
         let clock_stop = self.clock_stop.filter(|(_, _, at)| at.elapsed() < CLOCK_STOP_NOTICE).map(|(recording, playing, _)| (recording, playing));
         let mut outcome = soundcraft_playback::IdleRecovery::None;
         let mut status = None;
+        let mut released = false;
         if let Some(p) = &mut self.player {
             outcome = p.recover_idle_asio(
                 self.engine.transport.playing,
@@ -358,11 +359,17 @@ impl SoundApp {
                 || {
                     self.recorder = None;
                     self.recorder_failed = false;
+                    released = true;
                 },
             );
             // Without this the status line keeps the last advice (to reconnect by hand) after the
             // device came back on its own, and says nothing while it is away.
             status = idle_recovery_status(outcome, &p.device_name, clock_stop, self.last_take_kept);
+        }
+        if released {
+            // A pass waiting to be armed on the released input never starts: the status says why
+            // the device went, not that there is no input to record from.
+            self.cancel_arming();
         }
         if let Some(status) = status.filter(|status| *status != self.ui.status) {
             // Said once, though the device being away is looked for every few seconds.
@@ -466,7 +473,9 @@ impl SoundApp {
         self.settle_take_tail();
         if matches!(trouble, OutputTrouble::ClockTooSlow | OutputTrouble::Reset) {
             // The input shares the failed driver: it is released, and opens again once the output
-            // has been reopened (the idle recovery's, or a device reset's), or with Reconnect.
+            // has been reopened (the idle recovery's, or a device reset's), or with Reconnect. A
+            // pass still waiting to be armed on it never starts.
+            self.cancel_arming();
             self.recorder = None;
             self.recorder_failed = true;
         }
@@ -594,6 +603,8 @@ impl SoundApp {
                     self.stop_play_unasked();
                 }
                 self.end_take_tail();
+                // A pass still waiting to be armed on it never starts.
+                self.cancel_arming();
                 self.recorder = None;
                 self.recorder_failed = true;
                 self.input_width.reset();

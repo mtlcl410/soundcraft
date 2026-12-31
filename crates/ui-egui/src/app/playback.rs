@@ -9341,6 +9341,39 @@ mod tests {
         assert_eq!(app.midi_inputs.as_ref().unwrap().feed().pass_start_for_test(), Some(50_000));
     }
 
+    /// The input released while a pass from stop waits to be armed (its device reset, or the
+    /// output of a driver it shares failed): the pass is given up with it, and the status keeps
+    /// the device's reason instead of the next frame's "no audio input device".
+    #[test]
+    fn a_pass_waiting_on_an_input_that_is_released_keeps_the_devices_reason() {
+        type Fail = fn(&mut SoundApp);
+        let ways: [(&str, Fail); 3] = [
+            ("input reset", |app| app.input_failed(soundcraft_playback::record::Trouble::Reset("“Mic In” asked to be reopened".into()))),
+            ("output reset", |app| app.output_failed(crate::app::OutputTrouble::Reset, "Interface")),
+            ("output too slow", |app| app.output_failed(crate::app::OutputTrouble::ClockTooSlow, "Interface")),
+        ];
+        for (way, fail) in ways {
+            let engine = soundcraft_engine::Engine::default();
+            let player = soundcraft_playback::Player::new(engine.session_arc());
+            let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+            let dir = tempfile::tempdir().unwrap();
+            app.autosave_dir = Some(dir.path().to_path_buf());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            app.recorder = Some(recorder_held_up());
+            app.start_recording(None);
+            assert!(app.record_arming.is_some(), "{way}: the pass waits: {}", app.ui.status);
+            fail(&mut app);
+            assert!(app.recorder.is_none(), "{way}: the input is released");
+            let said = app.ui.status.to_string();
+            app.handle_transport(0.0);
+            assert!(app.record_arming.is_none() && !app.engine.transport.recording, "{way}: the pass is given up");
+            assert!(!app.ui.status.contains("no audio input device"), "{way}: {}", app.ui.status);
+            assert_eq!(app.ui.status.to_string(), said, "{way}: the device's reason stays");
+        }
+    }
+
     /// Playback that ended by itself while a punch on the fly waited to be armed: the pass is
     /// given up, not started on a playback that is over (the read-back that notices the end comes
     /// after the retry).
