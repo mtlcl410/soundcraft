@@ -1325,8 +1325,9 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
 }
 
 /// A take whose first file Stop placed and whose second, over an edit-locked clip, it couldn't read: when the part
-/// Stop placed can't be taken back as it was placed (here the plan names no clip to take back, as when it was
-/// placed over another clip), recovery holds only the rest, and the status says the first part stays.
+/// Stop placed can't be taken back as it was placed (here the plan names no clip to take back, as a plan written
+/// before it named them, or one whose part went over another clip), recovery holds only the rest, and the status
+/// says the first part stays.
 #[test]
 fn a_recovered_take_held_only_in_part_says_so() {
     use soundcraft_engine::{autosave::Autosaver, io};
@@ -1386,7 +1387,7 @@ fn a_recovered_take_held_only_in_part_says_so() {
     assert_eq!(clips, [(2_400, 1_200), (4_800, 9_600)], "the first part stays, and the locked clip whole");
     assert_eq!(app.engine.locked_takes.held.len(), 1, "the rest is held");
     let status = &app.ui.status;
-    assert!(status.contains("1 take(s) not placed") && status.contains("Part of 1 of them was already on the timeline"), "{status}");
+    assert!(status.contains("1 take(s) not placed") && status.contains("Part of 1 of them was already on the timeline and stays there"), "{status}");
     assert_eq!(app.dialogs.open_name(), Some("place_takes"));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1442,7 +1442,8 @@ impl SoundApp {
         if !self.engine.transport.playing && soundcraft_engine::io::bytes_to_publish(&ended.takes) >= FINISH_IN_BACKGROUND {
             let (plan, takes, rate) = (ended.plan.clone(), ended.takes.clone(), self.engine.session().sample_rate.hz());
             if let Some((rx, roots)) = finish_in_background(move || soundcraft_engine::io::publish_takes(&plan, &takes, rate)) {
-                self.take_plan = Some(ended.plan.clone());
+                // A crash before it is placed recovers it by its pass's choice, as it would have been placed.
+                self.take_plan = Some(soundcraft_engine::io::Recording { over_edit_locked: Some(ended.over_edit_locked), ..ended.plan.clone() });
                 self.take_plan_stopped = !unasked;
                 self.last_take_kept = true;
                 self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
@@ -3390,6 +3391,8 @@ mod tests {
         app.stop_play();
         std::fs::rename(&aside, &take).unwrap();
         assert!(app.engine.session().track(track).unwrap().clips().is_empty() && !app.engine.is_dirty());
+        // (kept with its pass's choice)
+        let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
         assert_eq!(app.take_plan, Some(plan), "the plan outlives Stop");
         app.autosave_changes();
         app.autosaver.as_ref().unwrap().flush().unwrap();
@@ -3534,7 +3537,8 @@ mod tests {
             }
             let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             assert!(app.finishing.is_some() && clips(&app).is_empty(), "Stop doesn't wait for the take");
-            assert_eq!(app.take_plan, Some(plan), "a crash now still recovers it");
+            let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
+            assert_eq!(app.take_plan, Some(plan), "a crash now still recovers it, by its pass's choice");
             assert!(app.has_unsaved_changes());
             match needed {
                 Some("app.quit") => assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "Quit asks about the take"),
@@ -4743,6 +4747,8 @@ mod tests {
         std::fs::rename(&take, &aside).unwrap();
         app.stop_play();
         std::fs::rename(&aside, &take).unwrap();
+        // (kept with its pass's choice)
+        let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
         assert_eq!(app.take_plan, Some(plan.clone()), "the plan outlives Stop");
         app.autosave_changes();
         app.autosaver.as_ref().unwrap().flush().unwrap();
@@ -9704,6 +9710,8 @@ mod tests {
             assert!(app.finishing.is_some(), "{pass:?}: Stop leaves the take to a thread");
             let plan_left = || std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
             assert!(plan_left(), "{pass:?}: the plan is autosaved until the take is placed");
+            let autosaved = app.take_plan.as_ref().and_then(|plan| plan.over_edit_locked);
+            assert_eq!(autosaved, Some(pass), "{pass:?}: with its pass's choice, for a recovery before then");
             // The earlier pass's take gives way at the Stop: its question isn't asked, and Place Held Takes can't place
             // this pass's take for it.
             assert!(app.engine.locked_takes.held.is_empty() && !app.dialogs.place_takes_waiting(), "{pass:?}");

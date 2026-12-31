@@ -58,9 +58,10 @@ pub struct Recording {
     /// field.
     #[serde(default)]
     pub held: Vec<TrackId>,
-    /// The pass's choice over edit-locked clips, in a plan Stop kept: recovery places the rest of its
-    /// takes by it, as Stop would have placed the whole take. `None` in a plan whose recording is
-    /// still running, and in plans written before this field: recovery then holds (`keep`).
+    /// The pass's choice over edit-locked clips, in a plan kept once its pass ended (the rest of a take
+    /// Stop couldn't read, or a long take still being finished): recovery places its takes by it, as
+    /// the end of the pass would have. `None` in a plan whose recording is still running, and in plans
+    /// written before this field: recovery then holds (`keep`).
     #[serde(default)]
     pub over_edit_locked: Option<OverEditLocked>,
     /// The clips Stop placed from the files in `placed` of a take (not a loop take) without changing
@@ -797,6 +798,21 @@ fn add_recording_in(
         }
         // Files Stop placed of a take it did not hold, or that was placed since: the rest is judged with them below.
         let placed_part = files.iter().any(|f| f.placed) && !files.iter().any(|f| f.source.is_some());
+        // The sources the session has of them, to tell whether any of them is still on the timeline.
+        let part_sources: Vec<SourceId> = if placed_part {
+            let s = e.session();
+            files
+                .iter()
+                .filter(|f| f.placed)
+                .filter_map(|f| {
+                    let made = plan.placed.iter().find(|(done, _)| *done == f.recorded).map(|(_, id)| *id);
+                    made.filter(|id| s.source(*id).is_some_and(|src| is_take(src, &f.recorded, hz)))
+                        .or_else(|| s.sources.iter().find(|src| is_take(src, &f.recorded, hz)).map(|src| src.id))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let all_read = files.len() == count;
         // Recovery goes on after what is placed now, so all of it is. It never finds a deleted file.
         if (managed || away)
@@ -852,10 +868,10 @@ fn add_recording_in(
         // Stop placed is held with it when it can be taken back as it was placed. Otherwise only the rest is held.
         if placed_part && pass.is_none() && locks.over != OverEditLocked::Place && locks.report.held.len() > held_so_far {
             let part: Vec<Clip> = plan.placed_clips.iter().filter(|(t, _)| *t == tid).map(|(_, c)| c.clone()).collect();
-            let at = locks.report.held[held_so_far].playlist;
-            if hold_placed_part(e.session_mut(), locks.report, held_so_far, &part) {
-                taken_back.extend(at.map(|at| (tid, at, part)));
-            } else {
+            if let Some(at) = hold_placed_part(e.session_mut(), locks.report, held_so_far, &part) {
+                taken_back.push((tid, at, part));
+            } else if part_sources.iter().any(|id| plays(e.session(), *id)) {
+                // (a part no longer on the timeline is only in the Clip List, as any take file can be)
                 locks.report.split += 1;
             }
         }

@@ -624,11 +624,11 @@ impl SoundApp {
                 if !self.engine.locked_takes.held.is_empty() {
                     let held = super::playback::held_takes_status(&self.engine.locked_takes);
                     status = format!("{status} {held}");
-                    // Part of such a take was on the timeline already, changed since or placed over other clips.
+                    // Part of such a take is on the timeline, and can't be taken back as Stop placed it.
                     let split = self.engine.locked_takes.split;
                     if split > 0 {
                         let note = crate::localized_format!(
-                            "Part of {n} of them was already on the timeline and can't be taken back as it was placed, so it stays there: only the rest is held.",
+                            "Part of {n} of them was already on the timeline and stays there: only the rest is held.",
                             n = split
                         );
                         status = format!("{status} {note}");

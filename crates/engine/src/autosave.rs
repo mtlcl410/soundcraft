@@ -3316,8 +3316,8 @@ fn recover_with_reader(
     e.id_floor = 0;
     e.file_seen = e.path.as_deref().and_then(|own| crate::io::held_by(Path::new(own)));
     if let Some((plan, takes, placed)) = unfinished {
-        // A plan kept at the end of its pass places the rest of its takes by that pass's choice, as the pass's end
-        // would have placed the whole take. Otherwise nobody allowed this pass to cut an edit-locked clip: the
+        // A plan kept once its pass ended places its takes by that pass's choice, as the end of the pass would
+        // have placed them. Otherwise nobody allowed this pass to cut an edit-locked clip: the
         // choice of a pass run earlier in this process is not its choice, and a running plan stores none.
         e.over_edit_locked = plan.over_edit_locked.unwrap_or_default();
         // A take repaired on a drive that went away before it could be read is placed by recovering
@@ -7153,7 +7153,7 @@ mod tests {
             let (placed, kept) = crate::io::finish_recording_keeping(&mut e, &plan, takes);
             assert_eq!(placed.clips.len(), usize::from(other), "other file: {other}");
             assert_eq!(placed.load_errors.len(), 1, "the missing file is reported: {:?}", placed.load_errors);
-            let kept_plan = Some(Recording { takes: vec![plan.takes[0].clone()], ..plan.clone() });
+            let kept_plan = Some(Recording { takes: vec![plan.takes[0].clone()], over_edit_locked: Some(e.over_edit_locked), ..plan.clone() });
             assert_eq!(kept, if other { None } else { kept_plan }, "other file: {other}");
         }
     }
@@ -7495,6 +7495,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A pass over two tracks whose second files Stop couldn't read: on Vox the rest goes into an edit-locked clip, so
+    /// recovery holds the whole take, the part Stop placed with it; on Gtr the rest is placed, which makes the
+    /// recovery's Record step. Undo of it takes only Gtr's rest away: Vox's part stays off the timeline and held,
+    /// Redo brings Gtr's rest back, and Place Held Takes then places Vox's take once.
+    #[test]
+    fn undo_after_a_part_was_taken_back_keeps_it_held_once() {
+        use crate::io::{OverEditLocked, Take};
+        let dir = folder("autosave-managed-placed-part-undo");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let mut track = |name: &str| {
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": name, "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap())
+        };
+        let (vox, gtr) = (track("Vox"), track("Gtr"));
+        let s = e.session_mut();
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 2_000]] };
+        let source = crate::io::add_source(s, "Bed", audio, None, soundcraft_model::FileFormat::Wav);
+        let bed = s.new_clip_id();
+        s.track_mut(vox).unwrap().playlist_mut().unwrap().clips.push(soundcraft_model::Clip::audio(bed, "Bed", source, 0, 2_000, 2_000));
+        e.execute("clip.edit_lock", &json!({"clips": [bed.0]})).unwrap();
+        e.over_edit_locked = OverEditLocked::Keep;
+        let voice: Vec<f32> = (0..2_800).map(|i| (i + 1) as f32 / 2_800.0).collect();
+        let plan = |track, path: &PathBuf| Recording {
+            start: 120,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            record_offset: 0,
+            rate: 48_000,
+            takes: vec![Take { track, path: path.clone(), channels: 1, bus: false }],
+            new_playlists: false,
+            placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
+        };
+        // Stop places each track's first file and keeps the rest of each take: one plan, as for one pass.
+        let mut kept: Option<Recording> = None;
+        for (track, name) in [(vox, "Vox_01.wav"), (gtr, "Gtr_01.wav")] {
+            let take = managed_take(&media, name, &voice, &[1_200, 1_600]);
+            let part = take_part(&take, 2);
+            fail_reads_of(&part, false);
+            let (placed, rest) = crate::io::finish_recording_keeping(&mut e, &plan(track, &take), vec![(track, take.clone()), (track, part)]);
+            crate::io::FAIL_TAKE_READ_OF.set(None);
+            assert_eq!((placed.clips.len(), e.locked_takes.held.len()), (1, 0), "{name}: Stop placed the first file");
+            let rest = rest.expect("the plan of the rest is kept");
+            assert_eq!(rest.placed_clips.len(), 1, "{name}");
+            kept = Some(match kept {
+                None => rest,
+                Some(k) => Recording {
+                    takes: [k.takes, rest.takes].concat(),
+                    placed: [k.placed, rest.placed].concat(),
+                    placed_clips: [k.placed_clips, rest.placed_clips].concat(),
+                    ..k
+                },
+            });
+        }
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, kept);
+        drop(w);
+        let left = leftovers(&root).remove(0);
+        let mut r = engine();
+        assert_eq!(recover_with_status(&mut r, &left).unwrap(), (Vec::<String>::new(), None));
+        let clips = |r: &Engine, t| {
+            let mut c: Vec<_> = r.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+            c.sort_unstable();
+            c
+        };
+        let held = |r: &Engine| r.locked_takes.held.iter().map(|h| (h.track, h.clip.start, h.clip.length)).collect::<Vec<_>>();
+        let whole = [(vox, 120, 1_200), (vox, 1_320, 1_600)];
+        assert_eq!(clips(&r, vox), [(2_000, 2_000, true)], "Vox's part is taken back");
+        assert_eq!(held(&r), whole, "and held with the rest, as one take");
+        assert_eq!(clips(&r, gtr), [(120, 1_200, false), (1_320, 1_600, false)], "Gtr's rest is placed");
+
+        assert!(r.undo());
+        assert_eq!(clips(&r, vox), [(2_000, 2_000, true)], "Undo doesn't bring Vox's part back to the timeline");
+        assert_eq!(held(&r), whole, "it is still held, once");
+        assert_eq!(clips(&r, gtr), [(120, 1_200, false)], "Undo takes Gtr's rest away");
+        assert!(r.redo());
+        assert_eq!(clips(&r, vox), [(2_000, 2_000, true)]);
+        assert_eq!(clips(&r, gtr), [(120, 1_200, false), (1_320, 1_600, false)], "Redo brings Gtr's rest back");
+        assert!(r.undo());
+        let done = crate::io::place_held_takes(&mut r);
+        assert_eq!((done.clips.len(), done.left_out), (2, 0), "Place Held Takes places Vox's take");
+        assert_eq!(clips(&r, vox), [(120, 1_200, false), (1_320, 1_600, false), (2_920, 1_080, true)], "once");
     }
 
     /// What Stop placed is only left alone while the session still has it: undone, or with its

@@ -128,8 +128,10 @@ impl std::fmt::Debug for History {
 pub struct LockedTakes {
     pub cut: usize,
     pub held: Vec<HeldTake>,
-    /// Held takes recovered after a crash of which only the rest is held: the part Stop placed, or
-    /// placed since, was changed or placed over other clips by then, so it stays on the timeline.
+    /// Held takes recovered after a crash of which only the rest is held, while a part placed before
+    /// the crash (by Stop, or since) is still on the timeline: it can't be taken back as Stop placed it
+    /// (it was changed, moved to another playlist, placed over other clips, placed since, or the plan
+    /// is from before it named the clips), so it stays there.
     pub split: usize,
     /// Takes held before that no longer are (a later pass ended, or they were placed): only their
     /// files are still looked after.
@@ -461,19 +463,19 @@ fn held_take(s: &Session, track: TrackId, playlist: usize, playlist_name: &str, 
 /// The take held at `at` is the rest of a take whose first part, `clips`, Stop placed before the crash: take
 /// those clips back off the playlist the take is held for and hold them before it, as one take, the way Stop
 /// holds a whole take. Only while each is on that playlist as Stop placed it (compared whole); otherwise
-/// nothing changes and `false` is returned.
-pub(crate) fn hold_placed_part(s: &mut Session, report: &mut LockedTakes, at: usize, clips: &[Clip]) -> bool {
-    let Some(rest) = report.held.get(at) else { return false };
+/// nothing changes and `None` is returned. Returns the place of the playlist they were taken from.
+pub(crate) fn hold_placed_part(s: &mut Session, report: &mut LockedTakes, at: usize, clips: &[Clip]) -> Option<usize> {
+    let rest = report.held.get(at)?;
     let (track, take, name) = (rest.track, rest.take, rest.playlist_name.clone());
-    let Some((playlist, _)) = recorded_on(s, rest) else { return false };
-    let Some(p) = s.track_mut(track).and_then(|t| t.playlists.get_mut(playlist)) else { return false };
+    let (playlist, _) = recorded_on(s, rest)?;
+    let p = s.track_mut(track).and_then(|t| t.playlists.get_mut(playlist))?;
     if clips.is_empty() || !clips.iter().all(|c| p.clips.contains(c)) {
-        return false;
+        return None;
     }
     p.clips.retain(|c| !clips.contains(c));
     let part: Vec<HeldTake> = clips.iter().map(|c| held_take(s, track, playlist, &name, take, c.clone())).collect();
     report.held.splice(at..at, part);
-    true
+    Some(playlist)
 }
 
 /// The playlist held take `h` was recorded on, and its place among its track's playlists, as
