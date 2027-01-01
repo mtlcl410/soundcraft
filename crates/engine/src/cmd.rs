@@ -120,9 +120,9 @@ pub(crate) use midi::reference_kept_by_undo as midi_reference_kept_by_undo;
 pub(crate) use midi::sort_edited_notes;
 pub use midi::{
     MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, ScaleChoice, fret_pitch, midi_editor_note_names, midi_editor_scale,
-    midi_reference_tracks, scientific_note_name, session_key_at,
+    midi_editor_scale_snap, midi_reference_tracks, scientific_note_name, session_key_at,
 };
-pub(crate) use midi::{scale_setting, set_scale_setting};
+pub(crate) use midi::{SCALE_SNAP, scale_setting, set_scale_setting};
 pub(crate) use midi_options::{HELD_KEY as MIDI_HELD_CLIP, KEPT_BY_UNDO as MIDI_OPTIONS_KEPT_BY_UNDO, hold_clip};
 pub use midi_options::{MidiNoteColor, MidiNoteLength, MidiQuantize, midi_follows_track};
 pub use mix::{DEFAULT_GROUP_ATTRIBUTES, GROUP_ATTRIBUTES, GroupAttribute, group_members};
@@ -282,7 +282,17 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 /// Commands only the open desktop window runs, as it is their subject: this registry doesn't
 /// have them. The UI crate checks that it registers each one.
-pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep", "window.plugin_ask_again"];
+pub const WINDOW_ONLY: &[&str] = &[
+    "window.plugin",
+    "window.plugin_close",
+    "window.plugin_keep",
+    "window.plugin_ask_again",
+    "window.plugin_compare",
+    "window.plugin_copy_settings",
+    "window.plugin_paste_settings",
+    "window.plugin_presets",
+    "window.plugin_preset",
+];
 
 /// Commands that start playback or recording. This registry has them, but all they do is ask the open
 /// window's audio engine to start.
