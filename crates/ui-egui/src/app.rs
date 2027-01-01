@@ -130,6 +130,7 @@ impl SoundApp {
             playback_engine_section: super::PlaybackEngineSection::default(),
             playback_engine_section_request: None,
             document_command_status: None,
+            separate_status: None,
             status_seen: (String::new(), 0),
             copy_to_send_status: None,
             save_note: None,
@@ -296,6 +297,8 @@ impl SoundApp {
             editor_instrument_params: Vec::new(),
             #[cfg(test)]
             editor_corrections: None,
+            #[cfg(test)]
+            given_own: Vec::new(),
             frame_ms: 0.0,
             last_frame: None,
             menu_scans: Default::default(),
@@ -549,6 +552,7 @@ impl SoundApp {
         crate::plugin_browser::follow_scan(self, ctx);
         self.follow_tries(ctx);
         self.note_recent_session();
+        self.apply_editor_keys();
         self.apply_editor_edits();
         self.watch_plugin_windows();
         // A multi-pass frame runs this logic once per pass; bounce slices and background-import
@@ -849,6 +853,7 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         opening::show(self, &ctx, window_open);
         updates_ui::show(self, &ctx);
+        crate::scan_overlay::show(&ctx);
         self.run_framework_dialogs(ui);
         crate::panels::midi_editor::patterns::keep_hidden_name(self);
         mix_window::announce_send_pre_fader_changes(self, &ctx);
