@@ -1199,6 +1199,19 @@ impl Player {
         side: Arc<Mutex<Side>>,
         gtx: Sender<Vec<Box<dyn Plugin>>>,
     ) -> Player {
+        Player::silent_clock_timed((shared, tx, rx), session, side, gtx, false)
+    }
+
+    /// The silent clock; with `timed`, each of its blocks carries the time it is made, as a device
+    /// callback's does, so a pass is stamped as with a device ([`Player::timed_silent_for_tests`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn silent_clock_timed(
+        (shared, tx, rx): (Arc<Shared>, Sender<Cmd>, Receiver<Cmd>),
+        session: Arc<Session>,
+        side: Arc<Mutex<Side>>,
+        gtx: Sender<Vec<Box<dyn Plugin>>>,
+        timed: bool,
+    ) -> Player {
         let rate = session.sample_rate.hz();
         // Handed back when the clock stops, like a stream's callback ([`ReturnedOnDrop`]).
         let (back, returned) = mpsc::channel();
@@ -1216,6 +1229,9 @@ impl Player {
                 let now = std::time::Instant::now();
                 let frames = ((now - last).as_secs_f64() * state.device_rate) as usize;
                 last = now;
+                if timed {
+                    state.callback_at = Some(now);
+                }
                 let n = (frames * 2).min(buf.len());
                 if let Some(b) = buf.get_mut(..n) {
                     let shared = Arc::clone(&state.shared);
@@ -1762,6 +1778,18 @@ impl Player {
         let id = self.plays.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.send_transport(false, || self.asked.ask(&self.tx, Some(true), Some(from), Cmd::Play { id, from, end, looped }));
         Some(id)
+    }
+
+    /// A player on the silent clock whose blocks are timed as a device callback's are: a pass is
+    /// given its record stamp, with no audio device, for tests of how the audio engine times a
+    /// take. It still counts as silent. Not for use outside tests.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn timed_silent_for_tests(session: Arc<Session>) -> Player {
+        let (tx, rx) = channel();
+        let (gtx, grx) = channel();
+        let side = Arc::new(Mutex::new(Side::new(session.sample_rate.as_f64() as f32, grx)));
+        Player::silent_clock_timed((Shared::new(), tx, rx), session, side, gtx, true)
     }
 
     /// A player on the silent clock whose output `name` is already lost (or, with `stalled`, has

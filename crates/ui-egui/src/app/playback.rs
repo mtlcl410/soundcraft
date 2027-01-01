@@ -5260,12 +5260,13 @@ mod tests {
 
     /// The same with a running audio engine: playback Play started is stopped before the pass
     /// starts from its pre-roll, so the audio engine times the take (its record stamp) from where
-    /// the pass starts, not from where Play had got to.
+    /// the pass starts, not from where Play had got to. The engine runs on a clock timed as a
+    /// device's callbacks are, so the stamp is checked also where there is no audio device.
     #[test]
     fn a_pass_from_stop_that_waited_through_play_is_timed_from_its_pre_roll() {
         let dir = tempfile::tempdir().unwrap();
         let engine = soundcraft_engine::Engine::default();
-        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let player = soundcraft_playback::Player::timed_silent_for_tests(engine.session_arc());
         let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
         app.autosave_dir = Some(dir.path().to_path_buf());
         app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
@@ -5291,19 +5292,15 @@ mod tests {
         app.handle_transport(0.0);
         assert!(app.engine.transport.recording && app.record_start == from, "a pass from stop: {} {}", app.record_start, app.ui.status);
         let player = app.player.as_ref().unwrap();
-        // The record stamp is the time of an output callback: the silent clock (no audio device)
-        // gives none, so it is checked with a device only.
-        if !player.silent {
-            let started = std::time::Instant::now();
-            let stamp = loop {
-                if let Some((begun, _)) = player.take_start_stamps(None, None, 48_000.0) {
-                    break begun;
-                }
-                assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pass is stamped");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            assert!((stamp.sample - from as f64).abs() < 4_800.0, "stamped at its start {from}, not where Play had got to: {}", stamp.sample);
-        }
+        let started = std::time::Instant::now();
+        let stamp = loop {
+            if let Some((begun, _)) = player.take_start_stamps(None, None, 48_000.0) {
+                break begun;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pass is stamped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!((stamp.sample - from as f64).abs() < 4_800.0, "stamped at its start {from}, not where Play had got to: {}", stamp.sample);
         app.stop_play();
     }
 
