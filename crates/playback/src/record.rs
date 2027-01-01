@@ -218,6 +218,11 @@ struct Shared {
     reroutes: AtomicU64,
     /// The ASIO output's callback clock, when the input shares its driver (see [`Recorder::placement_offset`]).
     clock: Option<Arc<crate::record_clock::OutputClock>>,
+    /// The input's callback runs before the output's in each cycle of `clock`: opened first with the
+    /// output (see [`crate::record_clock::OutputClock::input_cycle`]). Set once with the stream:
+    /// an input stream built again while the output runs would be called after it, and must not
+    /// keep it (no path does: every output rebuild closes the input first).
+    runs_first: bool,
     /// The output clock's cycle and the input latency at the take's first captured block, on a shared ASIO clock.
     first_block: crate::record_clock::Stamp,
     frames_captured: TakeCount,
@@ -273,6 +278,7 @@ impl Shared {
             fault,
             failed,
             clock: None,
+            runs_first: false,
             first_block: Default::default(),
             frames_captured: TakeCount::default(),
             input_latency: Default::default(),
@@ -705,7 +711,7 @@ where
                     && sh.first_block.read().is_none()
                 {
                     let time = info.timestamp();
-                    sh.first_block.write(clock.cycle.load(Ordering::Relaxed), time.callback.duration_since(time.capture), data.len() / frame);
+                    sh.first_block.write(clock.input_cycle(sh.runs_first), time.callback.duration_since(time.capture), data.len() / frame);
                 }
                 let latency = sh.capture_latency();
                 let into = frames as f64 / rate;
@@ -851,11 +857,14 @@ pub(crate) fn input_config(device: &cpal::Device, audio: &crate::AudioConfig) ->
 
 /// A started input stream on `device` with its capture ring and monitor, at the chosen buffer size
 /// first and, if the device refuses it or will not start with it, its default by size when that is
-/// known, then cpal's default (`devices::buffer_attempts`).
+/// known, then cpal's default (`devices::buffer_attempts`). `before`: the callback clock of the
+/// ASIO output about to open on `device` after it, whose cycles it runs before (see
+/// [`Recorder::open_first`]).
 fn open_input(
     device: &cpal::Device,
     audio: &crate::AudioConfig,
     cfg: &cpal::SupportedStreamConfig,
+    before: Option<Arc<crate::record_clock::OutputClock>>,
 ) -> Result<(cpal::Stream, Arc<Shared>, Arc<InputRing>, cpal::StreamConfig), String> {
     use cpal::traits::StreamTrait;
     let format = cfg.sample_format();
@@ -863,7 +872,8 @@ fn open_input(
     let want = crate::devices::runnable_buffer(device, audio.buffer_size, config.sample_rate);
     config.buffer_size = crate::devices::buffer_size(want, cfg.buffer_size());
     let channels = usize::from(config.channels).max(1);
-    let shared = Arc::new(Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate));
+    let runs_first = before.is_some();
+    let shared = Arc::new(Shared { clock: before, runs_first, ..Shared::new(ring_for(config.sample_rate, channels), channels, config.sample_rate) });
     // The monitor ring is sized for the stream's callbacks before the stream starts; when the
     // host picks the buffer size, for the largest one Setup offers.
     let monitor_for = |buffer: cpal::BufferSize| {
@@ -935,7 +945,7 @@ impl Recorder {
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
-        Recorder::open_from(audio, candidates, is_default, expected)
+        Recorder::open_from(audio, candidates, is_default, expected, None)
     }
 
     /// Open the input on `device` alone at `rate`, for the input that opens before the output on
@@ -944,19 +954,32 @@ impl Recorder {
     /// invalidates the input as soon as it opened). An input that does not offer `rate` is not
     /// opened first (see `input_first_rate`): it opens on the first record or monitor, as on two
     /// devices.
-    pub(crate) fn open_first(audio: &crate::AudioConfig, device: &cpal::Device, rate: u32) -> Result<Recorder, String> {
+    ///
+    /// On ASIO `clock` is the callback clock of the output about to open on the same driver: the
+    /// input's takes are placed by it, as those of an input opened after the output
+    /// ([`Recorder::open_synced`]). Its callback runs before the output's in each cycle, so it
+    /// stamps a take's first block with the cycle after the output's count
+    /// ([`crate::record_clock::OutputClock::input_cycle`]).
+    pub(crate) fn open_first(
+        audio: &crate::AudioConfig,
+        device: &cpal::Device,
+        rate: u32,
+        clock: Option<Arc<crate::record_clock::OutputClock>>,
+    ) -> Result<Recorder, String> {
         let audio = crate::AudioConfig { sample_rate: Some(rate), ..audio.clone() };
-        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1)?;
+        let mut r = Recorder::open_from(&audio, std::iter::once(device.clone()), false, 1, clock)?;
         r.opened_first = true;
         Ok(r)
     }
 
-    /// Open the first of `candidates` that configures and starts (see [`Recorder::open_with`]).
+    /// Open the first of `candidates` that configures and starts (see [`Recorder::open_with`]);
+    /// `before` as for [`Recorder::open_first`].
     fn open_from(
         audio: &crate::AudioConfig,
         candidates: impl Iterator<Item = cpal::Device>,
         is_default: bool,
         expected: usize,
+        before: Option<Arc<crate::record_clock::OutputClock>>,
     ) -> Result<Recorder, String> {
         let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
             candidates,
@@ -966,7 +989,7 @@ impl Recorder {
                 })
             },
             |device, cfg| {
-                let opened = open_input(device, audio, cfg);
+                let opened = open_input(device, audio, cfg, before.clone());
                 opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })

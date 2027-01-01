@@ -194,7 +194,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the throwaway stream, and its late report waited for, before the input opens. An input opened
   first is dropped when the output falls back to another rate. The tuner listens to that input and
   leaves it open when it closes (UFX: the same 1154 after the tuner opened and closed); a check of
-  the system default input that only the tuner made is made again at the first record or monitor. The automatic reopen after a device reset asks for the rate the
+  the system default input that only the tuner made is made again at the first record or monitor,
+  and so is one made before New, Open or Close Session, which keep that input open. An input opened
+  this way that delivers only silence is reported once something uses it (a take, an armed or
+  monitored track, the tuner), not at launch. In the opt-in `asio` build its takes are placed by the
+  callback cycle it shares with the output, as an input opened later is; called before the output
+  in each cycle, it counts the cycle the output is about to count. The automatic reopen after a device reset asks for the rate the
   device runs at now, for the input too. On the UFX, with another copy of the app changing the rate
   to 44.1 kHz and back, each automatic reopen opened the input first at the new rate, and the round
   trip was 1154 again afterwards.

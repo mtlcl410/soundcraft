@@ -705,10 +705,22 @@ impl Player {
         Player::start(OwnValues::default(), session, gens, cfg, true, false)
     }
 
-    fn start(before: OwnValues, session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig, keep_device_rate: bool, input_first: bool) -> Player {
-        let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate, input_first);
-        p.keeps_device_rate = keep_device_rate;
-        p.started_after(before, session, gens)
+    fn start(
+        before: OwnValues,
+        session: Arc<Session>,
+        gens: &StateGenerations,
+        cfg: &AudioConfig,
+        keep_device_rate: bool,
+        input_first: bool,
+    ) -> Player {
+        Player::open(Arc::clone(&session), cfg, keep_device_rate, input_first).started_in_place(before, session, gens, keep_device_rate)
+    }
+
+    /// A player just opened (with or without an input opened first), started in place of the one
+    /// `before` is from, on `session` at `gens`; `keep_device_rate` as [`Player::keeps_device_rate`].
+    fn started_in_place(mut self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations, keep_device_rate: bool) -> Player {
+        self.keeps_device_rate = keep_device_rate;
+        self.started_after(before, session, gens)
     }
 
     /// Hand the player the session it starts with, whose plugin slots are at `gens`.
@@ -2262,8 +2274,15 @@ type InputFirst = (cpal::Device, Option<PreSwitchOutput>, Option<record::Recorde
 /// to open at (`want`: the session's, `want_ch`: the main mix's width). `Some` with the output
 /// device and the input when the two are one device, else `None`. On Core Audio a device at another
 /// rate is switched on a throwaway stream, and its late report waited for, before the input opens
-/// ([`settle_then_open`]), as it is before an output opens.
-fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u16) -> Option<InputFirst> {
+/// ([`settle_then_open`]), as it is before an output opens. `clock`: the callback clock of the ASIO
+/// output about to open, which places the input's takes (see `record::Recorder::open_first`).
+fn open_input_first(
+    host: &cpal::Host,
+    cfg: &AudioConfig,
+    want: u32,
+    want_ch: u16,
+    clock: Option<Arc<record_clock::OutputClock>>,
+) -> Option<InputFirst> {
     let name = host.id().name();
     let find = devices::input_first_lookup(name, cfg.input.is_some(), |output| devices::chosen_or_default(host, cfg, output));
     // The rates the output tries: the chosen one, then the session's.
@@ -2288,7 +2307,7 @@ fn open_input_first(host: &cpal::Host, cfg: &AudioConfig, want: u32, want_ch: u1
                     log::info!("audio input not opened with the output: the device's rate did not switch before it");
                     return None;
                 }
-                record::Recorder::open_first(cfg, input, rate)
+                record::Recorder::open_first(cfg, input, rate, clock.clone())
                     .inspect(|r| log::info!("audio input opened first with the output: {} @ {rate} Hz", r.device_name))
                     .inspect_err(|e| log::info!("audio input not opened with the output: {e}"))
                     .ok()
@@ -2442,7 +2461,15 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     // What the output asks for; the input opened first asks for the same, so that it opens at the
     // rate the output opens at, also on a reopen after a reset.
     let (asked, rate, opens_first) = open_requests(cfg, want, present, input_first);
-    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch) } else { None };
+    // An ASIO output's callback clock, made before the output opens: the input opened first on its
+    // driver places its takes by it, as one opened after the output does (`Player::open_input`).
+    #[cfg(all(windows, feature = "asio"))]
+    let record_clock = Arc::new(record_clock::OutputClock::default());
+    #[cfg(all(windows, feature = "asio"))]
+    let input_clock = (host_name == "ASIO").then(|| Arc::clone(&record_clock));
+    #[cfg(not(all(windows, feature = "asio")))]
+    let input_clock = None;
+    let first = if opens_first { open_input_first(&host, &asked, rate, want_ch, input_clock) } else { None };
     // The output streams built: one built after another failed (or would not start) is not the
     // first stream tried, which an input opened first on ASIO does not survive.
     let builds = std::cell::Cell::new(0usize);
@@ -2513,6 +2540,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
                     let (gtx, grx) = channel();
                     let (back, returned) = mpsc::channel();
                     let state = ReturnedOnDrop::new(AudioState::new(rx, Arc::clone(&shared), Arc::clone(session), f64::from(rate), gtx), back);
+                    #[cfg(all(windows, feature = "asio"))]
+                    let fault = Arc::new(Fault::on_record_clock(Arc::clone(&record_clock)));
+                    #[cfg(not(all(windows, feature = "asio")))]
                     let fault = Arc::new(Fault::default());
                     let load = Arc::new(load::LoadMeter::new(Some(host_name)));
                     let out = Output {
@@ -2738,7 +2768,8 @@ mod input_first_tests {
 
     /// Opened first on a Core Audio device at another rate, the input opened after the throwaway
     /// stream's switch was reported: the late report ends the throwaway, not the input, and the
-    /// output that opens next finds the device at its rate and neither switches nor waits.
+    /// output that opens next finds the device at its rate, neither switches nor waits, and is not
+    /// ended either.
     #[test]
     fn an_input_opened_first_opens_after_the_rate_switch_settled() {
         use std::sync::atomic::Ordering;
@@ -2751,7 +2782,8 @@ mod input_first_tests {
         );
         assert!(switched, "the throwaway switched the device");
         std::thread::sleep(Duration::from_millis(300));
-        assert!(input.expect("opened").load(Ordering::SeqCst), "the device's late report ended the input opened first");
+        let input_alive = input.expect("opened");
+        assert!(input_alive.load(Ordering::SeqCst), "the device's late report ended the input opened first");
         let built = std::cell::Cell::new(false);
         let again = super::settle_rate_switch(
             "macos",
@@ -2764,6 +2796,12 @@ mod input_first_tests {
             Duration::from_secs(2),
         );
         assert!(!again && !built.get(), "the output switched or waited again");
+        // The output opens right after the input (also one chosen by name): no report is still
+        // to come that would end either.
+        let output = device.open(48_000, None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(output.load(Ordering::SeqCst), "a late report ended the output");
+        assert!(input_alive.load(Ordering::SeqCst), "a late report ended the input opened first");
         // No throwaway would build: the device is still at its rate, and the input is not opened
         // first, as it would be the stream that switches the device.
         let device = std::sync::Arc::new(LateReporting { rate: std::sync::Mutex::new(44_100), streams: Default::default() });

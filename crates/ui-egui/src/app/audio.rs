@@ -213,11 +213,16 @@ impl SoundApp {
 
     /// New, Open or Close Session: the old capture ends with its document. An input opened first
     /// with the output keeps its stream: reopened now it would open after the output and monitor a
-    /// device cycle late (see `Player::with_input`). Any other input closes, and opens on the next
-    /// record or monitor.
+    /// device cycle late (see `Player::with_input`). Kept, it is checked against the system default
+    /// input again at the next record or monitor, as the input opened anew there would be the
+    /// default of that moment (see [`Self::recheck_default_input`]). Any other input closes, and
+    /// opens on the next record or monitor.
     pub(super) fn close_input_for_new_document(&mut self) {
         match &mut self.recorder {
-            Some(r) if r.opened_first => r.discard_takes(),
+            Some(r) if r.opened_first => {
+                r.discard_takes();
+                (self.default_input_unchecked, self.default_input_tuner_checked) = (true, false);
+            }
             _ => {
                 self.recorder = None;
                 self.recorder_failed = false;
@@ -1435,12 +1440,24 @@ impl SoundApp {
                     self.take_back(&shown);
                 }
             }
+            // Opened with the output and not used yet: its silence is no news to somebody who only plays (a microphone
+            // the system does not let SoundCraft use, a virtual device that nothing plays into). It is said once
+            // something uses the input.
+            InputSignal::Silent if r.opened_first && !self.input_in_use() => {}
             InputSignal::Silent => {
                 let channels = r.channels;
                 self.input_silent(here, channels);
             }
         }
         self.watch_recorded_inputs();
+    }
+
+    /// Whether something uses the open input: a take or its tail, an armed or monitored track, or the tuner.
+    fn input_in_use(&self) -> bool {
+        self.recorder.as_ref().is_some_and(soundcraft_playback::record::Recorder::holds_take)
+            || self.take_tail.is_some()
+            || self.ui.show_tuner
+            || wants_audio_input(self.engine.session())
     }
 
     /// While recording, say which recorded input delivers only exact zeros now, for a second or
@@ -2663,6 +2680,49 @@ mod audio_input_tests {
         assert!(!app.default_input_unchecked);
     }
 
+    /// The tuner's check of the input opened first does not stand for the next record, nor does a
+    /// check made in another document: New, Open and Close Session keep that input open, where the
+    /// input would otherwise open anew at the next record as the system default of then. After
+    /// either, the next record or monitor checks it again, and finds another microphone chosen in
+    /// the system settings since.
+    #[test]
+    fn the_default_input_is_checked_again_after_the_tuner_and_in_a_new_document() {
+        let arm = |app: &mut crate::SoundApp, on: bool| {
+            let s = app.engine.session_mut();
+            let id = match s.tracks.first() {
+                Some(t) => t.id,
+                None => s.add_track(TrackKind::Audio, ChannelFormat::Mono, None),
+            };
+            s.track_mut(id).unwrap().mixer.record_arm = on;
+        };
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        app.ui.show_tuner = true;
+        app.ensure_input();
+        assert!(app.recorder.as_ref().unwrap().tune(Some(0)));
+        assert!(!app.default_input_unchecked, "checked for the tuner");
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(app.recorder.is_some() && app.default_input_unchecked, "the first record checks it again");
+        arm(&mut app, true);
+        app.ensure_input();
+        assert!(app.recorder.is_some() && !app.default_input_unchecked, "checked for a track");
+        arm(&mut app, false);
+        app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
+        app.handle_transport(0.0);
+        assert!(app.recorder.is_some(), "the input opened first stays open in the new document");
+        assert!(app.default_input_unchecked, "the first record in the new document checks it again");
+        assert!(!app.input_wanted_now(), "nothing asks until a track does");
+        // Another microphone chosen in the system settings, then the first arm in the new document.
+        app.default_input_moved_in_test = true;
+        arm(&mut app, true);
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "the first take of the new document would record the previous default input");
+        assert!(!app.default_input_unchecked);
+    }
+
     /// An input taken up from the player replaces the one the tuner opened: closing the tuner then
     /// leaves it open.
     #[test]
@@ -3398,6 +3458,41 @@ mod signal_tests {
         app.watch_signal();
         assert_eq!(app.ui.status, "");
         assert_eq!(app.signal.heard, Some(OpenInput { system: app.ui.audio.system.clone(), device: DEV.into(), rate: dead }));
+    }
+
+    /// An input that only opened with the output can be silent for good (a microphone the system
+    /// does not let SoundCraft use): that is no news to somebody who only plays, and the status
+    /// line keeps what it said. Once a track is armed the silence is said, as it is at once for an
+    /// input opened for a track.
+    #[test]
+    fn silence_of_an_input_opened_with_the_output_is_said_once_it_is_used() {
+        for first in [true, false] {
+            let mut app = app();
+            let mut r = zeros(48_000, 1.0);
+            r.opened_first = first;
+            app.recorder = Some(r);
+            app.ui.status = "Opened mix".into();
+            app.watch_signal();
+            assert_eq!(app.ui.status == "Opened mix", first, "opened first: {first}: {}", app.ui.status);
+            let s = app.engine.session_mut();
+            let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            s.track_mut(id).unwrap().mixer.record_arm = true;
+            app.watch_signal();
+            assert!(app.ui.status.contains("delivers only silence"), "opened first: {first}: {}", app.ui.status);
+        }
+    }
+
+    /// The same silent input opened with the output, used by the tuner alone: the tuner listening
+    /// to nothing is news, and it is said.
+    #[test]
+    fn silence_of_an_input_opened_with_the_output_is_said_to_the_tuner() {
+        let mut app = app();
+        let mut r = zeros(48_000, 1.0);
+        r.opened_first = true;
+        app.recorder = Some(r);
+        app.ui.show_tuner = true;
+        app.watch_signal();
+        assert!(app.ui.status.contains("delivers only silence"), "{}", app.ui.status);
     }
 
     /// Low Latency Monitoring can add its note after a silence status, as when the output moves to

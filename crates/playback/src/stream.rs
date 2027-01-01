@@ -355,7 +355,7 @@ where
             if asio {
                 failed.asio_frames.fetch_add((data.len() / frame) as u64, Ordering::Relaxed);
             }
-            let cycle = record_clock.as_ref().map(|clock| clock.cycle.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1));
+            let cycle = record_clock.as_ref().map(|clock| clock.tick());
             begin(data.len() / frame);
             #[cfg(not(target_arch = "wasm32"))]
             priority.ask(data.len() / frame, hz);

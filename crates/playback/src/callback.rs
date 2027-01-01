@@ -77,6 +77,13 @@ pub struct AudioHealth {
 }
 
 impl Fault {
+    /// A fault state whose ASIO output counts its callback cycles on `record_clock`, which an input
+    /// opened first on the same driver already holds (see `record::Recorder::open_first`).
+    #[cfg(all(windows, feature = "asio"))]
+    pub(crate) fn on_record_clock(record_clock: std::sync::Arc<crate::record_clock::OutputClock>) -> Fault {
+        Fault { record_clock, ..Fault::default() }
+    }
+
     /// Whether the output still plays: the engine runs, the device is there, and it has not stalled.
     pub(crate) fn works(&self) -> bool {
         !self.lost()
