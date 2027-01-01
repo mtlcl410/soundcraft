@@ -54,7 +54,7 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
         Err(e) => Err(e),
     };
     match opened {
-        Ok((stream, name, id)) => {
+        Ok((stream, name, id, audio_system)) => {
             let (f, frames, pace) = (stream.format(), stream.buffer_frames(), stream.pace_note());
             let chosen = cfg.buffer_size.map_or("default".to_string(), |n| n.to_string());
             log::info!(
@@ -82,8 +82,11 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                 fault,
                 load,
                 name,
+                audio_system,
                 id,
                 config,
+                // The exclusive callback plays the main output only: no further devices beside it.
+                extras: crate::extra::Extras::default(),
                 // Exclusive mode has no upper limit to report: the minimum and default periods
                 // are logged at the open.
                 buffer_range: None,
@@ -97,6 +100,10 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                     keeps_up: n.keeps_up,
                 }),
                 skipped_passes,
+                #[cfg(feature = "asio")]
+                asio_device: None,
+                #[cfg(feature = "asio")]
+                recovery: None,
             }))
         }
         Err(e) => {
@@ -115,9 +122,9 @@ fn open_stream(
     shared: &Arc<Shared>,
     session: &Arc<Session>,
     (fault, load): (&Arc<Fault>, &Arc<load::LoadMeter>),
-) -> Result<(soundcraft_wasapi_host::Stream, String, String), String> {
+) -> Result<(soundcraft_wasapi_host::Stream, String, String, Option<String>), String> {
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
-    let id = devices::device_id(device);
+    let (id, audio_system) = (devices::device_id(device), devices::system_of(device));
     let endpoint = endpoint_id(device)?;
     let (sh, sess, failed, gone) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault), Arc::clone(fault));
     let load = Arc::clone(load);
@@ -135,5 +142,5 @@ fn open_stream(
     };
     let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer).with_width(width);
     let stream = soundcraft_wasapi_host::open_render(&endpoint, req, make, on_error).map_err(|e| e.to_string())?;
-    Ok((stream, name, id))
+    Ok((stream, name, id, audio_system))
 }
