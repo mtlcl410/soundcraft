@@ -1180,6 +1180,7 @@ impl SoundApp {
         let player = self.player.as_ref();
         let armed = match self.recorder.as_mut().filter(|_| !inputs.is_empty()) {
             Some(r) => {
+                r.follow(player.and_then(|p| p.output_clock(r)));
                 let rate = r.take_rate();
                 Some(r.arm(inputs, files(rate), &|| player.map_or(still, soundcraft_playback::Player::position))?)
             }
