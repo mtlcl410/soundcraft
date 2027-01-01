@@ -522,6 +522,19 @@ pub fn edit_locked_names_under_held(s: &Session, held: &[HeldTake]) -> Vec<Strin
     names
 }
 
+/// The held takes as `transport.held_takes` lists them: each clip's track, start, end, kind and the
+/// edit-locked clips placing it would cut now (the names as they are now: a lock or an Undo since the
+/// pass changes what placing would cut).
+pub fn held_takes_listed(s: &Session, held: &[HeldTake]) -> Vec<serde_json::Value> {
+    held.iter()
+        .zip(edit_locked_names_per_clip(s, held))
+        .map(|(h, locked)| {
+            let kind = if h.clip.source().is_some() { "audio" } else { "midi" };
+            serde_json::json!({"track": h.track.0, "start": h.clip.start, "end": h.clip.end(), "kind": kind, "edit_locked": locked})
+        })
+        .collect()
+}
+
 /// For each held clip, the names of the edit-locked clips that placing its take would cut now. None
 /// for a take that would be left out: it cuts nothing.
 pub(crate) fn edit_locked_names_per_clip(s: &Session, held: &[HeldTake]) -> Vec<Vec<String>> {

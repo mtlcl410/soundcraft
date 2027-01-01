@@ -316,3 +316,80 @@ fn a_take_stays_inside_the_folders_an_agent_was_given() {
     plays.store(false, Ordering::Relaxed);
     assert_eq!((s.clips().len(), taken(&files)), (1, 1), "{r}");
 }
+
+/// A take over an edit-locked clip goes as `over_edit_locked` says, as in the window: `keep` (the default) and
+/// `ask` hold it off the timeline (nobody is there to ask) and the reply lists it and names the clip; `place` cuts
+/// the clip around it, and the pieces stay edit-locked. The next pass lets a held take go.
+#[test]
+fn a_take_over_an_edit_locked_clip_goes_as_the_call_chooses() {
+    for over in [None, Some("keep"), Some("ask"), Some("place")] {
+        let mut s = Setup::new(&format!("locked-{}", over.unwrap_or("default")));
+        let plays = playing();
+        run(&mut s.e, "edit.select", json!({"start": 4_800, "end": 14_400}));
+        record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 60})).unwrap();
+        let locked = s.clips()[0].clone();
+        run(&mut s.e, "clip.edit_lock", json!({"clips": [locked.id.0]}));
+        run(&mut s.e, "edit.select", json!({"start": 7_200, "end": 12_000}));
+        let mut p = json!({"seconds": 60});
+        if let Some(over) = over {
+            p["over_edit_locked"] = json!(over);
+        }
+        let r = record(&mut devices(1, &plays), &mut s.e, p).unwrap();
+        let case = format!("{over:?}: {r}");
+        assert_eq!(r["over_edit_locked"], over.unwrap_or("keep"), "{case}");
+        let problems = r["problems"].as_array().unwrap();
+        let named = problems.iter().any(|p| p.as_str().unwrap().contains(&format!("\"{}\"", locked.name)));
+        if over == Some("place") {
+            let clips = s.clips();
+            assert_eq!(
+                clips.iter().map(|c| c.range()).collect::<Vec<_>>(),
+                [Range::new(4_800, 7_200), Range::new(7_200, 12_000), Range::new(12_000, 14_400)],
+                "{case}"
+            );
+            assert!(clips[0].edit_locked && clips[2].edit_locked && !clips[1].edit_locked, "{case}: the pieces stay edit-locked");
+            assert_eq!((r["held_takes"].as_array().unwrap().len(), r["cut"].as_u64()), (0, Some(1)), "{case}");
+            assert!(!named && s.e.locked_takes.held.is_empty(), "{case}");
+            continue;
+        }
+        assert_eq!(s.clips(), [locked.clone()].map(|c| Clip { edit_locked: true, ..c }), "{case}: the locked clip is as it was");
+        let held = r["held_takes"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{case}");
+        assert_eq!(
+            (held[0]["start"].as_i64(), held[0]["end"].as_i64(), held[0]["kind"].as_str()),
+            (Some(7_200), Some(12_000), Some("audio")),
+            "{case}"
+        );
+        assert_eq!(held[0]["edit_locked"], json!([locked.name]), "{case}");
+        assert!(named, "{case}: a problem names the locked clip");
+        assert!(!problems.iter().any(|p| p == "nothing was recorded"), "{case}");
+        assert_eq!(s.take_files(), 2, "{case}: the held take's file stays");
+        // Placing it cuts the clip; a later pass would have let it go instead.
+        let placed = s.e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!(placed["placed"], 1, "{case}");
+        assert_eq!(s.clips().len(), 3, "{case}");
+    }
+    // A pass lets the take an earlier one held go.
+    let mut s = Setup::new("locked-next");
+    let plays = playing();
+    run(&mut s.e, "edit.select", json!({"start": 4_800, "end": 14_400}));
+    record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 60})).unwrap();
+    let locked = s.clips()[0].id;
+    run(&mut s.e, "clip.edit_lock", json!({"clips": [locked.0]}));
+    record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 60})).unwrap();
+    assert_eq!(s.e.locked_takes.held.len(), 1);
+    run(&mut s.e, "edit.select", json!({"start": 20_000, "end": 24_800}));
+    let r = record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 60})).unwrap();
+    plays.store(false, Ordering::Relaxed);
+    assert!(s.e.locked_takes.held.is_empty() && r["held_takes"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(s.clips().len(), 2, "{r}");
+}
+
+/// A choice that is none of the three is refused before any device is opened.
+#[test]
+fn a_bad_choice_over_edit_locked_clips_is_refused() {
+    let mut s = Setup::new("locked-bad");
+    let mut d = Devices::with_midi(|off| MidiInputs::with_port_names(off, vec![]));
+    d.open_input = Box::new(|| panic!("no device is opened"));
+    let said = record(&mut d, &mut s.e, json!({"seconds": 1, "over_edit_locked": "nope"})).unwrap_err();
+    assert!(said.contains("over_edit_locked"), "{said}");
+}

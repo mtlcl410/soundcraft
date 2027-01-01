@@ -10,6 +10,7 @@ use crate::record::Recorder;
 use crate::{AudioConfig, OutputTrouble, Player};
 use serde_json::{Value, json};
 use soundcraft_engine::cmd::{bad, position_param};
+use soundcraft_engine::io::OverEditLocked;
 use soundcraft_engine::{Engine, EngineError};
 use soundcraft_time::{Range, Samples};
 use std::sync::Arc;
@@ -213,9 +214,10 @@ impl Devices {
     fn record(&mut self, e: &mut Engine, p: &Value) -> Result<Value, EngineError> {
         let id = "transport.record";
         let seconds = seconds(id, p, self.longest)?;
+        let over = over_edit_locked(id, p)?;
         let refused = |why: &str| Err(EngineError::Disabled(id.into(), why.into()));
         if e.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && t.kind == soundcraft_model::TrackKind::Audio) {
-            return audio::record(self, e, id, seconds);
+            return audio::record(self, e, id, seconds, over);
         }
         if !soundcraft_engine::io::records_midi(e) {
             return refused("no audio, MIDI or instrument track is record-enabled (`mix.record_arm`)");
@@ -249,6 +251,11 @@ impl Devices {
         let confirmed = midi_pass::await_captured(&feed, ended);
         let at = midi_pass::pass_stop(Some(player.position()), ran.at);
         let (range, kind) = midi_pass::midi_take_span(pass.looped, pass.punch, pass.from, at, midi_pass::stopped(&feed, ended));
+        // As at a Stop in the window: the takes an earlier pass held give way. A MIDI take is never held.
+        let session = e.session_arc();
+        e.locked_takes.next_pass(&session);
+        drop(session);
+        e.over_edit_locked = over;
         let (made, lost, sysex_dropped) = take.finish(e, &feed, range, pass.punch.map(|p| p.end), kind, false);
         let mut problems = problems(&player, ran.problem);
         problems.extend(closed);
@@ -268,7 +275,15 @@ impl Devices {
             problems.push("nothing was recorded: the record-enabled tracks received no MIDI".into());
         }
         let clips: Vec<u64> = made.clips.iter().map(|c| c.0).collect();
-        Ok(json!({"clips": clips, "from": range.start, "to": range.end, "audio_device": device_name(&player), "problems": problems}))
+        Ok(json!({
+            "clips": clips,
+            "over_edit_locked": over.name(),
+            "cut": e.locked_takes.cut,
+            "from": range.start,
+            "to": range.end,
+            "audio_device": device_name(&player),
+            "problems": problems
+        }))
     }
 
     /// The player a command runs on, once its audio device has answered.
@@ -292,6 +307,15 @@ fn seconds(id: &str, p: &Value, longest: f64) -> Result<f64, EngineError> {
         return Err(EngineError::Disabled(id.into(), "it needs the open SoundCraft window, or `seconds`: how long to run without it".into()));
     };
     v.as_f64().filter(|s| *s > 0.0 && *s <= longest).ok_or_else(|| bad(id, format!("`seconds` has to be a number above 0 and at most {longest}")))
+}
+
+/// `over_edit_locked` of `transport.record`: what the pass does with an audio take that would change an
+/// edit-locked clip. Without the window nobody is asked, so `ask` holds the take as `keep` does.
+fn over_edit_locked(id: &str, p: &Value) -> Result<OverEditLocked, EngineError> {
+    match p.get("over_edit_locked") {
+        None => Ok(OverEditLocked::default()),
+        Some(v) => v.as_str().and_then(OverEditLocked::parse).ok_or_else(|| bad(id, "`over_edit_locked` must be \"keep\", \"place\" or \"ask\"")),
+    }
 }
 
 /// Where a record pass from stop runs, as Record in the window (`pass_from_stop`) does it.
