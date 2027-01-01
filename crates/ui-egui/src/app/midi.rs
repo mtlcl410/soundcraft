@@ -1115,13 +1115,17 @@ fn with_unconfirmed_stop(status: String, confirmed: bool) -> String {
 /// timeline than it was pressed was held over the loop end. The marks are not in what it returns.
 fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
     // Keys down: where each was last pressed, its velocity, the rounds it was held over, whether
-    // the press was marked as an echo (the press again at the loop start is marked as it was), and
-    // where the key was first pressed. An echo of a key the player holds does not take the
-    // player's press from it: the track whose own playback the echo is leaves the echo out and
-    // still holds the player's key, with its velocity, from where it was pressed; every other
-    // track takes the echo as a press again and holds that key alike. Where the key was last
-    // pressed still tells, read in a line, whether its release came round the loop.
-    let mut down: std::collections::HashMap<(u8, u8, u8), (Samples, u8, u32, bool, Samples)> = std::collections::HashMap::new();
+    // the press was marked as an echo (the press again at the loop start is marked as it was),
+    // where the key was first pressed, and the velocity of an echo that struck it while the player
+    // held it. Such an echo does not take the player's press from the key: the track whose own
+    // playback the echo is leaves the echo out and still holds the player's key, with its
+    // velocity, from where it was pressed; every other track takes the echo as a press again and
+    // holds the key with the echo's velocity. So the press again at the loop start is the
+    // player's, followed at the same moment by the echo's: on the tracks that take the echo, the
+    // take keeps the echo's note, as it keeps one key pressed twice before the transport starts.
+    // Where the key was last pressed still tells, read in a line, whether its release came round
+    // the loop.
+    let mut down: std::collections::HashMap<(u8, u8, u8), (Samples, u8, u32, bool, Samples, Option<u8>)> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(round.len());
     for e in round {
         if e.is_wrap() {
@@ -1138,11 +1142,14 @@ fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
             let wrapped = held.is_some_and(|(pressed, _, rounds, ..)| if marked { rounds > 0 } else { e.at < pressed });
             // The player's press, held when this one is an echo of the same key.
             let players = held.filter(|k| press && e.echo && !k.3);
-            if let Some((_, velocity, rounds, echo, began)) = held
+            if let Some((_, velocity, rounds, echo, began, struck)) = held
                 && wrapped
             {
                 out.push(RetroMidi { at: l.end, status: 0x80 | channel, data2: 64, echo, ..*e });
                 out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: velocity, echo, ..*e });
+                if let Some(struck) = struck {
+                    out.push(RetroMidi { at: l.start, status: 0x90 | channel, data2: struck, echo: true, ..*e });
+                }
                 // Held for a whole round or more: the second note ends where the first began.
                 if marked && (rounds > 1 || e.at >= began) {
                     let release = if e.status & 0xF0 == 0x80 { e.data2 } else { 64 };
@@ -1156,8 +1163,8 @@ fn unroll(round: &[RetroMidi], l: Range, marked: bool) -> Vec<RetroMidi> {
                 // Held over the loop end, the player's key went on from the loop start: this
                 // round, it is held from here.
                 let held = match players {
-                    Some((_, velocity, _, _, began)) => (e.at, velocity, 0, false, if wrapped { e.at } else { began }),
-                    None => (e.at, e.data2 & 0x7F, 0, e.echo, e.at),
+                    Some((_, velocity, _, _, began, _)) => (e.at, velocity, 0, false, if wrapped { e.at } else { began }, Some(e.data2 & 0x7F)),
+                    None => (e.at, e.data2 & 0x7F, 0, e.echo, e.at, None),
                 };
                 down.insert(key, held);
             }
@@ -2184,6 +2191,43 @@ mod tests {
             }
         }
 
+        /// The same, with a second record-enabled track that takes that input too: for it the
+        /// track's echo is a press like any, so the key it holds over the loop end, pressed again
+        /// at the loop start, keeps the echo's velocity. The track the echo is the playback of
+        /// keeps the player's.
+        #[test]
+        fn a_key_an_echo_struck_keeps_the_echos_velocity_on_another_track() {
+            let (mut app, keys, other) = app();
+            app.run("mix.record_arm", json!({"tracks": [other.0], "value": true})).unwrap();
+            app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["SYN".into()]));
+            let syn = app.midi_inputs.as_ref().unwrap().feed().ports().assign("SYN");
+            app.run("track.midi_output", json!({"tracks": [keys.0], "output": "MIDI:1:SYN"})).unwrap();
+            app.retro.begin(0, Some(super::super::Range::new(0, 96_000)));
+            app.engine.transport.playing = true;
+            let played = |at, status, data1, data2| RetroMidi { port: syn, ..ev(at, status, data1, data2) };
+            let echo = RetroMidi { echo: true, ..played(84_000, 0x90, 60, 90) };
+            app.retro.keep(&[played(80_000, 0x90, 60, 100), echo, played(12_000, 0x80, 60, 0)]);
+            app.engine.transport_requests.push(soundcraft_engine::TransportRequest::PlayFrom(192_000));
+            app.handle_transport(0.0);
+            app.engine.transport.position = 240_000;
+            app.stop_play();
+            app.run("event.retrospective_record", json!({})).unwrap();
+            let velocities = |t: TrackId| -> Vec<(i64, i64, u8)> {
+                let s = app.engine.session();
+                s.track(t)
+                    .unwrap()
+                    .clips()
+                    .iter()
+                    .flat_map(|c| match &c.content {
+                        ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| (n.start, n.length, n.velocity)).collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            };
+            assert_eq!(velocities(keys), [(0, 480, 100), (3200, 640, 100)], "the echo's own track: the player's key");
+            assert_eq!(velocities(other), [(0, 480, 90), (3200, 160, 100), (3360, 480, 90)], "another track: the echo struck it again");
+        }
+
         /// Read round the loop, with and without the marks of its rounds: the press again at the
         /// loop start of a key the player holds while the track's echo strikes it is the
         /// player's, with the player's velocity, and a key held for a whole round ends where the
@@ -2196,6 +2240,7 @@ mod tests {
             let notes = |out: Vec<RetroMidi>| out.iter().map(|e| (e.at, e.status, e.data2, e.echo)).collect::<Vec<_>>();
             let line = notes(super::super::unroll(&[ev(80_000, 0x90, 60, 100), echo, ev(12_000, 0x80, 60, 0)], l, false));
             assert!(line.contains(&(0, 0x90, 100, false)), "{line:?}");
+            assert!(line.contains(&(0, 0x90, 90, true)), "then the echo's, for the other tracks: {line:?}");
             let marked = notes(super::super::unroll(&[ev(80_000, 0x90, 60, 100), echo, wrap, ev(82_000, 0x80, 60, 0)], l, true));
             assert!(marked.contains(&(0, 0x90, 100, false)), "{marked:?}");
             assert!(marked.contains(&(80_000, 0x80, 0, false)), "ends where the player pressed it: {marked:?}");

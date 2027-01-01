@@ -284,6 +284,10 @@ impl Output {
     /// Send `messages` at once on every connected port. Returns how many ports are connected.
     pub(crate) fn panic(&mut self, messages: fn(&mut dyn FnMut(&[u8]))) -> usize {
         let connected = self.stats.connected().len();
+        // As at a Stop, a key press still on its way to MIDI Thru does not sound after this.
+        if let Some(f) = &self.feed {
+            f.thru_stop();
+        }
         if self.worker.is_some() {
             self.send(Update::Panic(messages));
         }
@@ -305,8 +309,12 @@ impl Output {
         }
     }
     /// The user pressed Stop: MIDI Thru lets go of what it holds now, also when the transport was
-    /// stopped already or its stop is never published (the audio device went away).
+    /// stopped already or its stop is never published (the audio device went away). A key press
+    /// that arrived before it and still waits for the worker does not sound after it.
     pub(crate) fn release_thru(&self) {
+        if let Some(f) = &self.feed {
+            f.thru_stop();
+        }
         if let Some((tx, _)) = &self.worker {
             let _ = tx.send(Update::ThruStop);
         }

@@ -156,6 +156,9 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   preference do not apply to it (they are for what the clips play), as in an established DAW.
 - Several record-enabled tracks that take the same input each send it to their own output. Two
   tracks on the same port and channel send it there once.
+- All Notes Off or All Sound Off from your keyboard ends the notes you hold through thru from that
+  keyboard and channel, each with its own Note-Off. It is not sent on as it is, so the clips'
+  notes and another keyboard's on the same port and channel go on.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
   the Note-Off only when the later of the two ends, since a device ends notes by key, and a key
@@ -165,7 +168,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   on the recording only.
 - No hardware keyboard: **Window › MIDI Keyboard** (Shift+K) plays through the live MIDI input,
   so thru sends its notes to the outputs of record-enabled and input-monitored tracks whose MIDI
-  input is All devices, on their output channels, as it does a hardware keyboard's. Closing the
+  input is All devices with the channel All or 1 (the window plays on channel 1), on their output
+  channels, whatever those are, as it does a hardware keyboard's. Closing the
   window ends the notes it held there.
 - **Options › MIDI Thru** switches thru off for every track: the keyboard then plays neither the
   instruments nor the external outputs.
@@ -174,7 +178,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   deleted, the track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
   unplugged, the transport stops or you press **Stop** (also while it is stopped), the output port is unplugged or its name is bound to another
   port, or with **Event › All MIDI Notes Off**. Letting go of the key afterwards sends nothing
-  more. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
+  more, and a key you press just before Stop or All MIDI Notes Off that has not gone out yet does
+  not go out after it. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
   the note sounding until the port is back and SoundCraft quiets that channel (see above).
 - When the clips stop on a port while you hold a key or the sustain pedal there through thru
   (their output offset is changed, say, or a Stop reaches them after the output delay while you
@@ -222,8 +227,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   second behind is beyond what the check covers.
 - SoundCraft gives the first 32 input names it sees after it starts a place in its list. A device
   that comes after them reaches only tracks whose input is All devices, and MIDI Thru does not
-  send it on: without a name, its echoes could not be told from what you play. The MIDI Keyboard
-  window is always sent on: nothing echoes it.
+  send it on, not even a Note-Off or the sustain pedal going up: without a name, its echoes could
+  not be told from what you play. The MIDI Keyboard window is always sent on: nothing echoes it.
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number

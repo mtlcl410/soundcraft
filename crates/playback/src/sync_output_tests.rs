@@ -644,6 +644,29 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     assert!(matches!(requests.try_recv(), Ok(Update::ThruStop)));
 }
 
+/// The user's Stop and All MIDI Notes Off mark where the live input queued for MIDI Thru stands:
+/// a key press that arrived before them and waits for the worker is not sent on after them.
+#[test]
+fn a_stop_keeps_a_press_queued_before_it_from_sounding_after_it() {
+    for panic in [false, true] {
+        let mut output = Output::default();
+        let feed = Arc::new(MidiFeed::default());
+        feed.attach_thru(std::thread::current());
+        output.feed = Some(feed.clone());
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        if panic {
+            output.panic(crate::track_midi::panic_messages);
+        } else {
+            output.release_thru();
+        }
+        feed.set_clock(2_000);
+        feed.receive(0, &[0x90, 62, 100]);
+        let got: Vec<u8> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| e.data1).collect();
+        assert_eq!(got, [62], "panic {panic}");
+    }
+}
+
 /// With the transport stopped, a key and the pedal held through MIDI Thru: the user's Stop lets go
 /// of them, as a Stop while playing does.
 #[test]

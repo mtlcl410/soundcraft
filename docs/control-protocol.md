@@ -420,7 +420,8 @@ the selector reads "(unavailable)". Port names are the labels `ui.inspect` lists
   `midi_output_status` (the output worker's diagnostics: messages `sent`, lateness percentiles in
   microseconds, the output lead and, per port, `connected`, `notes_enabled` and
   `notes_total_us`, the delay applied; `thru` is MIDI Thru's: `sent`, the messages it handed to a
-  port for input that arrived, once per port (the Note-Offs and pedal-ups it sends itself to end
+  port for input that arrived, once per destination port and channel (one message that tracks
+  route to two channels of one port counts twice; the Note-Offs and pedal-ups it sends itself to end
   what it holds, on Stop, disarm, a routing change, a lost port, All MIDI Notes Off or a key
   struck again while it still sounds, are not counted), `echoes_dropped`, the messages that came back from a MIDI loop as the echo of what
   MIDI Thru or the clips sent there, and the

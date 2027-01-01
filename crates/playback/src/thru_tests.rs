@@ -287,3 +287,23 @@ fn a_loss_ends_only_what_arrived_up_to_it() {
     thru.release_ports(midi_port_bit(0), &|_| 30, &mut |_, _| panic!("pressed again after the loss"));
     assert!(thru.holds());
 }
+
+/// All Notes Off and All Sound Off from a keyboard end only the notes it started through Thru,
+/// with their Note-Offs: another input's note on the same destination goes on, and a later
+/// press and release of the same key still go out.
+#[test]
+fn all_notes_off_from_an_input_ends_only_its_own_notes() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    for cc in [123, 120] {
+        let mut thru = Thru::default();
+        let wire = play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 62, 100), ev(1, 0x90, 64, 100), ev(0, 0xB0, cc, 0)]);
+        let mut ended = wire[3..].to_vec();
+        ended.sort();
+        assert_eq!(ended, [w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 62, 0])], "CC {cc}");
+        assert!(thru.holds(), "CC {cc}: the other input's note is still held");
+        let wire = play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0), ev(0, 0x90, 60, 90), ev(0, 0x80, 60, 0), ev(1, 0x80, 64, 0)]);
+        assert_eq!(wire, [w("SYN", &[0x90, 60, 90]), w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 64, 0])], "CC {cc}");
+        assert!(!thru.holds());
+    }
+}

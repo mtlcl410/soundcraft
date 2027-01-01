@@ -10,7 +10,8 @@
 //!
 //! [`Thru`] keeps the notes it started on each destination, with the input port, channel and key
 //! that hold them (the *owner*), and the sustain pedals it put down. A key's release ends its
-//! note where its note-on went. A destination hears a Note-Off when the last owner of the key
+//! note where its note-on went; All Notes Off and All Sound Off from an input end the notes its
+//! port and channel hold, each with its Note-Off, and are not sent on as they are. A destination hears a Note-Off when the last owner of the key
 //! there lets go, and not while the clips also sound that key there (the port's clip encoder ends
 //! it then; the MIDI output worker keeps the two apart, see `sync_output.rs`). Notes and pedals are let go of by Thru itself when their owner no longer
 //! reaches the destination ([`Thru::follow`]: the track was taken out of record, muted, routed
@@ -142,6 +143,13 @@ impl Thru {
         if kind == 0x80 || (kind == 0x90 && data2 == 0) {
             // A release ends the note where it was started, wherever the track points now.
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
+            return;
+        }
+        if kind == 0xB0 && (data1 == 120 || data1 == 123) {
+            // All Sound Off, All Notes Off: channel messages, so for this owner. They end the
+            // notes its port and channel started, where they went, as the keys' releases would;
+            // another input's notes on the same destination go on.
+            self.release_where(|h| h.port == e.port && h.channel == channel, 0, send);
             return;
         }
         if e.echo {

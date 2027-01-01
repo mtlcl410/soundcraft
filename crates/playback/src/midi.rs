@@ -65,7 +65,8 @@
 //! Once the MIDI output worker attaches ([`MidiFeed::attach_thru`]), each channel message also
 //! goes into a second queue for it, and the worker is woken: it sends the message on to the MIDI
 //! output of the tracks that play live input without waiting for an audio block
-//! (`crate::thru`).
+//! (`crate::thru`). A key press or pedal down still queued when the user presses Stop or All MIDI
+//! Notes Off, which let go of what Thru holds, is not sent on ([`MidiFeed::thru_stop`]).
 //!
 //! # Echoes
 //!
@@ -90,8 +91,9 @@
 //!   line has caught up: until the echo of something sent after the drop comes back, or the
 //!   device stays quiet for [`ECHO_WINDOW_US`], and for [`ECHO_BURST_US`] after the last drop at
 //!   most. The input still plays and is recorded, late echoes included.
-//! - A device input without an index of its own ([`MidiPorts`] names a few) is not thru'd: it has
-//!   no name for the check to know its device by, so its echoes could not be told from input.
+//! - A device input without an index of its own ([`MidiPorts`] names a few) is not thru'd, not
+//!   even its releases: it has no name for the check to know its device by, so its echoes could
+//!   not be told from input.
 //!   Input the app feeds in itself (the MIDI Keyboard window) has no device to echo it.
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
@@ -363,6 +365,9 @@ struct ThruLink {
     sent: Mutex<Sent>,
     /// Echoes thru did not send on so far.
     echoes: AtomicU64,
+    /// When the user last pressed Stop or All MIDI Notes Off, on the clock of the events' stamps
+    /// ([`MidiFeed::thru_stop`]).
+    stopped_at: AtomicI64,
 }
 
 impl Default for ThruLink {
@@ -375,6 +380,7 @@ impl Default for ThruLink {
             lost_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             sent: Mutex::new(Sent::default()),
             echoes: AtomicU64::new(0),
+            stopped_at: AtomicI64::new(i64::MIN),
         }
     }
 }
@@ -1012,9 +1018,12 @@ impl MidiFeed {
                 return None;
             }
             let clip_echo = echo == Some(Echo::Of(SentBy::Clips));
-            // Neither the clips' echo nor one that may be an echo is sent on, nor what a device input
-            // without an index (and so without a name) delivers: the check could not know its echoes.
-            let thru_held = clip_echo || echo == Some(Echo::Unsure) || (port == u8::MAX && open.is_some());
+            // Neither the clips' echo nor one that may be an echo is sent on (but for the releases
+            // below). Nothing a device input without an index (and so without a name) delivers is,
+            // releases included: the check could not know its echoes, so a pedal-up it echoes
+            // could loop, and Thru holds nothing from it for a release to end.
+            let thru_held = clip_echo || echo == Some(Echo::Unsure);
+            let unnamed = port == u8::MAX && open.is_some();
             if clip_echo {
                 *e = pack(&LiveMidi { echo: true, ..unpack(*e) });
             }
@@ -1060,7 +1069,7 @@ impl MidiFeed {
             // control moves again, and a late echo of the clips' own value changes nothing.
             let unsure_rest = echo == Some(Echo::Unsure) && !release && at_rest(ev.status, ev.data1, ev.data2);
             let to_thru = if unsure_rest { pack(&LiveMidi { echo: true, ..ev }) } else { *e };
-            if live.is_some() && (!thru_held || release || unsure_rest) && self.thru.attached.load(Ordering::Acquire) {
+            if live.is_some() && !unnamed && (!thru_held || release || unsure_rest) && self.thru.attached.load(Ordering::Acquire) {
                 if self.thru.events.push(now, to_thru) {
                     thru = true;
                 } else {
@@ -1155,7 +1164,8 @@ impl MidiFeed {
     /// yet gets nothing. An event of a port that lost input after it was queued is skipped: the
     /// loss releases what the port holds through thru ([`Self::take_thru_lost`]), and a Note-On
     /// from before it would sound for good. As for the audio thread ([`Self::lost_at`]), one with
-    /// the stamp of the loss counts as before it.
+    /// the stamp of the loss counts as before it. A key press or pedal down from before the last
+    /// Stop ([`Self::thru_stop`]) is skipped too; other messages from then still go out.
     pub(crate) fn next_thru(&self) -> Option<(i64, LiveMidi)> {
         let me = std::thread::current().id();
         let worker = self.thru.waker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1165,11 +1175,20 @@ impl MidiFeed {
         while let Some((stamp, e)) = self.thru.events.pop() {
             let e = unpack(e);
             let lost = self.thru.lost_at.get(lost_bit(e.port)).map_or(i64::MIN, |at| at.load(Ordering::Acquire));
-            if stamp > lost {
+            let holds = matches!((e.status & 0xF0, e.data1, e.data2), (0x90, _, 1..) | (0xB0, 64, 64..));
+            if stamp > lost && !(holds && stamp <= self.thru.stopped_at.load(Ordering::Acquire)) {
                 return Some((stamp, e));
             }
         }
         None
+    }
+
+    /// The user pressed Stop or All MIDI Notes Off, which let go of what Thru holds: a key press or
+    /// pedal down queued up to now is not sent on after it ([`Self::next_thru`]), as nothing would
+    /// end it. What arrives later plays. As for a loss, one with the stamp of the Stop counts as
+    /// before it.
+    pub(crate) fn thru_stop(&self) {
+        self.thru.stopped_at.fetch_max(self.now(), Ordering::AcqRel);
     }
 
     /// Worker: whether live events are waiting for it.
@@ -4259,6 +4278,46 @@ mod tests {
         // What the app feeds in itself has no device to echo it.
         feed.receive(u8::MAX, &[0x90, 62, 100]);
         assert!(feed.next_thru().is_some());
+    }
+
+    /// A device input without a name sends on no release either: Thru holds nothing from it, and
+    /// its echo of a pedal-up (or of a Note-Off) could not be told from input, so sending it on
+    /// could loop. It is still played and recorded. The MIDI Keyboard window's releases go on.
+    #[test]
+    fn an_echoed_pedal_up_from_an_input_without_a_name_is_not_sent_on() {
+        let feed = MidiFeed::default();
+        feed.attach_thru(std::thread::current());
+        for n in 0..MAX_MIDI_PORTS {
+            feed.ports().assign(&format!("Port {n}"));
+        }
+        let open = AtomicBool::new(true);
+        for m in [[0xB0, 64, 0], [0x80, 60, 0], [0x90, 60, 0]] {
+            feed.receive_while_open(&open, u8::MAX, &m);
+            assert!(feed.next().is_some(), "{m:?} is played");
+            assert!(feed.next_thru().is_none(), "{m:?} is not sent on");
+        }
+        feed.receive(u8::MAX, &[0xB0, 64, 0]);
+        assert!(feed.next_thru().is_some(), "the window's pedal-up is");
+    }
+
+    /// Stop (or All MIDI Notes Off) lets go of what Thru holds: a key press and a pedal down
+    /// queued before it, not yet sent on, do not sound after it. A press after it does, and the
+    /// other messages queued before it still go out.
+    #[test]
+    fn a_press_queued_before_stop_is_not_sent_on_after_it() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000);
+        for m in [&[0x90, 60, 100][..], &[0xB0, 64, 127], &[0xC0, 5], &[0x80, 61, 0], &[0x90, 63, 0]] {
+            feed.receive(keys, m);
+        }
+        feed.thru_stop();
+        feed.set_clock(2_000);
+        feed.receive(keys, &[0x90, 62, 100]);
+        feed.receive(keys, &[0xB0, 64, 127]);
+        let got: Vec<(u8, u8)> = std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.status, e.data1)).collect();
+        assert_eq!(got, [(0xC0, 5), (0x80, 61), (0x90, 63), (0x90, 62), (0xB0, 64)]);
     }
 
     /// A keyboard that is input and output and echoes nothing: a controller that comes back the way

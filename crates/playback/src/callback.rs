@@ -1975,6 +1975,10 @@ impl AudioState {
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(&self.session, t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
+        // A track that stopped playing live input is rendered until it let go of what the
+        // keyboard left on it, and that rang out: its instrument would otherwise keep the note for
+        // when it next plays.
+        let auditioning = auditioning || self.mix.live_to_release(&self.session);
         let audio_monitoring = soundcraft_mix::monitors_audio_input(&self.session, self.input.is_some());
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now. It fills the ring and is dropped there.
