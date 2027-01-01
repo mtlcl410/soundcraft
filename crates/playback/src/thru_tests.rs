@@ -424,3 +424,22 @@ fn a_reset_is_not_held_back_by_a_keyboard_that_no_longer_reaches_the_device() {
     play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 90)]);
     assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xB0, 1, 0])]);
 }
+
+/// A keyboard that brings a control back to rest while it does not reach the device (its track
+/// disarmed) no longer holds it there when it reaches again: the other keyboard's reset brings
+/// the control back.
+#[test]
+fn a_control_put_back_while_away_no_longer_holds_back_a_reset() {
+    let (mut s, names) = (session(), names());
+    let keys = track(&mut s, TrackKind::Midi, "SYN", 0);
+    let pads = track(&mut s, TrackKind::Midi, "SYN", 0);
+    s.track_mut(keys).unwrap().mixer.input = Route::Hardware("MIDI:*:Keys".into());
+    s.track_mut(pads).unwrap().mixer.input = Route::Hardware("MIDI:*:Pads".into());
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(1, 0xB0, 1, 50)]);
+    s.track_mut(pads).unwrap().mixer.record_arm = false;
+    assert!(play(&mut thru, &s, &names, &[ev(1, 0xB0, 1, 0)]).is_empty());
+    s.track_mut(pads).unwrap().mixer.record_arm = true;
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 90)]);
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xB0, 1, 0])]);
+}

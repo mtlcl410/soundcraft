@@ -231,6 +231,14 @@ impl Thru {
             }
             return;
         }
+        // A control back at rest is no longer held off rest by this port and channel anywhere,
+        // also where it does not reach now (its track disarmed or muted): an entry left there
+        // would hold back another keyboard's reset once it reaches again.
+        if let Some(control) = moved_control(kind, data1)
+            && back_at_rest(kind, data1, data2)
+        {
+            self.moved.retain(|m| (m.port, m.channel, m.control) != (e.port, channel, control));
+        }
         let mut targets = std::mem::take(&mut self.targets);
         destinations(s, names, at, e.port, channel, &mut targets);
         for (dest, out) in &targets {
@@ -240,9 +248,7 @@ impl Thru {
             }
             if let Some(control) = moved_control(kind, data1) {
                 let here = |m: &Moved| (m.port, m.channel, m.control, m.out) == (e.port, channel, control, *out) && m.dest == *dest;
-                if back_at_rest(kind, data1, data2) {
-                    self.moved.retain(|m| !here(m));
-                } else if !self.moved.iter().any(here) {
+                if !back_at_rest(kind, data1, data2) && !self.moved.iter().any(here) {
                     self.moved.push(Moved { port: e.port, channel, control, dest: dest.clone(), out: *out });
                 }
             }
