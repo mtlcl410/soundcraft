@@ -366,3 +366,44 @@ fn reset_all_controllers_brings_back_what_the_keyboard_moved() {
     wire.sort();
     assert_eq!(wire, [w("SYN", &[0xB0, 1, 0]), w("SYN", &[0xB0, 66, 0])], "Pads' own");
 }
+
+/// Reset All Controllers from a keyboard is not sent on, so Thru brings back what that keyboard moved on the
+/// device. What another keyboard moved there stays, and so does the volume, as the message leaves it.
+#[test]
+fn a_keyboards_reset_brings_back_what_it_moved_itself() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 4);
+    let mut thru = Thru::default();
+    let moved = [ev(0, 0xE0, 0, 100), ev(0, 0xD0, 80, 0), ev(0, 0xA0, 60, 50), ev(0, 0xB0, 1, 90), ev(0, 0xB0, 11, 40), ev(0, 0xB0, 66, 127)];
+    play(&mut thru, &s, &names, &moved);
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 7, 50), ev(1, 0xB0, 2, 70), ev(1, 0xB0, 67, 127)]);
+    let reset = [ev(0, 0xB0, 121, 0)];
+    assert_eq!(
+        play(&mut thru, &s, &names, &reset),
+        [
+            w("PC1X", &[0xE4, 0, 64]),
+            w("PC1X", &[0xD4, 0]),
+            w("PC1X", &[0xA4, 60, 0]),
+            w("PC1X", &[0xB4, 1, 0]),
+            w("PC1X", &[0xB4, 11, 127]),
+            w("PC1X", &[0xB4, 66, 0]),
+        ]
+    );
+    assert!(play(&mut thru, &s, &names, &reset).is_empty(), "they are at rest now");
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 11, 40), ev(0, 0xB0, 11, 127)]);
+    assert!(play(&mut thru, &s, &names, &reset).is_empty(), "the player brought the expression back");
+}
+
+/// Stop ends the notes and the pedal, not the wheels: a keyboard's Reset All Controllers after it
+/// still brings back what that keyboard moved.
+#[test]
+fn a_reset_after_stop_still_brings_back_what_the_keyboard_moved() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100), ev(0, 0xB0, 1, 90), ev(0, 0xB0, 64, 127)]);
+    let mut wire = Wire::new();
+    thru.release_all(&mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    assert_eq!(wire, [w("SYN", &[0xB0, 64, 0])]);
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xE0, 0, 64]), w("SYN", &[0xB0, 1, 0])]);
+}

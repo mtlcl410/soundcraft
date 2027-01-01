@@ -4300,6 +4300,9 @@ mod tests {
         feed.receive_while_open(&open, u8::MAX, &[0x90, 60, 100]);
         assert!(feed.next().is_some());
         assert!(feed.next_thru().is_none());
+        feed.receive_while_open(&open, u8::MAX, &[0xB0, 64, 0]);
+        assert!(feed.next().is_some());
+        assert!(feed.next_thru().is_none(), "nor a pedal going up: its echo would be sent on again and again");
         feed.receive_while_open(&open, 0, &[0x90, 60, 100]);
         assert!(feed.next_thru().is_some(), "a named one is");
         // What the app feeds in itself has no device to echo it.
