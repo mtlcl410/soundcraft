@@ -1444,8 +1444,9 @@ pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
 /// cut, moved or trimmed, but recording into it is allowed: inside such a clip the take replaces the
 /// clip's notes, controller and SysEx events over the recorded range, and the clip keeps its id, place,
 /// name and lock. A note of the clip that starts before the take and still sounds when it begins (as the
-/// track's Real-Time Properties play it) is ended there. Any other clip over the recorded range (one laid over the locked clip) is cut around
-/// the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
+/// track's Real-Time Properties play it) is ended there, and one that their delay plays from inside the
+/// take gives way to it. Any other clip over the recorded range (one laid over the locked clip) is cut
+/// around the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
 /// it; a note of the take that sounds across such an edge goes on from there in the next piece. The
 /// parts of the take outside every edit-locked clip are placed as [`place_take`] places a take.
 /// A muted edit-locked MIDI clip does not play, so the two never sound together: it is left whole,
@@ -1517,6 +1518,7 @@ fn record_into_locked(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipI
     cuts.sort_unstable();
     cuts.dedup();
     let ids: Vec<ClipId> = cuts.iter().map(|_| s.new_clip_id()).collect();
+    let delay = soundcraft_mix::rtp_delay(s, track);
     let tempo = s.tempo.clone();
     let t = TimeCtx { tempo: &tempo, sr: s.sample_rate };
     let mut pieces = Vec::with_capacity(cuts.len() + 1);
@@ -1560,9 +1562,9 @@ fn record_into_locked(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipI
             // A kept performance gives way with the notes, so Restore Performance brings back what was recorded.
             if performances.contains_key(&id.0) || (takes_notes.is_some() && played.is_some()) {
                 let kept = performances.entry(id.0).or_insert_with(|| sequence.clone());
-                record_over(kept, takes_notes.map(|new| played.as_ref().unwrap_or(new)), a, b);
+                record_over(kept, takes_notes.map(|new| played.as_ref().unwrap_or(new)), a, b, delay);
             }
-            record_over(sequence, takes_notes, a, b);
+            record_over(sequence, takes_notes, a, b, delay);
         }
         s.midi_originals = performances;
         if !into.contains(&first) {
@@ -1574,10 +1576,15 @@ fn record_into_locked(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipI
 }
 
 /// Replace what a clip's `sequence` holds from tick `a` to tick `b` of the clip with `new`, a take that starts at `a`,
-/// or with nothing. A note that starts before `a` is left as it is: [`record_midi_take`] has ended it there if it
-/// still sounds there as the track plays it.
-fn record_over(sequence: &mut Sequence, new: Option<&Sequence>, a: i64, b: i64) {
-    sequence.notes.retain(|n| n.start < a || n.start >= b);
+/// or with nothing. A note that starts before `a` but that the track's Real-Time Properties `delay` (in ticks) plays
+/// from `a` on gives way too. One that plays before `a` is left as it is: [`record_midi_take`] has ended it there if
+/// it still sounds there as the track plays it. A note before the clip's start (kept for Restore Performance after a
+/// trim) that goes on past `a` ends there.
+fn record_over(sequence: &mut Sequence, new: Option<&Sequence>, a: i64, b: i64, delay: i64) {
+    sequence.notes.retain(|n| n.start >= b || (n.start < a && soundcraft_mix::delayed_tick(n.start, delay) < a));
+    for n in sequence.notes.iter_mut().filter(|n| n.start < 0 && n.end() > a) {
+        n.length = a - n.start;
+    }
     sequence.ctrls.retain(|c| c.tick < a || c.tick >= b);
     sequence.sysex.retain(|e| e.tick < a || e.tick >= b);
     let Some(new) = new else { return };

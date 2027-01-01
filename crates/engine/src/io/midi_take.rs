@@ -1137,7 +1137,8 @@ mod tests {
 
     /// In an edit-locked clip the take records into, a note is ended as the track's Real-Time Properties play it:
     /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too,
-    /// and one that a shorter duration ends before the take is left as it is.
+    /// and one that a shorter duration ends before the take is left as it is. A note that a delay plays from inside the
+    /// take gives way to it.
     #[test]
     fn a_take_into_an_edit_locked_clip_ends_a_note_real_time_properties_stretch() {
         let mut e = Engine::default();
@@ -1167,6 +1168,27 @@ mod tests {
         add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
         let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
         assert_eq!(sequence.notes.iter().find(|n| n.pitch == 60).map(|n| n.length), Some(length), "played shorter, it is kept whole");
+        // Delayed, a note stored just before the take plays inside it: it gives way to the take, in the clip and in its
+        // kept performance. One that the delay still plays before the take ends there.
+        for (before, delay, kept) in [(100, 300_i32, false), (100, 50, true)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": take - before, "length_ticks": 960})).unwrap();
+            e.execute("event.flatten_performance", &json!({"clips": [clip]})).unwrap();
+            e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+            e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), f64::from(delay));
+            add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+            let s = e.session();
+            let ClipContent::Midi { sequence } = &s.track(t).unwrap().clips()[0].content else { panic!() };
+            for notes in [&sequence.notes, &s.midi_originals[&clip].notes] {
+                let note = notes.iter().find(|n| n.pitch == 60);
+                assert_eq!(note.is_some(), kept, "delay {delay}: {note:?}");
+                if let Some(n) = note {
+                    assert!(n.start + i64::from(delay) + n.length <= take + 1, "delay {delay}: {n:?} plays into the take");
+                }
+            }
+        }
     }
 
     /// A take ends a held note of the performance kept for Restore Performance too, once: restoring it does not bring
