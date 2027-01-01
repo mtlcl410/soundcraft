@@ -215,10 +215,13 @@ impl Thru {
             }
             if data1 == 121 {
                 // What this port and channel moved goes back to rest where it still reaches and
-                // no other owner holds that control off rest (as with the pedal).
+                // no other owner that still reaches there holds that control off rest (as with the
+                // pedal). One that no longer reaches it (its track disarmed, rerouted or muted) holds nothing.
                 let (mine, others): (Vec<Moved>, Vec<Moved>) = std::mem::take(&mut self.moved).into_iter().partition(|m| own(m.port, m.channel));
                 for m in &mine {
-                    let shared = others.iter().any(|o| (o.control, o.out) == (m.control, m.out) && o.dest == m.dest);
+                    let shared = others.iter().any(|o| {
+                        (o.control, o.out) == (m.control, m.out) && o.dest == m.dest && reaches(s, names, at, o.port, o.channel, &o.dest, o.out)
+                    });
                     if !shared && reaches(s, names, at, m.port, m.channel, &m.dest, m.out) {
                         let (message, len) = rest_message(m.control, m.out);
                         send(&m.dest, &message[..len]);
