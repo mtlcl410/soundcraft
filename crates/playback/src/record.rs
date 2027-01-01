@@ -236,6 +236,7 @@ impl Shared {
     #[cfg(any(windows, test))]
     fn take_block(&self, monitor: &InputRing, block: &[f32], channels: usize, owed: &mut usize) {
         let frame = channels.max(1);
+        self.period.store((block.len() / frame) as u64, Ordering::Relaxed);
         self.listen(block, frame);
         monitor.push(block);
         if self.armed.load(Ordering::Acquire) {
@@ -2407,6 +2408,17 @@ mod tests {
         r.finish();
         assert!(r.last_pass().unwrap().silent_takes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An input without cpal timestamps says how long its callbacks are too: a punch waits that
+    /// much longer for its last block.
+    #[test]
+    fn a_block_without_timestamps_sets_the_callback_length() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1));
+        let r = recorder(&shared);
+        let mon = InputRing::new(1, 48_000);
+        shared.take_block(&mon, &[0.0; 4_800], 1, &mut 0);
+        assert_eq!(r.input_period(), Some(std::time::Duration::from_millis(100)));
     }
 
     /// Packets flagged as following lost input are counted per pass, not the first packet after

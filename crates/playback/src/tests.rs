@@ -1446,6 +1446,12 @@ fn mono_device_averages_stereo_before_clipping() {
     }
 }
 
+/// The render callback of a WASAPI Exclusive output opened with `channels` at 48 kHz.
+fn exclusive_render(st: AudioState, fault: Arc<Fault>, load: Arc<load::LoadMeter>, channels: usize) -> impl FnMut(&mut [f32], usize) {
+    let shared = Arc::clone(&st.shared);
+    callback::render_callback(ReturnedOnDrop::new(st, std::sync::mpsc::channel().0), shared, (fault, load), (channels, 48_000.0))
+}
+
 /// #1942: an exclusive output asked for 128 frames runs at the device's 144-frame minimum period.
 /// Its render callback must fill each 144-frame packet with the mix (the stereo main on the first
 /// two of the 8 channels opened, the others silent, the clip's samples in order across packets),
@@ -1457,7 +1463,7 @@ fn an_exclusive_output_fills_every_packet_of_the_period_it_runs_at() {
     let ramp: Vec<f32> = (0..4 * period).map(|i| (i as f32 + 1.0) / 1024.0).collect();
     let st = audio_output_state(ChannelFormat::Stereo, vec![ramp.clone(), ramp.iter().map(|x| -x).collect()]);
     let fault = Arc::new(Fault::default());
-    let mut render = callback::render_callback(st, Arc::clone(&fault), 48_000.0);
+    let mut render = exclusive_render(st, Arc::clone(&fault), Arc::default(), channels);
     let mut packet = vec![9.0f32; period * channels];
     for n in 0..3 {
         render(&mut packet, channels);
@@ -1472,6 +1478,53 @@ fn an_exclusive_output_fills_every_packet_of_the_period_it_runs_at() {
     // 3 packets of 144 frames rendered in far less than 3 ms each: the load is a share of 144
     // frames, the period it runs at.
     assert!(fault.health().worst_load < 1.0);
+}
+
+/// A take recorded to a WASAPI Exclusive output is moved by the delay compensation as with the
+/// other outputs: its callback stamps when the record start was due, as cpal's does.
+#[test]
+fn an_exclusive_output_tells_a_take_the_delay_compensation() {
+    let (st, tx) = audio_output_state_with(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+        s.edit.delay_compensation = true;
+        let t = s.tracks[0].id;
+        maximizers(s, t, 2);
+    });
+    let shared = Arc::clone(&st.shared);
+    let mut render = exclusive_render(st, Arc::default(), Arc::default(), 2);
+    shared.heard.begin_record();
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    for _ in 0..4 {
+        render(&mut [0.0; 512], 2);
+    }
+    assert_eq!(shared.heard.take_start_compensation(0.0, 48_000.0), 2 * MAXIMIZER);
+}
+
+/// The mix knows the channels a WASAPI Exclusive output opened with, so a track sent to an output
+/// path on them is heard.
+#[test]
+fn an_exclusive_output_plays_a_track_sent_to_an_output_path() {
+    use soundcraft_model::{ChannelFormat, OutputPath, Route};
+    let (st, _tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.5; 4_800]; 2], |s| {
+        s.outputs.push(OutputPath { name: "Right".into(), first_channel: 1, format: ChannelFormat::Mono });
+        s.tracks[0].mixer.output = Route::Hardware("Right".into());
+    });
+    let mut render = exclusive_render(st, Arc::default(), Arc::default(), 2);
+    let mut packet = [0.0; 2 * 144];
+    for _ in 0..4 {
+        render(&mut packet, 2);
+    }
+    assert!(packet.chunks(2).all(|frame| frame[0] == 0.0 && frame[1] > 0.1), "{:?}", &packet[..8]);
+}
+
+/// The System Usage window shows what a WASAPI Exclusive output's callbacks take.
+#[test]
+fn an_exclusive_outputs_callbacks_are_measured() {
+    let st = audio_output_state(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.5; 4_800]; 2]);
+    let load = Arc::new(load::LoadMeter::new(Some("WASAPI")));
+    let mut render = exclusive_render(st, Arc::default(), Arc::clone(&load), 2);
+    render(&mut [0.0; 2 * 144], 2);
+    let taken = load.take();
+    assert!(taken.measured && taken.callbacks == 1 && (taken.buffer_ms - 3.0).abs() < 1e-3, "{taken:?}");
 }
 
 #[test]

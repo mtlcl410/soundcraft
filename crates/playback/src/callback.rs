@@ -158,17 +158,32 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 
 /// The exclusive output's render callback: each packet the device asks for is filled with the
 /// mix at the packet's own length (the period the stream runs at, whatever buffer was chosen),
-/// guarded like the other outputs, and counted in `fault`'s health at that length. The stream
-/// hands it the packet and the channels the stream opened with.
+/// guarded like the other outputs, and counted in `fault`'s health and in `load` at that length.
+/// The stream hands it the packet and the channels it opened with (`opened`, with the rate).
+/// The mix learns those channels here, and each packet when it was asked for: without that time
+/// no record stamp is made, and a take is not moved by the delay compensation.
 #[cfg(any(windows, test))]
-pub(crate) fn render_callback(mut state: AudioState, fault: Arc<Fault>, rate: f64) -> impl FnMut(&mut [f32], usize) {
-    let shared = Arc::clone(&state.shared);
+pub(crate) fn render_callback(
+    mut state: super::ReturnedOnDrop,
+    shared: Arc<Shared>,
+    (fault, load): (Arc<Fault>, Arc<super::load::LoadMeter>),
+    opened: (usize, f64),
+) -> impl FnMut(&mut [f32], usize) {
+    let rate = opened.1;
+    if let Some(state) = state.state() {
+        state.set_hardware_channels(opened.0.max(1));
+    }
+    let mut window = super::load::LoadWindow::default();
     move |out: &mut [f32], channels: usize| {
         crate::mark_audio_thread();
         let started = std::time::Instant::now();
         let channels = channels.max(1);
+        let Some(state) = state.state() else { return };
+        state.callback_at = Some(started);
         guarded_block(&fault, &shared, out, |d| state.fill(d, channels));
-        fault.note_callback(started.elapsed(), out.len() / channels, rate);
+        let (took, frames) = (started.elapsed(), out.len() / channels);
+        load.record(&mut window, took.as_secs_f64(), frames as f64 / rate);
+        fault.note_callback(took, frames, rate);
     }
 }
 
