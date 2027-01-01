@@ -175,10 +175,12 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64, 
     problems.extend(placed.write_errors);
     let held = io::held_takes_listed(e.session(), &e.locked_takes.held);
     let locked = io::edit_locked_names_under_held(e.session(), &e.locked_takes.held);
-    if !locked.is_empty() {
+    // Worded as the window's status line says it, with the clips named.
+    if !held.is_empty() {
         let names = locked.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
         problems.push(format!(
-            "the take(s) would change the edit-locked clip(s) {names}: they are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)"
+            "{} take(s) not placed: they would change the edit-locked clip(s) {names}. They are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)",
+            held.len()
         ));
     }
     if placed.clips.is_empty() && e.locked_takes.held.is_empty() {

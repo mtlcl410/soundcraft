@@ -393,3 +393,34 @@ fn a_bad_choice_over_edit_locked_clips_is_refused() {
     let said = record(&mut d, &mut s.e, json!({"seconds": 1, "over_edit_locked": "nope"})).unwrap_err();
     assert!(said.contains("over_edit_locked"), "{said}");
 }
+
+/// A take over an edit-locked clip is held, and the answer says so, or placed when the command says that. Only the last
+/// pass's take is held.
+#[test]
+fn a_take_over_an_edit_locked_clip_is_held_or_placed_as_asked() {
+    for over in [None, Some("keep"), Some("ask"), Some("place")] {
+        let mut s = Setup::new(&format!("locked-{over:?}").replace(['"', '(', ')'], ""));
+        let plays = playing();
+        record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 0.5})).unwrap();
+        let clip = s.clips()[0].id.0;
+        run(&mut s.e, "clip.edit_lock", json!({"clips": [clip]}));
+        run(&mut s.e, "edit.select", json!({"start": 4_800, "end": 4_800}));
+        for _ in 0..2 {
+            let p = over.map_or(json!({"seconds": 0.1}), |over| json!({"seconds": 0.1, "over_edit_locked": over}));
+            let r = record(&mut devices(1, &plays), &mut s.e, p).unwrap();
+            let (held, clips) = (s.e.locked_takes.held.len(), s.clips().iter().map(Clip::range).collect::<Vec<_>>());
+            if over == Some("place") {
+                assert_eq!((held, clips), (0, vec![Range::new(0, 4_800), Range::new(4_800, 9_600), Range::new(9_600, 24_000)]), "{r}");
+                assert_eq!(r["clips"].as_array().unwrap().len(), 1, "{r}");
+            } else {
+                assert_eq!((held, clips), (1, vec![Range::new(0, 24_000)]), "{over:?}: {r}");
+                let said = r["problems"].to_string();
+                assert!(said.contains("1 take(s) not placed") && !said.contains("nothing was recorded"), "{over:?}: {r}");
+            }
+        }
+        let why = record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 0.1, "over_edit_locked": "cut"})).unwrap_err();
+        plays.store(false, Ordering::Relaxed);
+        assert!(why.contains("over_edit_locked"), "{why}");
+        assert_eq!(s.take_files(), 3, "{over:?}: every take kept its file");
+    }
+}

@@ -238,7 +238,9 @@ impl soundcraft_automation::DeviceCommands for McpDevices {
         p: &serde_json::Value,
     ) -> Option<Result<serde_json::Value, soundcraft_engine::EngineError>> {
         let mut done = self.devices.execute(e, id, p)?;
-        let took = id == "transport.record" && done.as_ref().is_ok_and(|r| r["clips"].as_array().is_some_and(|c| !c.is_empty()));
+        // (a take held over an edit-locked clip has no clip)
+        let took = id == "transport.record"
+            && done.as_ref().is_ok_and(|r| r["clips"].as_array().is_some_and(|c| !c.is_empty()) || !e.locked_takes.held.is_empty());
         // Tell a client that is still reading when the engine's autosave failed; flush synchronously
         // once the input has closed so the answer reflects the final write attempt.
         if took || STOP.is_closed() {

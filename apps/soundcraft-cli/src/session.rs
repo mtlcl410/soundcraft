@@ -149,7 +149,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
 fn enable_recovery_after_record(e: &mut Engine, id: &str, result: &Result<Value, EngineError>) {
     if id == "transport.record"
         && let Ok(v) = result
-        && v["clips"].as_array().is_some_and(|c| !c.is_empty())
+        && (v["clips"].as_array().is_some_and(|c| !c.is_empty()) || !e.locked_takes.held.is_empty())
     {
         e.recovery.keeper = soundcraft_engine::recovery::Keeper::Commands;
     }
@@ -287,6 +287,19 @@ mod tests {
             if p.get("empty").and_then(Value::as_bool) == Some(true) {
                 return Ok(json!({"clips": []}));
             }
+            if let Some(dir) = p.get("held").and_then(Value::as_str) {
+                e.execute("track.new", &json!({"name": "Voice", "format": "mono"}))?;
+                let track = e.session().tracks[0].id;
+                for name in ["Voice_01.wav", "Voice_02.wav"] {
+                    let take = Path::new(dir).join(name);
+                    let header = soundcraft_engine::io::take_header(&take, 48_000, 1, 480).unwrap();
+                    std::fs::write(&take, [header, vec![0; 480 * 4]].concat()).unwrap();
+                    if let Some(clip) = soundcraft_engine::io::add_recording(e, 0, vec![(track, take)], None).first() {
+                        e.execute("clip.edit_lock", &json!({"clips": [clip.0]}))?;
+                    }
+                }
+                return Ok(json!({"clips": []}));
+            }
             e.execute("track.new", &json!({"name": "Take", "kind": "midi"}))?;
             return Ok(json!({"clips": [1]}));
         }
@@ -376,6 +389,20 @@ mod tests {
         };
         let err = run_cmds_with(&args, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
         assert!(!err.contains("autosaved"), "{err}");
+
+        // A take held over an edit-locked clip is one too, though it has no clip.
+        let args = RunArgs {
+            engine: engine_args(None),
+            cmd: vec![
+                CmdSpec { id: "transport.record".into(), params: json!({"seconds": 1, "held": root}) },
+                CmdSpec { id: "nosuch.cmd".into(), params: json!({}) },
+            ],
+        };
+        let err = run_cmds_with(&args, Some(&settings), &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
+        assert!(err.contains(&autosaves.display().to_string()), "{err}");
+        let mut back = Engine::default();
+        soundcraft_engine::autosave::recover(&mut back, &soundcraft_engine::autosave::leftovers(&autosaves)[0]).unwrap();
+        assert!(back.session().sources.iter().any(|s| s.name == "Voice_02"), "the take is in the Clip List");
 
         let _ = std::fs::remove_dir_all(&root);
     }
