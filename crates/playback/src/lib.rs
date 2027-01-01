@@ -463,8 +463,6 @@ pub struct Player {
     plays: AtomicU64,
     side: Arc<Mutex<Side>>,
     _stream: Option<Held>,
-    /// Render passes skipped by a WASAPI Exclusive output (`AUDCLNT_E_BUFFER_ERROR`).
-    skipped_passes: Option<Arc<dyn Fn(bool) -> u64 + Send + Sync>>,
     /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
     /// [`Player::late_output`]), or the open that has yet to ask for it; `None` once the answer was
     /// taken, and when it came in time.
@@ -642,7 +640,6 @@ struct OpenOutput {
     running: Option<u32>,
     wasapi_mode: Option<devices::WasapiMode>,
     exclusive_pace: Option<PaceNote>,
-    skipped_passes: Option<Arc<dyn Fn(bool) -> u64 + Send + Sync>>,
     /// The ASIO device the stream runs on, which a shared input opens on ([`Player::open_input`]).
     #[cfg(all(windows, feature = "asio"))]
     asio_device: Option<cpal::Device>,
@@ -663,11 +660,52 @@ enum Late {
     Here(Tried),
 }
 
+impl OpenOutput {
+    /// A device that plays nothing, at `rate`, for the tests of an output that answers late.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stand_in(rate: u32) -> OpenOutput {
+        let (tx, rx) = channel();
+        let (_, grx) = channel();
+        let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+        // The stand-in holds the callback's end of the commands, as a stream does: a session that cannot be sent
+        // gives the player no plugin instances.
+        let stream: Held = Box::new(Mutex::new(rx));
+        let (shared, fault, load) = (Shared::new(), Arc::default(), Arc::default());
+        let (name, id) = ("Late device".to_string(), "late".to_string());
+        // No callback has an audio state to hand back: the sender is gone already, so nobody waits for one.
+        let returned = mpsc::channel().1;
+        OpenOutput {
+            shared,
+            stream,
+            returned,
+            tx,
+            grx,
+            fault,
+            load,
+            name,
+            audio_system: None,
+            id,
+            config,
+            extras: extra::Extras::default(),
+            buffer_range: None,
+            running: None,
+            wasapi_mode: None,
+            exclusive_pace: None,
+            #[cfg(all(windows, feature = "asio"))]
+            asio_device: None,
+            #[cfg(all(windows, feature = "asio"))]
+            recovery: None,
+        }
+    }
+}
+
 /// What opening the output device came to.
 enum Tried {
     Opened(Box<OpenOutput>),
-    /// WASAPI Exclusive mode refused or the chosen device was missing; do not fall back.
-    #[cfg(windows)]
+    /// WASAPI Exclusive mode refused or the chosen device was missing; do not fall back. The
+    /// player runs the silent clock and says why ([`Player::open_error`]), also when the answer
+    /// came late ([`Player::late_output`]).
+    #[cfg(not(target_arch = "wasm32"))]
     ExclusiveFailed(String),
     /// The device is there, but no stream configuration starts on it.
     NoStream,
@@ -976,13 +1014,12 @@ impl Player {
     /// worst callback load. A WASAPI Exclusive render pass skipped because the device had no
     /// buffer for it counts as an underrun.
     pub fn health(&self) -> AudioHealth {
-        let mut h = self.fault.health();
-        h.xruns += self.skipped_passes.as_ref().map_or(0, |f| f(false));
-        h
+        self.fault.health()
     }
 
-    /// Dropouts the output device has reported since it opened. Unlike [`Player::health`] this never
-    /// starts over, so two readings tell whether there was one in between.
+    /// Dropouts the output device has reported since it opened (a skipped WASAPI Exclusive render
+    /// pass among them). Unlike [`Player::health`] this never starts over, so two readings tell
+    /// whether there was one in between.
     pub fn dropouts(&self) -> u64 {
         self.fault.dropouts()
     }
@@ -990,9 +1027,7 @@ impl Player {
     /// [`Player::health`] so far, then count afresh (a stress run measures from a take). No
     /// event is lost between the reading and the restart.
     pub fn take_health(&self) -> AudioHealth {
-        let mut h = self.fault.take_health();
-        h.xruns += self.skipped_passes.as_ref().map_or(0, |f| f(true));
-        h
+        self.fault.take_health()
     }
 
     fn side(&self) -> std::sync::MutexGuard<'_, Side> {
@@ -1070,45 +1105,27 @@ impl Player {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn waiting_for_output(session: Arc<Session>, answer: Receiver<bool>) -> Player {
         let rate = session.sample_rate.hz();
-        let open = move || {
-            if answer.recv() != Ok(true) {
-                return Tried::NoDevice;
-            }
-            let (tx, rx) = channel();
-            let (_, grx) = channel();
-            let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
-            // The stand-in holds the callback's end of the commands, as a stream does: a session that cannot be sent
-            // gives the player no plugin instances.
-            let stream: Held = Box::new(Mutex::new(rx));
-            let (shared, fault, load) = (Shared::new(), Arc::default(), Arc::default());
-            let (name, id) = ("Late device".to_string(), "late".to_string());
-            // No callback has an audio state to hand back: the sender is gone already, so nobody waits for one.
-            let returned = mpsc::channel().1;
-            Tried::Opened(Box::new(OpenOutput {
-                shared,
-                stream,
-                returned,
-                tx,
-                grx,
-                fault,
-                load,
-                name,
-                audio_system: None,
-                id,
-                config,
-                extras: extra::Extras::default(),
-                buffer_range: None,
-                running: None,
-                wasapi_mode: None,
-                exclusive_pace: None,
-                skipped_passes: None,
-                #[cfg(all(windows, feature = "asio"))]
-                asio_device: None,
-                #[cfg(all(windows, feature = "asio"))]
-                recovery: None,
-            }))
-        };
+        let open = move || if answer.recv() == Ok(true) { Tried::Opened(Box::new(OpenOutput::stand_in(rate))) } else { Tried::NoDevice };
         // A count of its own: tests that hold their answers back don't make one another wait.
+        Player::open_within(Arc::clone(&session), std::time::Duration::ZERO, &StuckOpens::default(), open).started(session, &StateGenerations::new())
+    }
+
+    /// [`Player::waiting_for_output`] for a WASAPI Exclusive output: `Ok` and the device opens
+    /// (a stand-in that plays nothing) with that [`PaceNote`], if any; `Err` and the device refuses
+    /// the open for that reason.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn waiting_for_exclusive_output(session: Arc<Session>, answer: Receiver<Result<Option<PaceNote>, String>>) -> Player {
+        let rate = session.sample_rate.hz();
+        let open = move || match answer.recv() {
+            Ok(Ok(pace)) => {
+                let mut output = OpenOutput::stand_in(rate);
+                (output.wasapi_mode, output.exclusive_pace) = (Some(devices::WasapiMode::Exclusive), pace);
+                Tried::Opened(Box::new(output))
+            }
+            Ok(Err(e)) => Tried::ExclusiveFailed(e),
+            Err(_) => Tried::NoDevice,
+        };
         Player::open_within(Arc::clone(&session), std::time::Duration::ZERO, &StuckOpens::default(), open).started(session, &StateGenerations::new())
     }
 
@@ -1170,7 +1187,9 @@ impl Player {
     /// this one's place with `session`, whose plugin slots are at `gens` (the engine's, as for
     /// [`Player::with_generations`]: with others, a state read from the new player's instances
     /// would be taken for an older one and dropped). `None` while the device has not answered,
-    /// and when its answer was that it cannot be opened (this player's silent clock then stays).
+    /// and when its answer was that it cannot be opened (this player's silent clock then stays);
+    /// a WASAPI Exclusive open the device refused is a silent clock with its
+    /// [`Player::open_error`], to say why.
     pub fn late_output(&self, session: Arc<Session>, gens: &StateGenerations) -> Option<Player> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1179,7 +1198,8 @@ impl Player {
             }
             let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).take();
             match late {
-                Some(Late::Here(tried @ Tried::Opened(_))) => {
+                // A refused exclusive open gives a silent clock that says why, as an open in time does.
+                Some(Late::Here(tried @ (Tried::Opened(_) | Tried::ExclusiveFailed(_)))) => {
                     let mut late = Player::on(tried, &session);
                     late.keeps_device_rate = self.keeps_device_rate;
                     Some(late.started_after(self.own_values(), session, gens))
@@ -1222,7 +1242,6 @@ impl Player {
                     recovery,
                     wasapi_mode,
                     exclusive_pace,
-                    skipped_passes,
                 } = *output;
                 let player = Player {
                     keeps_device_rate: false,
@@ -1236,7 +1255,6 @@ impl Player {
                     plays: AtomicU64::new(0),
                     side: Arc::new(Mutex::new(new_side(grx).with_device_channels(usize::from(config.channels)))),
                     _stream: Some(stream),
-                    skipped_passes,
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     sync_output: Mutex::default(),
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1273,7 +1291,7 @@ impl Player {
                 player.refresh_unplayable_outputs();
                 player
             }
-            #[cfg(windows)]
+            #[cfg(not(target_arch = "wasm32"))]
             Tried::ExclusiveFailed(e) => {
                 let (tx, rx) = channel();
                 let (gtx, grx) = channel();
@@ -1361,7 +1379,6 @@ impl Player {
             plays: AtomicU64::new(0),
             side,
             _stream: None,
-            skipped_passes: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             sync_output: Mutex::default(),
             #[cfg(all(windows, feature = "asio"))]
@@ -1410,7 +1427,6 @@ impl Player {
             plays: AtomicU64::new(0),
             side,
             _stream: None,
-            skipped_passes: None,
             clock: None,
             returned: mpsc::channel().1,
             held: Mutex::new(None),
@@ -2492,7 +2508,6 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool)
         running,
         wasapi_mode,
         exclusive_pace: None,
-        skipped_passes: None,
         #[cfg(all(windows, feature = "asio"))]
         asio_device,
         #[cfg(all(windows, feature = "asio"))]
@@ -2526,9 +2541,6 @@ impl Drop for Player {
         self.close_editors();
         // Its thread ends by itself, once it sees this.
         self.stop_preview();
-        // The error counter of an exclusive stream shares the stream (WASAPI): let go of it first,
-        // or the stream outlives this call and its audio state is not handed back in time.
-        self.skipped_passes = None;
         // Stops the stream: the taken value is a temporary, dropped at the end of the statement.
         let mut had_output = self._stream.take().is_some();
         // An ASIO output's audio state is shared with its recovery: that goes too, so the state

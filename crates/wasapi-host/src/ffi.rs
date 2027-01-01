@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_OK, WAIT_OBJECT_0};
@@ -511,9 +511,34 @@ fn start(id: &str, req: Request) -> Result<Opened, OpenError> {
     Ok(opened)
 }
 
-fn stream_error(e: &windows::core::Error) -> StreamError {
-    StreamError { gone: crate::is_device_gone(e.code().0 as u32), message: e.to_string() }
+/// Why the stream on endpoint `id` stopped: `gone` when the endpoint is no longer there and
+/// active, whatever the HRESULT (an unplugged interface reports `AUDCLNT_E_RESOURCES_INVALIDATED`
+/// or `AUDCLNT_E_DEVICE_INVALIDATED`, and so can a present one whose format was changed). Asked
+/// on the stream's thread, after its last pass. The endpoint of an interface being unplugged can
+/// still read as active just as its stream fails: after one of those two codes it is looked at
+/// again for up to [`GONE_SETTLE`] before the device counts as still there, unless the stream is
+/// being closed (`stop`). When the endpoint cannot be looked up at all (a COM call failed), it is
+/// taken to be there: a reopen then says why, if it fails.
+fn stream_error(id: &str, e: &windows::core::Error, stop: &AtomicBool) -> StreamError {
+    let active = || match enumerator().and_then(|en| device(&en, id)) {
+        Ok(_) => true,
+        Err(OpenError::NotFound { .. }) => false,
+        Err(_) => true,
+    };
+    let mut present = active();
+    if present && crate::is_device_gone(e.code().0 as u32) {
+        let until = Instant::now() + GONE_SETTLE;
+        while present && Instant::now() < until && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(50));
+            present = active();
+        }
+    }
+    StreamError { gone: !present, message: e.to_string() }
 }
+
+/// How long a stream that stopped with an invalidation code waits for its endpoint to go before it
+/// counts the device as still there (see [`stream_error`]).
+const GONE_SETTLE: Duration = Duration::from_millis(500);
 
 /// The thread's MMCSS "Pro Audio" registration, reverted when dropped.
 struct ProAudio(Option<HANDLE>);
@@ -698,7 +723,7 @@ where
                     skipped.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    on_error(stream_error(&e));
+                    on_error(stream_error(&id, &e, stop));
                     break;
                 }
             }
@@ -881,11 +906,25 @@ fn check_pace(o: &Opened, render: &IAudioRenderClient, stop: &AtomicBool) -> Res
 /// `on_error` hears once why the stream stopped, if it stops by itself. Exclusive mode renders
 /// the whole buffer each period; the shared modes (diagnostics) render what the engine has room
 /// for.
-pub fn open_render<M, F, E>(id: &str, req: Request, make: M, mut on_error: E) -> Result<Stream, OpenError>
+pub fn open_render<M, F, E>(id: &str, req: Request, make: M, on_error: E) -> Result<Stream, OpenError>
 where
     M: FnOnce(&WaveFormat) -> F + Send + 'static,
     F: FnMut(&mut [f32], usize),
     E: FnMut(StreamError) + Send + 'static,
+{
+    open_render_counting(id, req, make, on_error, || {})
+}
+
+/// [`open_render`], and `on_skip` hears each render pass the stream skips because `GetBuffer` had
+/// no packet for it ([`crate::GetBufferFailure::NextPass`]), on the stream's thread as it happens
+/// (also counted in [`Stream::buffer_errors`]). It runs in the render loop: it must not block,
+/// allocate or log.
+pub fn open_render_counting<M, F, E, S>(id: &str, req: Request, make: M, mut on_error: E, mut on_skip: S) -> Result<Stream, OpenError>
+where
+    M: FnOnce(&WaveFormat) -> F + Send + 'static,
+    F: FnMut(&mut [f32], usize),
+    E: FnMut(StreamError) + Send + 'static,
+    S: FnMut() + Send + 'static,
 {
     let id = id.to_owned();
     spawn_stream("wasapi render", move |stop, skipped, opened| {
@@ -921,6 +960,7 @@ where
                     // next event brings the next one.
                     Err(e) if get_buffer_failure(e.code().0 as u32) == GetBufferFailure::NextPass => {
                         skipped.fetch_add(1, Ordering::Relaxed);
+                        on_skip();
                         return Ok(());
                     }
                     Err(e) => return Err(e),
@@ -935,7 +975,7 @@ where
                 unsafe { render.ReleaseBuffer(n, 0) }
             });
             if let Err(e) = done {
-                on_error(stream_error(&e));
+                on_error(stream_error(&id, &e, stop));
                 break;
             }
         }

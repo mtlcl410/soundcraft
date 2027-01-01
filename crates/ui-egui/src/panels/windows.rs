@@ -1634,7 +1634,8 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
 /// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
 /// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
 /// dropouts) and the dropouts the output device reported (`xruns`) since the stream opened.
-/// `xruns` is null when the audio system doesn't report playback dropouts (WASAPI, for one). One
+/// `xruns` is null when the audio system doesn't report playback dropouts (WASAPI Shared mode, for
+/// one; in Exclusive mode the render passes the stream skipped are counted). One
 /// dropout can count in both, so don't add them up. `reset: true` returns the current values, then
 /// clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.

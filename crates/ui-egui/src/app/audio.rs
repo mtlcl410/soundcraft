@@ -228,7 +228,7 @@ impl SoundApp {
         };
         match std::thread::Builder::new().name("audio-output-open".into()).spawn(work) {
             Ok(_) => {
-                self.output_open = Some(OutputOpen { rx, locate: locate_at.is_some(), states, own });
+                self.output_open = Some(OutputOpen { rx, locate: locate_at.is_some(), states, own, reset: None });
                 if exclusive {
                     self.ui.status = crate::localization::text("Opening the audio device in Exclusive mode…").into();
                 }
@@ -255,7 +255,10 @@ impl SoundApp {
         match o.rx.try_recv() {
             Ok(player) => {
                 let locate = o.locate;
-                let (states, own) = self.output_open.take().map(|o| (o.states, o.own)).unzip();
+                let (states, own, reset) = match self.output_open.take() {
+                    Some(o) => (Some(o.states), Some(o.own), o.reset),
+                    None => (None, None, None),
+                };
                 // Playback started meanwhile ran on the silent clock: stop it rather than have
                 // the transport say it plays while the new output does not.
                 if self.is_playing() {
@@ -272,6 +275,9 @@ impl SoundApp {
                     self.restore_refused_plugin_states(&player, &states.before, &states.polled, &states.captured);
                     self.player = Some(player);
                 }
+                if let Some(pending) = reset {
+                    self.say_reset_reopened(&pending);
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -279,6 +285,26 @@ impl SoundApp {
                 log::warn!("audio output: the open thread ended without a player");
                 self.ui.status = crate::localized_format!("No audio output: {e}", e = "the device did not open (see the log)");
             }
+        }
+    }
+
+    /// What came of a reopen after a device reset that opened off the UI thread, as `watch_output`
+    /// says it for the other opens: reopened, or nothing plays (with why the device refused, or
+    /// the note that it runs at a larger buffer, which `note_open_error` said).
+    fn say_reset_reopened(&mut self, pending: &PendingReopen) {
+        let Some(player) = self.player.as_ref() else { return };
+        let silent = player.silent;
+        let note = match (&player.open_error, &player.exclusive_pace) {
+            (Some(e), _) => Some(crate::localized_format!("No audio output: {e}", e = e)),
+            (None, Some(n)) => Some(pace_status(&player.device_name, n)),
+            (None, None) => None,
+        };
+        let said = reset_reopen_status(pending, self.last_take_kept, Some(silent));
+        let said = note.map_or_else(|| said.clone(), |note| format!("{said} {note}"));
+        if silent {
+            self.say_audio_problem(said, pending.recording);
+        } else {
+            self.ui.say(said);
         }
     }
 
@@ -513,8 +539,16 @@ impl SoundApp {
         }
         if let Some(pending) = self.reopen_pending.take() {
             self.reopen_devices(true);
+            // A WASAPI Exclusive output reopens on a thread of its own: what came of it is said
+            // when it arrives (`poll_output_open`).
+            if let Some(open) = self.output_open.as_mut() {
+                let said = reset_reopen_status(&pending, self.last_take_kept, None);
+                open.reset = Some(pending);
+                self.ui.say(said);
+                return;
+            }
             let silent = self.player.as_ref().is_none_or(|p| p.silent);
-            let said = reset_reopen_status(&pending, self.last_take_kept, silent);
+            let said = reset_reopen_status(&pending, self.last_take_kept, Some(silent));
             if silent {
                 // Nothing plays: it stays on the line until the user reconnects.
                 self.say_audio_problem(said, pending.recording);
@@ -997,6 +1031,8 @@ pub(crate) struct OutputOpen {
     states: PluginStates,
     /// The values of their own the plugins of the replaced player had ([`Player::own_values`]).
     own: soundcraft_playback::OwnValues,
+    /// The device reset this open answers, if any: what to say once the player is there.
+    reset: Option<PendingReopen>,
 }
 
 /// The plugin states of the session `before` an output opens, `polled` from the editors, and
@@ -1167,7 +1203,17 @@ impl SoundApp {
         self.recorder_failed &= one_driver_per_process(&self.ui.audio);
         self.attach_midi(&player);
         player.locate(at);
-        let mut said = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
+        // A WASAPI Exclusive open that answered late says why the device refused it, or that it
+        // runs at a larger buffer, as an open in time does (`note_open_error`).
+        let mut said = match (&player.open_error, &player.exclusive_pace) {
+            (Some(e), _) => crate::localized_format!("No audio output: {e}", e = e),
+            (None, Some(note)) => format!(
+                "{} {}",
+                crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name),
+                pace_status(&player.device_name, note)
+            ),
+            (None, None) => crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name),
+        };
         if let Some(lost) = unread_settings_status(&named_plugins(self.engine.session(), &unread)) {
             said = format!("{said} {lost}");
         }
@@ -1381,12 +1427,16 @@ pub(crate) struct PendingReopen {
 /// reset stopped (a take kept, a playback) and which side asked. A reopen that could not start an
 /// output stream falls back to the silent clock, which has no recovery of its own: the user must
 /// reconnect. An input is not opened by the reopen: it opens with the next record or monitor.
-fn reset_reopen_status(pending: &PendingReopen, kept: bool, silent: bool) -> String {
+fn reset_reopen_status(pending: &PendingReopen, kept: bool, silent: Option<bool>) -> String {
     let PendingReopen { cause, side, recording, playing } = pending;
     let then = match (silent, side) {
-        (true, _) => crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
-        (false, ResetSide::Output) => crate::localization::text("SoundCraft reopened it."),
-        (false, ResetSide::Input) => crate::localization::text("SoundCraft reopened the device. The input opens again when you record or monitor."),
+        // Still opening (a WASAPI Exclusive output, on its own thread).
+        (None, _) => crate::localization::text("SoundCraft reopens it in a moment."),
+        (Some(true), _) => crate::localization::text("Use Reconnect audio device in Setup › Playback Engine."),
+        (Some(false), ResetSide::Output) => crate::localization::text("SoundCraft reopened it."),
+        (Some(false), ResetSide::Input) => {
+            crate::localization::text("SoundCraft reopened the device. The input opens again when you record or monitor.")
+        }
     };
     match side {
         ResetSide::Output => output_status(*recording, kept, *playing, cause, then),
@@ -2411,9 +2461,9 @@ mod reset_tests {
         // The reopen falls back to the silent clock when no output stream starts: then nothing
         // plays, and the status line says to reconnect instead of "SoundCraft reopened it.".
         let idle = pending(ResetSide::Output, false, false);
-        assert_eq!(reset_reopen_status(&idle, true, false), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
+        assert_eq!(reset_reopen_status(&idle, true, Some(false)), "Audio output: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it.");
         assert_eq!(
-            reset_reopen_status(&idle, true, true),
+            reset_reopen_status(&idle, true, Some(true)),
             "Audio output: “Model Mixer ASIO” asked to be reopened. Use Reconnect audio device in Setup › Playback Engine."
         );
     }
@@ -2421,19 +2471,19 @@ mod reset_tests {
     #[test]
     fn a_reset_reopen_keeps_what_it_stopped_and_which_side_asked() {
         assert_eq!(
-            reset_reopen_status(&pending(ResetSide::Output, true, true), true, false),
+            reset_reopen_status(&pending(ResetSide::Output, true, true), true, Some(false)),
             "Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there. SoundCraft reopened it."
         );
         assert_eq!(
-            reset_reopen_status(&pending(ResetSide::Output, false, true), true, false),
+            reset_reopen_status(&pending(ResetSide::Output, false, true), true, Some(false)),
             "Playback stopped: “Model Mixer ASIO” asked to be reopened. SoundCraft reopened it."
         );
         // An input's reset is not an output problem, and the reopen leaves the input to open with
         // the next record or monitor.
-        let input = reset_reopen_status(&pending(ResetSide::Input, false, false), true, false);
+        let input = reset_reopen_status(&pending(ResetSide::Input, false, false), true, Some(false));
         assert!(input.starts_with("Audio input: “Model Mixer ASIO” asked to be reopened."), "{input}");
         assert!(!input.contains("SoundCraft reopened it."), "{input}");
-        let take = reset_reopen_status(&pending(ResetSide::Input, true, true), true, false);
+        let take = reset_reopen_status(&pending(ResetSide::Input, true, true), true, Some(false));
         assert!(take.starts_with("Recording stopped: “Model Mixer ASIO” asked to be reopened. The take is kept up to there."), "{take}");
     }
 
@@ -2852,6 +2902,33 @@ mod audio_input_tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(!app.player.as_ref().unwrap().output_pending(), "the output has answered");
+    }
+
+    /// A WASAPI Exclusive open that answers after the time limit says what an open in time says:
+    /// why the device refused it, or that it runs at a larger buffer.
+    #[test]
+    fn a_late_exclusive_answer_says_why_it_refused_or_its_pace() {
+        let note = soundcraft_playback::PaceNote { slow_frames: 144, event_interval_hns: 53_333, ratio: 0.5625, running: 256, keeps_up: true };
+        for answer in [Err("the device refused the format".to_string()), Ok(Some(note))] {
+            let engine = soundcraft_engine::Engine::default();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let player = soundcraft_playback::Player::waiting_for_exclusive_output(engine.session_arc(), rx);
+            let mut app = crate::SoundApp::new(engine, Some(player), crate::Services::default());
+            tx.send(answer.clone()).unwrap();
+            wait_for_output(&mut app);
+            let status = app.ui.status.clone();
+            match answer {
+                Err(e) => {
+                    assert!(status.starts_with(&format!("No audio output: {e}")), "{status}");
+                    let player = app.player.as_ref().unwrap();
+                    assert!(player.silent && player.open_error.as_deref() == Some(e.as_str()));
+                }
+                Ok(_) => {
+                    assert!(status.starts_with("Audio output: “Late device” has answered and is in use."), "{status}");
+                    assert!(status.contains(&super::pace_status("Late device", &note)), "{status}");
+                }
+            }
+        }
     }
 
     /// The output a failed shared ASIO capture took down can take longer than the time limit to
@@ -3309,6 +3386,51 @@ mod open_tests {
         while app.player.is_none() && Instant::now() < until {
             app.poll_output_open();
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A device reset on a WASAPI Exclusive output reopens it on a thread of its own. Meanwhile the
+    /// status says it is being reopened, not to use Reconnect; once it is there, that it was
+    /// reopened, or why nothing plays.
+    #[test]
+    fn an_exclusive_reset_says_what_came_of_the_reopen() {
+        for answer in [Ok(None), Err("the device refused the format".to_string())] {
+            let engine = soundcraft_engine::Engine::default();
+            let mut app = SoundApp::new(engine, None, Services::default());
+            let (gate_tx, gate_rx) = channel::<()>();
+            let (gate, reply) = (Mutex::new(gate_rx), Mutex::new(Some(answer.clone())));
+            app.output_opener = OutputOpener {
+                open: Arc::new(move |session, _, _| {
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                    let (tx, rx) = channel();
+                    let _ = tx.send(reply.lock().unwrap().take().unwrap_or(Ok(None)));
+                    let waiting = Player::waiting_for_exclusive_output(Arc::clone(&session), rx);
+                    let until = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        if let Some(player) = waiting.late_output(Arc::clone(&session), &Default::default()) {
+                            return player;
+                        }
+                        if Instant::now() > until {
+                            return waiting;
+                        }
+                        std::thread::yield_now();
+                    }
+                }),
+                off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
+            };
+            app.ui.audio = exclusive();
+            let cause = "“Model 12” asked to be reopened".to_string();
+            app.reopen_pending = Some(super::PendingReopen { cause, side: super::ResetSide::Output, recording: false, playing: false });
+            app.watch_output();
+            assert!(app.output_opening(), "the reopen runs on its own thread");
+            assert!(app.ui.status.contains("SoundCraft reopens it in a moment.") && !app.ui.status.contains("Reconnect"), "{}", app.ui.status);
+            let _ = gate_tx.send(());
+            wait_for_player(&mut app);
+            let status = app.ui.status.clone();
+            match answer {
+                Ok(_) => assert!(status.ends_with("SoundCraft reopened it."), "{status}"),
+                Err(e) => assert!(status.contains("Use Reconnect audio device") && status.contains(&e), "{status}"),
+            }
         }
     }
 

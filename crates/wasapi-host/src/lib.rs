@@ -42,7 +42,7 @@ pub mod period;
 mod ffi;
 
 #[cfg(windows)]
-pub use ffi::{Stream, endpoint_formats, endpoints, now_100ns, open_capture, open_render, supports_exclusive};
+pub use ffi::{Stream, endpoint_formats, endpoints, now_100ns, open_capture, open_render, open_render_counting, supports_exclusive};
 pub use format::{Sample, WaveFormat, Width};
 
 /// Capture or render.
@@ -175,7 +175,9 @@ impl std::error::Error for OpenError {}
 /// Why a running stream stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamError {
-    /// The device went away ([`is_device_gone`]): only a new stream can restore it.
+    /// The endpoint is no longer there and active: only a new stream, once it is back, can
+    /// restore it. False when it is still there (a reset, a format the system invalidated, a
+    /// failed call), so a new stream can be opened on it at once.
     pub gone: bool,
     pub message: String,
 }
@@ -186,8 +188,9 @@ pub const AUDCLNT_E_DEVICE_INVALIDATED: u32 = 0x8889_0004;
 /// running exclusive stream returns when its USB interface is unplugged.
 pub const AUDCLNT_E_RESOURCES_INVALIDATED: u32 = 0x8889_0026;
 
-/// Whether a running stream's HRESULT means its device is gone, so only a new stream (after the
-/// device is back) can restore it.
+/// Whether a running stream's HRESULT can mean its device went away (an unplugged interface). It
+/// can also come for a device that is still there, so a stopped stream also asks whether its
+/// endpoint is still active (`StreamError::gone`, Windows).
 pub fn is_device_gone(hresult: u32) -> bool {
     matches!(hresult, AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
 }

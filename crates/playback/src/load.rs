@@ -84,6 +84,13 @@ impl LoadMeter {
         Self { reports_xruns: host.is_some_and(reports_output_xruns), ..Self::default() }
     }
 
+    /// A meter for a stream that reports its own dropouts whatever the audio system (a WASAPI
+    /// Exclusive output counts the render passes it skipped), so a count of 0 means there were none.
+    #[cfg(any(windows, test))]
+    pub(crate) fn reporting_xruns() -> Self {
+        Self { reports_xruns: true, ..Self::default() }
+    }
+
     /// One callback: `busy` seconds rendering `audio` seconds of output. Audio thread only.
     pub(crate) fn record(&self, w: &mut LoadWindow, busy: f64, audio: f64) {
         if !(audio > 0.0 && audio.is_finite() && busy.is_finite() && busy >= 0.0) {

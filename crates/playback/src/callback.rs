@@ -101,6 +101,15 @@ impl Fault {
         }
     }
 
+    /// A WASAPI Exclusive render pass was skipped because the device had no buffer for it
+    /// (`AUDCLNT_E_BUFFER_ERROR`): counted as an underrun the device reported, in the health and in
+    /// the dropouts. Lock-free; the stream's thread.
+    #[cfg(any(windows, test))]
+    pub(crate) fn note_skipped_pass(&self) {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+        self.dropouts.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A new Play starts: a stall or a slow clock is told again if it is still there. A bug, a
     /// lost device and a reset stay told once.
     pub(crate) fn playing_again(&self) {
@@ -254,7 +263,8 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
 /// guarded like the other outputs, and counted in `fault`'s health and in `load` at that length.
 /// The stream hands it the packet and the channels it opened with (`opened`, with the rate).
 /// The mix learns those channels here, and each packet when it was asked for: without that time
-/// no record stamp is made, and a take is not moved by the delay compensation.
+/// no record stamp is made, and a take is not moved by the delay compensation. The MIDI outputs
+/// learn that time too, with no latency report.
 #[cfg(any(windows, test))]
 pub(crate) fn render_callback(
     mut state: super::ReturnedOnDrop,
@@ -267,16 +277,53 @@ pub(crate) fn render_callback(
         state.set_hardware_channels(opened.0.max(1));
     }
     let mut window = super::load::LoadWindow::default();
+    // No latency report comes with a packet: the MIDI outputs' timeline runs on the callback's
+    // time, and their diagnostics see each callback, as with a cpal stream that reports none.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut stream_lead = super::sync_clock::StreamLead::default();
     move |out: &mut [f32], channels: usize| {
         crate::mark_audio_thread();
         let started = std::time::Instant::now();
         let channels = channels.max(1);
         let Some(state) = state.state() else { return };
         state.callback_at = Some(started);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            state.device_timing = Some(stream_lead.observe(started, None));
+            state.device_buffer_frames = out.len() / channels;
+        }
         guarded_block(&fault, &shared, out, |d| state.fill(d, channels));
         let (took, frames) = (started.elapsed(), out.len() / channels);
         load.record(&mut window, took.as_secs_f64(), frames as f64 / rate);
         fault.note_callback(took, frames, rate);
+    }
+}
+
+/// What a WASAPI Exclusive output's stream thread does when it skips a render pass because the
+/// device had no buffer for it: an underrun in `fault` (the health, and the dropouts a recording
+/// checks) and in `load` (System Usage). The output's frame clock is left as it is: no frames went
+/// out, and a period the device played without them is a gap in the song, which a take follows
+/// as after any other lost block (see `drift`). Lock-free and allocation-free.
+#[cfg(any(windows, test))]
+pub(crate) fn exclusive_skip(fault: Arc<Fault>, load: Arc<super::load::LoadMeter>) -> impl FnMut() + Send + 'static {
+    move || {
+        fault.note_skipped_pass();
+        load.note_xrun();
+    }
+}
+
+/// What a WASAPI Exclusive output does when its stream stops by itself, as the other outputs do
+/// on a lost stream: on a device that is still there (`gone` false: a reset, a format the
+/// system invalidated, a failed call) the UI reopens it, as for cpal's `StreamInvalidated`;
+/// a device that went away waits for Reconnect. Either way the output latency is no longer
+/// known and a running latency probe ends. Called once, on the stream's thread after its last
+/// pass; the caller logs the reason.
+#[cfg(any(windows, test))]
+pub(crate) fn exclusive_stopped(fault: Arc<Fault>, shared: Arc<Shared>) -> impl FnMut(bool) + Send + 'static {
+    move |gone| {
+        fault.note_lost(!gone);
+        shared.output_latency.lose();
+        shared.probe.interrupt(true);
     }
 }
 

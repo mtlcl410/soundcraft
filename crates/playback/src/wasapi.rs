@@ -2,7 +2,6 @@
 //! device, what Windows says about its formats, and the exclusive output stream.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 
 use soundcraft_dsp::Plugin;
@@ -46,7 +45,9 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
     let (gtx, grx) = channel();
     let (back, returned) = mpsc::channel();
     let fault = Arc::new(Fault::default());
-    let load = Arc::new(load::LoadMeter::new(Some("WASAPI")));
+    // The stream counts the render passes it skips: with none, System Usage shows 0 dropouts, not
+    // "not reported".
+    let load = Arc::new(load::LoadMeter::reporting_xruns());
     // Only the chosen device: a missing one is not replaced by the default (see `devices::choose`).
     let opened = match devices::exclusive_device(host, cfg.output.as_deref(), true) {
         Ok(Some(device)) => open_stream(&device, (rate, cfg.buffer_size), (rx, gtx, back), &shared, session, (&fault, &load)),
@@ -63,10 +64,6 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                 f.channels,
                 f.sample.describe()
             );
-            let stream = Arc::new(stream);
-            let counter = Arc::clone(&stream);
-            let skipped_passes = Some(Arc::new(move |take: bool| if take { counter.take_buffer_errors() } else { counter.buffer_errors() })
-                as Arc<dyn Fn(bool) -> u64 + Send + Sync>);
             let stream: Held = Box::new(stream);
             let config = cpal::StreamConfig {
                 channels: f.channels,
@@ -99,7 +96,6 @@ pub(crate) fn try_output(host: &cpal::Host, shared: Arc<Shared>, session: &Arc<S
                     running: n.running,
                     keeps_up: n.keeps_up,
                 }),
-                skipped_passes,
                 #[cfg(feature = "asio")]
                 asio_device: None,
                 #[cfg(feature = "asio")]
@@ -126,7 +122,9 @@ fn open_stream(
     let name = devices::device_name(device).unwrap_or_else(|| "Audio device".into());
     let (id, audio_system) = (devices::device_id(device), devices::system_of(device));
     let endpoint = endpoint_id(device)?;
-    let (sh, sess, failed, gone) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault), Arc::clone(fault));
+    let (sh, sess, failed) = (Arc::clone(shared), Arc::clone(session), Arc::clone(fault));
+    let on_skip = crate::callback::exclusive_skip(Arc::clone(fault), Arc::clone(load));
+    let mut stopped = crate::callback::exclusive_stopped(Arc::clone(fault), Arc::clone(shared));
     let load = Arc::clone(load);
     // As wide as the mix plays (the main output's channels, at least stereo), as the shared-mode
     // output opens: the callback writes only those, so wider would only take more of the driver.
@@ -136,11 +134,13 @@ fn open_stream(
         crate::callback::render_callback(state, sh, (failed, load), (usize::from(f.channels), f64::from(f.rate)))
     };
     let on_error = move |e: StreamError| {
-        // The stream thread has ended: only a reconnect brings the output back.
-        gone.gone.store(true, Ordering::Relaxed);
+        // The stream thread has ended: a device still there is reopened, as after a reset; one
+        // that went away waits for Reconnect.
+        crate::mark_audio_thread();
+        stopped(e.gone);
         log::warn!("audio stream error: {} (device gone: {})", e.message, e.gone);
     };
     let req = soundcraft_wasapi_host::Request::exclusive(Some(rate), buffer).with_width(width);
-    let stream = soundcraft_wasapi_host::open_render(&endpoint, req, make, on_error).map_err(|e| e.to_string())?;
+    let stream = soundcraft_wasapi_host::open_render_counting(&endpoint, req, make, on_error, on_skip).map_err(|e| e.to_string())?;
     Ok((stream, name, id, audio_system))
 }

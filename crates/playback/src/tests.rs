@@ -1922,6 +1922,83 @@ fn an_exclusive_outputs_callbacks_are_measured() {
     assert!(taken.measured && taken.callbacks == 1 && (taken.buffer_ms - 3.0).abs() < 1e-3, "{taken:?}");
 }
 
+/// A WASAPI Exclusive render pass skipped because the device had no buffer for it is a dropout:
+/// in `audio.health`, in the dropouts a recording checks, and in System Usage, which shows 0 (not
+/// "unknown") while there were none.
+#[test]
+fn an_exclusive_outputs_skipped_pass_counts_as_a_dropout() {
+    let (fault, load) = (Arc::new(Fault::default()), Arc::new(load::LoadMeter::reporting_xruns()));
+    assert_eq!(load.snapshot().xruns, Some(0), "the exclusive stream reports its dropouts");
+    let mut skip = callback::exclusive_skip(Arc::clone(&fault), Arc::clone(&load));
+    skip();
+    skip();
+    assert_eq!(fault.dropouts(), 2);
+    assert_eq!(fault.health().xruns, 2);
+    assert_eq!(load.take().xruns, Some(2));
+    assert_eq!(fault.take_health().xruns, 2);
+    assert_eq!(fault.dropouts(), 2, "a recording's own count goes on");
+}
+
+/// A WASAPI Exclusive stream that stops by itself on a device that is still there is a reset,
+/// which the UI reopens at once, as with cpal's `StreamInvalidated`; on a device that went away,
+/// a lost device. Either way a running latency probe ends and no output latency is known.
+#[test]
+fn an_exclusive_stream_that_stops_is_a_reset_unless_its_device_is_gone() {
+    for (gone, want) in [(false, OutputTrouble::Reset), (true, OutputTrouble::Gone)] {
+        let (fault, shared) = (Arc::new(Fault::default()), Shared::new());
+        shared.output_latency.observe(Some(std::time::Duration::from_millis(5)), 256, 48_000);
+        let mut stopped = callback::exclusive_stopped(Arc::clone(&fault), Arc::clone(&shared));
+        stopped(gone);
+        assert!(fault.lost(), "gone: {gone}");
+        assert_eq!(fault.trouble(None), Some(want), "gone: {gone}");
+        assert!(shared.probe.changed(), "gone: {gone}: the latency probe ends");
+        assert_eq!(shared.output_latency.get(), None, "gone: {gone}");
+    }
+}
+
+/// The MIDI outputs' diagnostics see a WASAPI Exclusive output's callbacks: the lead is known to
+/// be unknown (no report comes with a packet), not left unobserved.
+#[test]
+fn an_exclusive_output_tells_the_midi_outputs_its_callbacks() {
+    use crate::sync_clock::{CallbackMetrics, Publisher, View};
+    let (st, tx) = audio_output_state_with(soundcraft_model::ChannelFormat::Stereo, vec![vec![0.0; 4_800]; 2], |_| {});
+    let (view, metrics) = (View::default(), Arc::new(CallbackMetrics::default()));
+    tx.send(Cmd::Clock(Some(Publisher::new(view.clone(), Arc::clone(&metrics))))).unwrap();
+    let mut render = exclusive_render(st, Arc::default(), Arc::default(), 2);
+    for _ in 0..3 {
+        render(&mut [0.0; 2 * 144], 2);
+    }
+    assert_eq!(metrics.lead(), (None, crate::OutputLeadSource::Unknown));
+    assert!(view.lock().unwrap().read(std::time::Instant::now(), false, 0).0.is_some(), "the blocks are published");
+}
+
+/// An exclusive open that answers after the time limit still says why the device refused it, and
+/// still carries the note that it runs at a larger buffer.
+#[test]
+fn a_late_exclusive_answer_keeps_the_refusal_and_the_pace_note() {
+    let note = PaceNote { slow_frames: 144, event_interval_hns: 53_333, ratio: 0.5625, running: 256, keeps_up: true };
+    for answer in [Err("the device refused".to_string()), Ok(Some(note))] {
+        let session = Arc::new(Session::default());
+        let (tx, rx) = channel();
+        let player = Player::waiting_for_exclusive_output(Arc::clone(&session), rx);
+        assert!(player.output_pending());
+        tx.send(answer.clone()).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let late = loop {
+            if let Some(late) = player.late_output(Arc::clone(&session), &StateGenerations::new()) {
+                break late;
+            }
+            assert!(player.output_pending() && std::time::Instant::now() < until, "{answer:?}: no player came");
+            std::thread::yield_now();
+        };
+        assert_eq!(late.wasapi_mode, Some(devices::WasapiMode::Exclusive), "{answer:?}");
+        match answer {
+            Err(e) => assert!(late.silent && late.open_error == Some(e), "{:?}", late.open_error),
+            Ok(pace) => assert!(!late.silent && late.open_error.is_none() && late.exclusive_pace == pace),
+        }
+    }
+}
+
 #[test]
 fn resampling_at_a_short_block_edge_does_not_mix_in_stale_frames() {
     use soundcraft_model::ChannelFormat;
@@ -8605,7 +8682,6 @@ fn opened_output(closed: &Arc<AtomicBool>) -> (Tried, Receiver<Cmd>, Sender<Vec<
         running: Some(512),
         wasapi_mode: None,
         exclusive_pace: None,
-        skipped_passes: None,
         #[cfg(all(windows, feature = "asio"))]
         asio_device: None,
         #[cfg(all(windows, feature = "asio"))]
