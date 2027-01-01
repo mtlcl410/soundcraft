@@ -156,9 +156,11 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   preference do not apply to it (they are for what the clips play), as in an established DAW.
 - Several record-enabled tracks that take the same input each send it to their own output. Two
   tracks on the same port and channel send it there once.
-- All Notes Off or All Sound Off from your keyboard ends the notes you hold through thru from that
-  keyboard and channel, each with its own Note-Off. It is not sent on as it is, so the clips'
-  notes and another keyboard's on the same port and channel go on.
+- All Notes Off or All Sound Off from your keyboard (or a mode message, which implies All Notes
+  Off) ends the notes you hold through thru from that keyboard and channel, each with its own
+  Note-Off; All Sound Off also lifts the sustain pedal you hold there. The message itself goes out
+  only where another keyboard holds no note or pedal through thru on that port and channel, so a
+  panic button still quiets a note thru did not start, and another player's notes go on.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
   the Note-Off only when the later of the two ends, since a device ends notes by key, and a key

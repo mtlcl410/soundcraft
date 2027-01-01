@@ -10,15 +10,23 @@
 //!
 //! [`Thru`] keeps the notes it started on each destination, with the input port, channel and key
 //! that hold them (the *owner*), and the sustain pedals it put down. A key's release ends its
-//! note where its note-on went; All Notes Off and All Sound Off from an input end the notes its
-//! port and channel hold, each with its Note-Off, and are not sent on as they are. A destination hears a Note-Off when the last owner of the key
+//! note where its note-on went. A destination hears a Note-Off when the last owner of the key
 //! there lets go, and not while the clips also sound that key there (the port's clip encoder ends
-//! it then; the MIDI output worker keeps the two apart, see `sync_output.rs`). Notes and pedals are let go of by Thru itself when their owner no longer
-//! reaches the destination ([`Thru::follow`]: the track was taken out of record, muted, routed
-//! elsewhere, its input changed, MIDI Thru switched off), when their input port lost events
-//! ([`Thru::release_ports`]: those that arrived up to the loss), when their output port loses its last route and closes, or is
-//! closed as no longer listed or bound to another port now ([`Thru::release_dest`]), and on Stop and All MIDI Notes Off ([`Thru::release_all`]); a key
-//! released after that sends nothing more.
+//! it then; the MIDI output worker keeps the two apart, see `sync_output.rs`).
+//!
+//! All Sound Off, All Notes Off and the mode messages that imply it (controllers 120 and 123 to
+//! 127) are for their owner: they end the notes its port and channel hold, each with its Note-Off
+//! (All Sound Off lifts its pedal too), and go out as they are only where no other owner holds a
+//! note or the pedal, so a panic button still quiets a note Thru did not start.
+//!
+//! Notes and pedals are let go of by Thru itself when their owner no longer reaches the
+//! destination ([`Thru::follow`]: the track was taken out of record, muted, routed elsewhere, its
+//! input changed, MIDI Thru switched off), when their input port lost events
+//! ([`Thru::release_ports`]: those that arrived up to the loss), when their output port loses its
+//! last route and closes, or is closed as no longer listed or bound to another port now
+//! ([`Thru::release_dest`]), when the transport stops and on All MIDI Notes Off
+//! ([`Thru::release_all`]), and on the user's Stop, what arrived up to it
+//! ([`Thru::release_before`]); a key released after that sends nothing more.
 //!
 //! This runs on the MIDI output worker, which owns the ports, not on the audio callback. Routing a
 //! message copies the names of its destination ports ([`destinations`]), and a Note-On or a pedal
@@ -145,11 +153,23 @@ impl Thru {
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
             return;
         }
-        if kind == 0xB0 && (data1 == 120 || data1 == 123) {
-            // All Sound Off, All Notes Off: channel messages, so for this owner. They end the
-            // notes its port and channel started, where they went, as the keys' releases would;
-            // another input's notes on the same destination go on.
-            self.release_where(|h| h.port == e.port && h.channel == channel, 0, send);
+        if kind == 0xB0 && (data1 == 120 || data1 >= 123) {
+            // All Sound Off, All Notes Off and the mode messages: for this owner (see the module
+            // text). Its notes end where they went, as the keys' releases would.
+            let mine = |port: u8, ch: u8| port == e.port && ch == channel;
+            self.release_where(|h| mine(h.port, h.channel), 0, send);
+            if data1 == 120 {
+                self.lift_where(|p| mine(p.port, p.channel), send);
+            }
+            let mut targets = std::mem::take(&mut self.targets);
+            destinations(s, names, at, e.port, channel, &mut targets);
+            for (dest, out) in &targets {
+                let here = |d: &str, o: u8| d == dest && o == *out;
+                if !self.held.iter().any(|h| here(&h.dest, h.out)) && !self.pedals.iter().any(|p| here(&p.dest, p.out)) {
+                    send(dest, &[0xB0 | out, data1, data2]);
+                }
+            }
+            self.targets = targets;
             return;
         }
         if e.echo {
@@ -249,10 +269,17 @@ impl Thru {
         self.lift_where(|p| lost & midi_port_bit(p.port) != 0 && p.arrived <= lost_at(p.port), send);
     }
 
-    /// Every note off, then every pedal up (Stop, All MIDI Notes Off).
+    /// Every note off, then every pedal up (the transport stopping, All MIDI Notes Off).
     pub(crate) fn release_all(&mut self, send: &mut dyn FnMut(&str, &[u8])) {
         self.release_where(|_| true, 0, send);
         self.lift_where(|_| true, send);
+    }
+
+    /// The user's Stop at `at` on the feed's clock: every note and pedal that arrived up to then
+    /// ends. One pressed after it, sent on before the worker heard of the Stop, stays held.
+    pub(crate) fn release_before(&mut self, at: i64, send: &mut dyn FnMut(&str, &[u8])) {
+        self.release_where(|h| h.arrived <= at, 0, send);
+        self.lift_where(|p| p.arrived <= at, send);
     }
 
     /// Every note off and pedal up on `dest`, whose port closes: it lost its last route, is no

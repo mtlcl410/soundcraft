@@ -641,7 +641,7 @@ fn stopping_an_already_stopped_presentation_does_not_expect_another_transition()
     assert!(matches!(requests.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
     // The user's Stop tells MIDI Thru, stopped or not.
     output.release_thru();
-    assert!(matches!(requests.try_recv(), Ok(Update::ThruStop)));
+    assert!(matches!(requests.try_recv(), Ok(Update::ThruStop(i64::MAX))));
 }
 
 /// The user's Stop and All MIDI Notes Off mark where the live input queued for MIDI Thru stands:
@@ -703,7 +703,7 @@ fn a_stop_while_stopped_ends_what_thru_holds() {
     feed.receive(0, &[0xB0, 64, 127]);
     assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0x93, 60, 100]);
     assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), [0xB3, 64, 127]);
-    tx.send(Update::ThruStop).unwrap();
+    tx.send(Update::ThruStop(feed.clock())).unwrap();
     worker.unpark();
     let mut ended = [got.recv_timeout(Duration::from_secs(2)).unwrap(), got.recv_timeout(Duration::from_secs(2)).unwrap()];
     ended.sort();

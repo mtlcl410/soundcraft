@@ -288,22 +288,47 @@ fn a_loss_ends_only_what_arrived_up_to_it() {
     assert!(thru.holds());
 }
 
-/// All Notes Off and All Sound Off from a keyboard end only the notes it started through Thru,
-/// with their Note-Offs: another input's note on the same destination goes on, and a later
-/// press and release of the same key still go out.
+/// All Notes Off and All Sound Off from a keyboard end the notes it started through Thru, with
+/// their Note-Offs, and go out as they are only where no other input holds a note: another
+/// input's note on the same destination goes on, and a later press and release of the same key
+/// still go out. With nothing else held there, the panic button reaches the device (a note Thru
+/// did not start, a clip's stuck note); All Sound Off lifts the pedal the input holds as well.
 #[test]
-fn all_notes_off_from_an_input_ends_only_its_own_notes() {
+fn all_notes_off_from_an_input_ends_its_own_notes_and_reaches_the_device_where_nothing_else_is_held() {
     let (mut s, names) = (session(), names());
     track(&mut s, TrackKind::Midi, "SYN", 0);
-    for cc in [123, 120] {
+    for cc in [123, 120, 124] {
         let mut thru = Thru::default();
         let wire = play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 62, 100), ev(1, 0x90, 64, 100), ev(0, 0xB0, cc, 0)]);
         let mut ended = wire[3..].to_vec();
         ended.sort();
-        assert_eq!(ended, [w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 62, 0])], "CC {cc}");
+        assert_eq!(ended, [w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 62, 0])], "CC {cc}: not sent on while Pads holds a key");
         assert!(thru.holds(), "CC {cc}: the other input's note is still held");
         let wire = play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0), ev(0, 0x90, 60, 90), ev(0, 0x80, 60, 0), ev(1, 0x80, 64, 0)]);
         assert_eq!(wire, [w("SYN", &[0x90, 60, 90]), w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 64, 0])], "CC {cc}");
         assert!(!thru.holds());
+        // Nothing else held: it goes out as it is.
+        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, cc, 0)]), [w("SYN", &[0xB0, cc, 0])], "CC {cc}");
     }
+    // All Sound Off with the pedal down: the note ends, the pedal goes up, then the message.
+    let mut thru = Thru::default();
+    let wire = play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 64, 127), ev(0, 0xB0, 120, 0)]);
+    assert_eq!(wire[2..], [w("SYN", &[0x80, 60, 0]), w("SYN", &[0xB0, 64, 0]), w("SYN", &[0xB0, 120, 0])]);
+    assert!(!thru.holds());
+}
+
+/// The user's Stop ends what arrived up to it; a key pressed after it, which the worker sent on
+/// before it heard of the Stop, stays held until its own release.
+#[test]
+fn a_stop_ends_only_what_arrived_before_it() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    let mut wire = Wire::new();
+    let mut send = |d: &str, m: &[u8]| wire.push((d.to_owned(), m.to_vec()));
+    thru.route(&s, &names, 0, 100, &ev(0, 0x90, 60, 100), &mut send);
+    thru.route(&s, &names, 0, 300, &ev(0, 0x90, 62, 100), &mut send);
+    thru.release_before(200, &mut send);
+    assert_eq!(wire[2..], [w("SYN", &[0x80, 60, 0])]);
+    assert!(thru.holds(), "the key pressed after the Stop");
 }

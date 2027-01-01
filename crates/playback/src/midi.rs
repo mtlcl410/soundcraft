@@ -1185,10 +1185,14 @@ impl MidiFeed {
 
     /// The user pressed Stop or All MIDI Notes Off, which let go of what Thru holds: a key press or
     /// pedal down queued up to now is not sent on after it ([`Self::next_thru`]), as nothing would
-    /// end it. What arrives later plays. As for a loss, one with the stamp of the Stop counts as
-    /// before it.
-    pub(crate) fn thru_stop(&self) {
-        self.thru.stopped_at.fetch_max(self.now(), Ordering::AcqRel);
+    /// end it. What arrives later plays (a Stop ends only what arrived up to it; All MIDI Notes Off
+    /// ends all Thru holds when the worker gets to it). As for a loss, one with the stamp of the Stop counts as
+    /// before it. Returns when the Stop was, on that clock: Thru lets go of what arrived up to
+    /// then ([`crate::thru::Thru::release_before`]).
+    pub(crate) fn thru_stop(&self) -> i64 {
+        let now = self.now();
+        self.thru.stopped_at.fetch_max(now, Ordering::AcqRel);
+        now
     }
 
     /// Worker: whether live events are waiting for it.

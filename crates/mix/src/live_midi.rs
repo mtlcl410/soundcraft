@@ -696,7 +696,8 @@ impl LiveNotes {
     /// was reset, which cleared its controllers too: they are to be set again when it next plays.
     pub(crate) fn drop_auditions(&mut self, inst: Option<&mut dyn Plugin>) -> bool {
         let freed = std::mem::take(&mut self.audition);
-        let rang = self.audition_tail > 0 || self.audition_ringing || std::mem::take(&mut self.release_owed);
+        let owed = std::mem::take(&mut self.release_owed);
+        let rang = self.audition_tail > 0 || self.audition_ringing || owed;
         self.audition_tail = 0;
         self.end_ringing();
         if let Some(inst) = inst {

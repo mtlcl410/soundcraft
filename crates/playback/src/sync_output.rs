@@ -178,9 +178,11 @@ enum Update {
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
-    /// The user pressed Stop: MIDI Thru lets go of what it holds, as it does when the transport
-    /// stops ([`Output::release_thru`]).
-    ThruStop,
+    /// The user pressed Stop at this time on the live input's clock ([`MidiFeed::clock`]): MIDI
+    /// Thru lets go of what arrived up to then, as it does when the transport stops
+    /// ([`Output::release_thru`]). A key pressed after it, which the worker may have sent on
+    /// already, stays held.
+    ThruStop(i64),
 }
 impl Output {
     pub(crate) fn restore_port_ids(&self, ids: &BTreeMap<String, String>) {
@@ -312,11 +314,9 @@ impl Output {
     /// stopped already or its stop is never published (the audio device went away). A key press
     /// that arrived before it and still waits for the worker does not sound after it.
     pub(crate) fn release_thru(&self) {
-        if let Some(f) = &self.feed {
-            f.thru_stop();
-        }
+        let at = self.feed.as_ref().map_or(i64::MAX, |f| f.thru_stop());
         if let Some((tx, _)) = &self.worker {
-            let _ = tx.send(Update::ThruStop);
+            let _ = tx.send(Update::ThruStop(at));
         }
     }
     pub(crate) fn trouble(&self) -> Option<String> {
@@ -831,6 +831,12 @@ impl LiveThru {
             self.thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
         }
     }
+    /// The thru notes off and pedals up that arrived up to `at` (the user's Stop).
+    fn release_before<C: SyncPort>(&mut self, at: i64, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+        if let Some(f) = &self.feed {
+            self.thru.release_before(at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+    }
     /// Send what arrived, and let go of what lost ports, a Stop or a change of the session end.
     fn service<C: SyncPort>(&mut self, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, session: &Session, view: &View, now: Instant) {
         let Some(f) = &self.feed else { return };
@@ -1166,7 +1172,7 @@ fn drive_ports<C: SyncPort>(
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
-                Update::ThruStop => live.release_all(&mut ports, &stats),
+                Update::ThruStop(at) => live.release_before(at, &mut ports, &stats),
                 Update::Wake(before, stop) => {
                     // A Stop the callback has not answered yet still ends the notes, by its own
                     // deadline, when another command follows it.
