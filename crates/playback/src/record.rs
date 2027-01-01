@@ -2848,6 +2848,41 @@ mod tests {
         r.finish();
     }
 
+    /// A take from stop that waited for a held-up callback is kept in time with the output once it
+    /// is armed on the retry, as one armed at once is. It is followed from where it was armed: the
+    /// follower's first frame is the first the input brings after the arming, at the playhead
+    /// returned then, and what an earlier take followed or left out, and the held callback's
+    /// block, are not counted into it.
+    #[test]
+    fn a_take_armed_after_a_wait_is_kept_in_time_from_where_it_was_armed() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12), 1, 0));
+        let mut r = recorder(&shared);
+        r.follow(Some((Arc::new(FrameClock::default()), 48_000)));
+        let path = std::env::temp_dir().join(format!("soundcraft-followed-after-wait-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // What the take before left.
+        shared.following.store(false, Ordering::Release);
+        shared.followed.store(720, Ordering::Release);
+        shared.left_out.store(20, Ordering::Release);
+        assert_eq!(r.arm(vec![(TrackId(1), vec![0], path.clone())], ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        assert!(r.writer.is_none(), "no take writer, and no follower, while the take waits");
+        // The held callback hands its block on and ends.
+        shared.capture(&[0.25; 64], &mut 0);
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 5_000), Ok(Armed::At(5_000)));
+        assert!(shared.following.load(Ordering::Acquire), "the take is followed");
+        assert_eq!(shared.left_out.load(Ordering::Acquire), 0, "nothing left out of it yet");
+        // The take's first frames, from the playhead it was armed at.
+        let block: Vec<f32> = (0..256u16).map(|i| f32::from(i + 1) / 512.0).collect();
+        r.feed(&block);
+        let (takes, problem) = r.finish();
+        assert_eq!(problem, None);
+        assert_eq!(shared.followed.load(Ordering::Acquire), 256, "the follower read the take from its first frame, and only it");
+        assert_eq!(takes.len(), 1);
+        assert_eq!(decode(&path)[0], block, "the take starts with the first block after the arming");
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A playhead that moves as the input is armed, while an input callback starts, takes the
     /// input as armed and is held up (it does not end).
     fn held_up(shared: &Arc<Shared>) -> impl Fn() -> i64 {
