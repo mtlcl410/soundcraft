@@ -94,6 +94,42 @@ pub(crate) fn stored(session: &Session) -> impl Iterator<Item = (&String, Bindin
         .filter_map(|(flag, json)| Some((flag, serde_json::from_str(json).ok()?)))
 }
 
+/// A send to `bus` moved from send slot `from` to `to` (`mix.send_transfer`) takes the assignments of its level and pan
+/// along, as it takes its automation lanes; a copy (`from` is `None`) takes none, as a control has one assignment. Those
+/// of the send replaced in `to` go with that send. Assignments of another bus in `from` (kept for an Undo that brings
+/// that send back) stay.
+pub(crate) fn move_send(session: &mut Session, from: Option<(TrackId, usize)>, to: (TrackId, usize), bus: Option<soundcraft_model::BusId>) {
+    let on = |target: Target, (track, slot): (TrackId, usize)| {
+        target.track == track && matches!(target.parameter, Parameter::SendLevel { slot: s, .. } | Parameter::SendPan { slot: s, .. } if s == slot)
+    };
+    let mut moved = Vec::new();
+    let mut gone = Vec::new();
+    for (flag, mut binding) in stored(session) {
+        let target = binding.target;
+        if on(target, to) {
+            gone.push(flag.clone());
+        } else if from.is_some_and(|from| on(target, from)) {
+            let parameter = match target.parameter {
+                Parameter::SendLevel { bus: b, .. } if Some(b) == bus => Parameter::SendLevel { slot: to.1, bus: b },
+                Parameter::SendPan { bus: b, .. } if Some(b) == bus => Parameter::SendPan { slot: to.1, bus: b },
+                _ => continue,
+            };
+            binding.target = Target { track: to.0, parameter };
+            gone.push(flag.clone());
+            moved.push(binding);
+        }
+    }
+    let flags = &mut session.edit.flags;
+    for flag in gone {
+        flags.remove(&flag);
+    }
+    for binding in moved {
+        if let Ok(encoded) = serde_json::to_string(&binding) {
+            flags.insert(format!("{PREFIX}{encoded}"));
+        }
+    }
+}
+
 pub fn configured(session: &Session) -> bool {
     bindings(session).next().is_some()
 }

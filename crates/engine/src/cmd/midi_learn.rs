@@ -84,6 +84,47 @@ mod tests {
         assert_eq!(bindings(e.session()).count(), 1);
     }
 
+    /// `mix.send_transfer` takes a moved send's assignments along; the replaced send's go with it, a copy takes none, and
+    /// Undo brings back how they were.
+    #[test]
+    fn a_moved_send_takes_its_midi_assignments_along() {
+        use crate::midi_learn::Parameter;
+        let mut e = crate::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        let keys = e.session().track_by_name("Keys").unwrap().id;
+        for name in ["FX", "Verb"] {
+            e.execute("mix.new_bus", &json!({"name":name})).unwrap();
+        }
+        let fx = e.execute("mix.send", &json!({"track":kick,"slot":0,"bus":"FX"})).unwrap()["bus"].clone();
+        let verb = e.execute("mix.send", &json!({"track":keys,"slot":2,"bus":"Verb"})).unwrap()["bus"].clone();
+        let bind = |e: &mut Engine, track, parameter: Value, cc: u8| {
+            let binding = json!({"target":{"track":track,"parameter":parameter},"source":{"device":"Keys","channel":1,"cc":cc}});
+            e.execute("midi.learn.bind", &binding).unwrap();
+        };
+        bind(&mut e, kick, json!({"send_level":{"slot":0,"bus":fx}}), 71);
+        bind(&mut e, kick, json!({"send_pan":{"slot":0,"bus":fx}}), 72);
+        bind(&mut e, keys, json!({"send_level":{"slot":2,"bus":verb}}), 73);
+        let targets = |e: &Engine| {
+            let mut v: Vec<_> = bindings(e.session()).map(|b| (b.source.cc, b.target.track, b.target.parameter)).collect();
+            v.sort_by_key(|b| b.0);
+            v
+        };
+        let before = targets(&e);
+        let fx_bus = serde_json::from_value(fx).unwrap();
+        // A copy onto another track's slot: the original keeps its controls.
+        e.execute("mix.send_transfer", &json!({"track":kick,"slot":0,"to_track":keys,"to_slot":1,"copy":true})).unwrap();
+        assert_eq!(targets(&e), before, "a copy takes no assignment");
+        // A move onto Keys' slot C, whose Verb send it replaces.
+        e.execute("mix.send_transfer", &json!({"track":kick,"slot":0,"to_track":keys,"to_slot":2})).unwrap();
+        assert_eq!(
+            targets(&e),
+            vec![(71, keys, Parameter::SendLevel { slot: 2, bus: fx_bus }), (72, keys, Parameter::SendPan { slot: 2, bus: fx_bus })],
+            "the moved send's controls go with it, and the replaced send's with that send"
+        );
+        assert!(e.undo());
+        assert_eq!(targets(&e), before);
+    }
+
     #[test]
     fn midi_learn_validates_command_input_and_keeps_noops_out_of_undo() {
         let mut e = crate::demo::demo_engine();

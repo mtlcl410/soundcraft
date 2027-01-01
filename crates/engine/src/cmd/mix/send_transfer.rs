@@ -6,8 +6,8 @@ use soundcraft_model::{AutoParam, AutomationLane, BusId, Route, SEND_SLOTS, Sess
 use std::collections::{HashMap, HashSet};
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
-/// and mute, and its automation lanes (keyed by slot) go with it; whatever the slot held is
-/// replaced, with its lanes. A send copied, or moved to another track, that would feed the
+/// and mute, and its automation lanes (keyed by slot) go with it, and on a move its MIDI Learn
+/// assignments too; whatever the slot held is replaced, with its lanes and assignments. A send copied, or moved to another track, that would feed the
 /// receiving track's own output back into that track, through busses and the tracks that read
 /// them, is refused, as is one to a bus that no longer exists. So is any onto a basic folder, which
 /// has no audio path to send from. A move within one track changes no
@@ -43,6 +43,10 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
             return Err(bad(CMD, format!("a send to the {} bus would feed {} back into itself", b.name, dst.name)));
         }
     }
+    let bus = match snd.target {
+        Route::Bus(bus) => Some(bus),
+        _ => None,
+    };
     let lanes: Vec<AutomationLane> = src.automation.iter().filter(|l| send_of(&l.param) == Some(from8)).cloned().collect();
     // A lane left on show for the emptied slot would take Pencil points for whatever goes there next.
     let shown = AutoParam::parse(&src.view).filter(|a| !copy && send_of(a) == Some(from8));
@@ -68,6 +72,7 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(a) = shown {
         tr.view = view_id(&on_slot(&a, to8));
     }
+    crate::midi_learn::move_send(s, (!copy).then_some((t, from)), (to_t, to), bus);
     // The slot's send is another one now (the one it held is replaced), and a moved send has left its slot.
     e.replace_send(to_t, to);
     if !copy {
