@@ -1443,8 +1443,8 @@ pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
 /// Record a MIDI take into the edit-locked MIDI clips it covers. An edit lock keeps a clip from being
 /// cut, moved or trimmed, but recording into it is allowed: inside such a clip the take replaces the
 /// clip's notes, controller and SysEx events over the recorded range, and the clip keeps its id, place,
-/// name and lock. A note of the clip that starts before the take and still sounds when it begins is
-/// ended there. Any other clip over the recorded range (one laid over the locked clip) is cut around
+/// name and lock. A note of the clip that starts before the take and still sounds when it begins (as the
+/// track's Real-Time Properties play it) is ended there. Any other clip over the recorded range (one laid over the locked clip) is cut around
 /// the take, as [`place_take`] cuts it. The take is cut where an edit-locked clip starts or ends inside
 /// it; a note of the take that sounds across such an edge goes on from there in the next piece. The
 /// parts of the take outside every edit-locked clip are placed as [`place_take`] places a take.
@@ -1574,12 +1574,10 @@ fn record_into_locked(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipI
 }
 
 /// Replace what a clip's `sequence` holds from tick `a` to tick `b` of the clip with `new`, a take that starts at `a`,
-/// or with nothing. A note that starts before `a` and still sounds there is ended there.
+/// or with nothing. A note that starts before `a` is left as it is: [`record_midi_take`] has ended it there if it
+/// still sounds there as the track plays it.
 fn record_over(sequence: &mut Sequence, new: Option<&Sequence>, a: i64, b: i64) {
     sequence.notes.retain(|n| n.start < a || n.start >= b);
-    for n in sequence.notes.iter_mut().filter(|n| n.start < a && n.end() > a) {
-        n.length = a - n.start;
-    }
     sequence.ctrls.retain(|c| c.tick < a || c.tick >= b);
     sequence.sysex.retain(|e| e.tick < a || e.tick >= b);
     let Some(new) = new else { return };

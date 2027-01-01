@@ -1136,7 +1136,8 @@ mod tests {
     }
 
     /// In an edit-locked clip the take records into, a note is ended as the track's Real-Time Properties play it:
-    /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too.
+    /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too,
+    /// and one that a shorter duration ends before the take is left as it is.
     #[test]
     fn a_take_into_an_edit_locked_clip_ends_a_note_real_time_properties_stretch() {
         let mut e = Engine::default();
@@ -1155,6 +1156,17 @@ mod tests {
         let note = sequence.notes.iter().find(|n| n.pitch == 60).unwrap();
         // Played twice as long, it ends where the take begins.
         assert!(note.start + 2 * note.length <= take + 1, "{note:?}: plays on to {}", note.start + 2 * note.length);
+        // At half its length it is over before the take: it stays as it is.
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        let length = ticks(&e, 96_000) - start;
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 40.0);
+        add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+        let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
+        assert_eq!(sequence.notes.iter().find(|n| n.pitch == 60).map(|n| n.length), Some(length), "played shorter, it is kept whole");
     }
 
     /// A take ends a held note of the performance kept for Restore Performance too, once: restoring it does not bring

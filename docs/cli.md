@@ -83,8 +83,9 @@ delivered only silence, which on macOS can mean that the terminal may not use th
 Record, pre- and post-roll, recording a bus, and audio together with MIDI need the open window. A
 take that would change an edit-locked clip is held off the timeline, unless `over_edit_locked` is
 `place`; `ask` holds it too, as nobody is there to ask. The reply lists the takes held (`held_takes`),
-and `transport.place_held_takes` later in the same `run` places them. Held takes last only while the
-session is open: after that their files stay in the Clip List, to place from there.
+and `transport.place_held_takes` later in the same `run` or `script` places them. Held takes last only
+while the session is open: after that their files stay in the Clip List of the saved session, to place
+from there.
 
 The [MIDI input guide](midi-input.md#5-without-the-window) has the details. On Linux this uses the ALSA library; a `soundcraft-cli` built with
 `--no-default-features` does without it, and without these commands.

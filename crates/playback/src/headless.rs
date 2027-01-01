@@ -482,8 +482,8 @@ mod tests {
         assert!(e.session().tracks[0].clips().is_empty(), "one Undo takes it away");
     }
 
-    /// A MIDI pass lets what an earlier pass held go, as a Stop in the window does, and its reply says the choice
-    /// over edit-locked clips in effect (a MIDI take is never held: it is recorded into such a clip).
+    /// A MIDI pass starts afresh, as a Stop in the window does (what an earlier pass cut is not counted again), and its
+    /// reply says the choice over edit-locked clips in effect (a MIDI take is never held: it is recorded into such a clip).
     #[test]
     fn a_midi_pass_starts_anew_over_edit_locked_clips() {
         let (mut e, mut d) = keyboard(one_note);
