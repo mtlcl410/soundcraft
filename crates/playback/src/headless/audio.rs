@@ -178,8 +178,9 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64, 
     // Worded as the window's status line says it, with the clips named.
     if !held.is_empty() {
         let names = locked.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        let clips = if names.is_empty() { "an edit-locked clip".to_string() } else { format!("the edit-locked clip(s) {names}") };
         problems.push(format!(
-            "{} take(s) not placed: they would change the edit-locked clip(s) {names}. They are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)",
+            "{} take(s) not placed: they would change {clips}. They are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)",
             held.len()
         ));
     }

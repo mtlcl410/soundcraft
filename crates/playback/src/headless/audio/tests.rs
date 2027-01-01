@@ -416,6 +416,7 @@ fn a_take_over_an_edit_locked_clip_is_held_or_placed_as_asked() {
                 assert_eq!((held, clips), (1, vec![Range::new(0, 24_000)]), "{over:?}: {r}");
                 let said = r["problems"].to_string();
                 assert!(said.contains("1 take(s) not placed") && !said.contains("nothing was recorded"), "{over:?}: {r}");
+                assert!(said.contains("\\\"Voice_01\\\""), "{over:?}: the locked clip is named: {r}");
             }
         }
         let why = record(&mut devices(1, &plays), &mut s.e, json!({"seconds": 0.1, "over_edit_locked": "cut"})).unwrap_err();

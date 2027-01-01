@@ -149,7 +149,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
 fn enable_recovery_after_record(e: &mut Engine, id: &str, result: &Result<Value, EngineError>) {
     if id == "transport.record"
         && let Ok(v) = result
-        && (v["clips"].as_array().is_some_and(|c| !c.is_empty()) || !e.locked_takes.held.is_empty())
+        && [&v["clips"], &v["held_takes"]].iter().any(|list| list.as_array().is_some_and(|l| !l.is_empty()))
     {
         e.recovery.keeper = soundcraft_engine::recovery::Keeper::Commands;
     }
@@ -298,7 +298,8 @@ mod tests {
                         e.execute("clip.edit_lock", &json!({"clips": [clip.0]}))?;
                     }
                 }
-                return Ok(json!({"clips": []}));
+                let held = soundcraft_engine::io::held_takes_listed(e.session(), &e.locked_takes.held);
+                return Ok(json!({"clips": [], "held_takes": held}));
             }
             e.execute("track.new", &json!({"name": "Take", "kind": "midi"}))?;
             return Ok(json!({"clips": [1]}));
@@ -379,7 +380,7 @@ mod tests {
         let err = run_cmds_with(&args, None, &mut fake_record_exec, &mut Vec::new(), &mut Vec::new()).unwrap_err().to_string();
         assert!(err.contains("could not be autosaved"), "{err}");
 
-        // Record that produced no clips does not turn on recovery.
+        // Record that recorded nothing does not turn on recovery.
         let args = RunArgs {
             engine: engine_args(None),
             cmd: vec![

@@ -3598,10 +3598,18 @@ fn a_midi_take_ends_a_note_held_in_a_time_locked_clip() {
             let ringing = soundcraft_mix::notes_ringing_up_to(s, s.track(t).unwrap(), 70_000);
             ringing.iter().filter(|(id, _)| *id == ClipId(clip)).count()
         };
+        // An edit-locked clip is not cut, so nothing rings past its end: its note itself ends where the take begins
+        // (48 000 samples is 1 920 ticks at the default tempo).
+        let ends = |e: &Engine| match &e.session().find_clip(ClipId(clip)).unwrap().1.content {
+            soundcraft_model::ClipContent::Midi { sequence } => sequence.notes.iter().filter(|n| n.pitch == 60).map(|n| n.end()).collect::<Vec<_>>(),
+            _ => unreachable!(),
+        };
         assert_eq!(held(&e), 0, "time lock {time}, edit lock {edit}");
+        assert!(ends(&e).iter().all(|end| *end <= 1_920), "time lock {time}, edit lock {edit}: {:?}", ends(&e));
         let c = e.session_mut().find_clip_mut(ClipId(clip)).unwrap();
         (c.time_locked, c.edit_locked) = (false, false);
         run(&mut e, "event.restore_performance", json!({"clips": [clip]}));
         assert_eq!(held(&e), 0, "time lock {time}, edit lock {edit}: as played");
+        assert!(ends(&e).iter().all(|end| *end <= 1_920), "time lock {time}, edit lock {edit}: as played: {:?}", ends(&e));
     }
 }
