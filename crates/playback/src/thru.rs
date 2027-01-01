@@ -14,10 +14,11 @@
 //! there lets go, and not while the clips also sound that key there (the port's clip encoder ends
 //! it then; the MIDI output worker keeps the two apart, see `sync_output.rs`).
 //!
-//! All Sound Off, All Notes Off and the mode messages that imply it (controllers 120 and 123 to
-//! 127) are for their owner: they end the notes its port and channel hold, each with its Note-Off
-//! (All Sound Off lifts its pedal too), and go out as they are only where no other owner holds a
-//! note or the pedal, so a panic button still quiets a note Thru did not start.
+//! Channel mode messages (controllers 120 to 127) are not sent on: on a destination they would
+//! also end the clips' notes and other inputs' notes on that channel. All Sound Off and All Notes
+//! Off from an input end the notes its port and channel hold, each with its Note-Off; All Sound
+//! Off and Reset All Controllers lift its pedal, and Reset All Controllers brings back to rest the
+//! controls it moved ([`Thru::route`]).
 //!
 //! Notes and pedals are let go of by Thru itself when their owner no longer reaches the
 //! destination ([`Thru::follow`]: the track was taken out of record, muted, routed elsewhere, its
@@ -73,8 +74,8 @@ impl Pedal {
     }
 }
 
-/// A continuous control Thru sent off its rest value to a destination
-/// ([`at_rest`](crate::midi::at_rest)), and from where: `control` is the message kind and, for
+/// A continuous control Thru sent off its rest value to a destination ([`back_at_rest`]), and
+/// from where: `control` is the message kind and, for
 /// key pressure and controllers, the key or controller number.
 #[derive(Clone, Debug)]
 struct Moved {
@@ -86,14 +87,30 @@ struct Moved {
 }
 
 /// The control a message moves, as [`Moved`] keeps it, when it is one that has a rest value
-/// other than a release: pitch bend, channel and key pressure, the modulation wheel and the
-/// pedals 65 to 69.
+/// other than a release: pitch bend, channel and key pressure, the modulation wheel, expression
+/// and the pedals 65 to 69.
 fn moved_control(kind: u8, data1: u8) -> Option<(u8, u8)> {
     match kind {
         0xE0 | 0xD0 => Some((kind, 0)),
         0xA0 => Some((kind, data1)),
-        0xB0 if data1 == 1 || (65..=69).contains(&data1) => Some((kind, data1)),
+        0xB0 if matches!(data1, 1 | 11 | 65..=69) => Some((kind, data1)),
         _ => None,
+    }
+}
+
+/// Whether a message puts a [`moved_control`] back at rest: [`at_rest`](crate::midi::at_rest),
+/// or expression at full.
+fn back_at_rest(kind: u8, data1: u8, data2: u8) -> bool {
+    crate::midi::at_rest(kind, data1, data2) || (kind == 0xB0 && data1 == 11 && data2 == 127)
+}
+
+/// The message that puts `control` ([`moved_control`]) back at rest on channel `out`.
+fn rest_message(control: (u8, u8), out: u8) -> ([u8; 3], usize) {
+    match control {
+        (0xE0, _) => ([0xE0 | out, 0, 64], 3),
+        (0xD0, _) => ([0xD0 | out, 0, 0], 2),
+        (0xB0, 11) => ([0xB0 | out, 11, 127], 3),
+        (kind, number) => ([kind | out, number, 0], 3),
     }
 }
 
@@ -145,31 +162,17 @@ impl Thru {
     /// `send(port label, bytes)`. `at` is the play position (for mute automation). A release marked as the clips' echo
     /// ([`LiveMidi::echo`]) only ends the notes and pedals Thru holds from its port and channel, and
     /// a control back at rest marked so (it may be a late echo) only brings back what they moved.
+    ///
+    /// Channel mode messages (controllers 120 to 127) are not sent on: they would reach the notes of
+    /// the clips and of other inputs on that channel too. All Sound Off and All Notes Off end the
+    /// notes their own port and channel hold; All Sound Off and Reset All Controllers lift the
+    /// pedal there, and Reset All Controllers brings back to rest what that port and channel moved.
     pub(crate) fn route(&mut self, s: &Session, names: &MidiPorts, at: i64, arrived: i64, e: &LiveMidi, send: &mut dyn FnMut(&str, &[u8])) {
         let (kind, channel) = (e.status & 0xF0, e.status & 0x0F);
         let (data1, data2) = (e.data1 & 0x7F, e.data2 & 0x7F);
         if kind == 0x80 || (kind == 0x90 && data2 == 0) {
             // A release ends the note where it was started, wherever the track points now.
             self.release_where(|h| h.port == e.port && h.channel == channel && h.key == data1, data2, send);
-            return;
-        }
-        if kind == 0xB0 && (data1 == 120 || data1 >= 123) {
-            // All Sound Off, All Notes Off and the mode messages: for this owner (see the module
-            // text). Its notes end where they went, as the keys' releases would.
-            let mine = |port: u8, ch: u8| port == e.port && ch == channel;
-            self.release_where(|h| mine(h.port, h.channel), 0, send);
-            if data1 == 120 {
-                self.lift_where(|p| mine(p.port, p.channel), send);
-            }
-            let mut targets = std::mem::take(&mut self.targets);
-            destinations(s, names, at, e.port, channel, &mut targets);
-            for (dest, out) in &targets {
-                let here = |d: &str, o: u8| d == dest && o == *out;
-                if !self.held.iter().any(|h| here(&h.dest, h.out)) && !self.pedals.iter().any(|p| here(&p.dest, p.out)) {
-                    send(dest, &[0xB0 | out, data1, data2]);
-                }
-            }
-            self.targets = targets;
             return;
         }
         if e.echo {
@@ -201,6 +204,30 @@ impl Thru {
             }
             return;
         }
+        if kind == 0xB0 && data1 >= 120 {
+            let own = |port, c| port == e.port && c == channel;
+            if matches!(data1, 120 | 123) {
+                self.release_where(|h| own(h.port, h.channel), 0, send);
+            }
+            // All Notes Off leaves the pedal down: the notes it holds go on (MIDI 1.0 p A-5).
+            if matches!(data1, 120 | 121) {
+                self.lift_where(|p| own(p.port, p.channel), send);
+            }
+            if data1 == 121 {
+                // What this port and channel moved goes back to rest where it still reaches and
+                // no other owner holds that control off rest (as with the pedal).
+                let (mine, others): (Vec<Moved>, Vec<Moved>) = std::mem::take(&mut self.moved).into_iter().partition(|m| own(m.port, m.channel));
+                for m in &mine {
+                    let shared = others.iter().any(|o| (o.control, o.out) == (m.control, m.out) && o.dest == m.dest);
+                    if !shared && reaches(s, names, at, m.port, m.channel, &m.dest, m.out) {
+                        let (message, len) = rest_message(m.control, m.out);
+                        send(&m.dest, &message[..len]);
+                    }
+                }
+                self.moved = others;
+            }
+            return;
+        }
         let mut targets = std::mem::take(&mut self.targets);
         destinations(s, names, at, e.port, channel, &mut targets);
         for (dest, out) in &targets {
@@ -210,7 +237,7 @@ impl Thru {
             }
             if let Some(control) = moved_control(kind, data1) {
                 let here = |m: &Moved| (m.port, m.channel, m.control, m.out) == (e.port, channel, control, *out) && m.dest == *dest;
-                if crate::midi::at_rest(kind, data1, data2) {
+                if back_at_rest(kind, data1, data2) {
                     self.moved.retain(|m| !here(m));
                 } else if !self.moved.iter().any(here) {
                     self.moved.push(Moved { port: e.port, channel, control, dest: dest.clone(), out: *out });

@@ -75,7 +75,11 @@
 //! device* as that output ([`same_midi_device`]: an IAC bus, a virtual port, a device with soft
 //! thru) are its echo, once per message sent. Input from any other device is never one, however
 //! fast it repeats what was just sent: a keyboard striking one key quickly on the synth's channel
-//! plays and records every strike.
+//! plays and records every strike. A line sends back in order, so a control value (a controller,
+//! the pitch wheel, pressure) is not the echo of its record while an older value of that control
+//! sent there within the window is still waiting: a wheel moved back over what Thru just sent to
+//! a device that does not echo comes to rest where the player leaves it, unless it comes back to
+//! the oldest value still waiting.
 //!
 //! - The echo of thru is dropped before it is played, sent on or recorded.
 //! - The echo of the clips is marked ([`LiveMidi::echo`]): the track whose MIDI output is that
@@ -502,6 +506,13 @@ fn echo_key(bytes: &[u8]) -> Option<u32> {
     let len = if matches!(status & 0xF0, 0xC0 | 0xD0) { 2 } else { 3 };
     let data = |i: usize| if i < len { bytes.get(i).map_or(0, |b| b & 0x7F) } else { 0 };
     (bytes.len() >= len).then(|| u32::from_be_bytes([0, status, data(1), data(2)]))
+}
+
+/// Whether two messages ([`echo_key`]) set the same control: a controller, the pitch wheel or the
+/// pressure on a channel, or the pressure on a key.
+fn same_control(a: u32, b: u32) -> bool {
+    let ([_, status, one, _], [_, other, two, _]) = (a.to_be_bytes(), b.to_be_bytes());
+    status == other && (matches!(status & 0xF0, 0xD0 | 0xE0) || (matches!(status & 0xF0, 0xA0 | 0xB0) && one == two))
 }
 
 /// The SysEx messages of a record pass, collected by the UI thread
@@ -1265,8 +1276,18 @@ impl MidiFeed {
         // Read under the lock, as in `sent`: the output's last echo is never later than this.
         let now = self.now();
         sent.prune(now);
-        let found =
-            sent.recent.iter().position(|&(_, k, out, _)| k == key && sent.outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o)));
+        // A line sends in the order it was given, so a control's echoes come back in that order
+        // too. A record with an older value of the same control to that output still waiting,
+        // sent less than the window ago, is not the one this echoes: this can be the player's,
+        // who moved the wheel back over what Thru sent to a device that does not echo, or moved
+        // it while the echoes are on their way. An older value waiting longer is taken for lost.
+        let recent = &sent.recent;
+        let waiting_before = |i: usize, out: u16| {
+            recent.iter().take(i).any(|&(at, k, o, _)| o == out && same_control(k, key) && now.saturating_sub(at) <= ECHO_WINDOW_US)
+        };
+        let found = recent.iter().enumerate().position(|(i, &(_, k, out, _))| {
+            k == key && sent.outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o)) && !waiting_before(i, out)
+        });
         let Some(i) = found else {
             // Every output of the device is looked at: each one's wait ends on its own.
             let mut behind = false;
@@ -1289,8 +1310,10 @@ impl MidiFeed {
         // ago than the window is not still coming, and is not kept alive by the echoes after it.
         // What went out within it may be: this can have been the player's own message on that
         // device, with the same bytes. The next echo found drops it once it is older.
+        // Of a control only the newest value counts, so its older ones go at once.
         let mut before = 0..i;
-        sent.recent.retain(|&(at, _, o, _)| before.next().is_none() || o != out || now.saturating_sub(at) <= ECHO_WINDOW_US);
+        sent.recent
+            .retain(|&(at, k, o, _)| before.next().is_none() || o != out || (now.saturating_sub(at) <= ECHO_WINDOW_US && !same_control(k, key)));
         if let Some(echoed) = sent.echoed.get_mut(usize::from(out)) {
             *echoed = now;
         }
@@ -4367,6 +4390,81 @@ mod tests {
         play(1_400_000, &[0xB0, 64, 0]);
         assert_eq!(played.iter().filter(|m| **m == [0xB0, 64]).count(), 2, "both pedal-ups are played");
         assert_eq!(feed.thru_echoes(), taken);
+    }
+
+    /// A keyboard that is input and output, with no echo of its own: its pitch wheel springs back past the centre and
+    /// settles there. The values Thru sent there on the way down don't leave it off the centre.
+    #[test]
+    fn a_wheel_that_springs_back_over_what_thru_sent_ends_at_the_centre() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        for status in [0xB0, 0xE0] {
+            let mut last = None;
+            for (i, v) in (0i64..).zip([66u8, 65, 64, 63, 62, 63, 64]) {
+                feed.set_clock(1_000_000 * i64::from(status) + i * 2_000);
+                feed.receive(keys, &[status, 1, v]);
+                while let Some((_, e)) = feed.next_thru() {
+                    feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+                    last = Some(e.data2);
+                }
+            }
+            assert_eq!(last, Some(64), "{status:x}");
+        }
+    }
+
+    /// The same keyboard, moved back to a value Thru sent there a moment before after another value of the same control:
+    /// each move goes on, and the last one is where the control rests. (A move back to the oldest value Thru sent there
+    /// and not back yet is still taken for its echo, and then the next oldest: from the input alone that cannot be told
+    /// apart from a device that echoes.)
+    #[test]
+    fn a_control_moved_back_to_a_value_thru_just_sent_goes_on() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        let runs: [&[u8]; 4] = [&[66, 65, 64, 63, 64], &[63, 64, 65, 64], &[62, 64, 66, 65, 64], &[60, 62, 64, 66, 64]];
+        for (run, (status, values)) in (0i64..).zip([0xB0u8, 0xE0].into_iter().flat_map(|s| runs.map(|v| (s, v)))) {
+            let mut through = Vec::new();
+            for (i, &v) in (0i64..).zip(values) {
+                feed.set_clock(1_000_000 * (run + 1) + i * 2_000);
+                feed.receive(keys, &[status, 1, v]);
+                while let Some((_, e)) = feed.next_thru() {
+                    feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+                    through.push(e.data2);
+                }
+            }
+            assert_eq!(through, values, "{status:x}");
+        }
+        assert_eq!(feed.thru_echoes(), 0);
+    }
+
+    /// A keyboard that is input and output and echoes what it gets: the player moves the wheel back while the echoes
+    /// of what Thru sent are still on their way. That move goes on, and each echo is taken for one, in order.
+    #[test]
+    fn a_control_moved_while_its_echoes_are_on_their_way_goes_on_and_the_echoes_do_not() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        let mut through = Vec::new();
+        let mut clock = 0;
+        let mut arrive = |v: u8| {
+            clock += 1_000;
+            feed.set_clock(clock);
+            feed.receive(keys, &[0xE0, 0, v]);
+            while let Some((_, e)) = feed.next_thru() {
+                feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+                through.push(e.data2);
+            }
+        };
+        for v in [66, 65, 64] {
+            arrive(v);
+        }
+        // The player's 65, then the echoes of 66, 65, 64 and of the player's 65.
+        for v in [65, 66, 65, 64, 65] {
+            arrive(v);
+        }
+        assert_eq!(through, [66, 65, 64, 65]);
+        assert_eq!(feed.thru_echoes(), 4);
     }
 
     /// A keyboard that is input and output, echoes, and is played itself: a key let go there just after Thru sent

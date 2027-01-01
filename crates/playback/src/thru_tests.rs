@@ -288,33 +288,41 @@ fn a_loss_ends_only_what_arrived_up_to_it() {
     assert!(thru.holds());
 }
 
-/// All Notes Off and All Sound Off from a keyboard end the notes it started through Thru, with
-/// their Note-Offs, and go out as they are only where no other input holds a note: another
-/// input's note on the same destination goes on, and a later press and release of the same key
-/// still go out. With nothing else held there, the panic button reaches the device (a note Thru
-/// did not start, a clip's stuck note); All Sound Off lifts the pedal the input holds as well.
+/// Some keyboards send All Notes Off when their last key comes up. It ends their own notes and
+/// leaves their pedal down; it is not sent on, so the other keyboard's notes and the clips' on
+/// that channel go on.
 #[test]
-fn all_notes_off_from_an_input_ends_its_own_notes_and_reaches_the_device_where_nothing_else_is_held() {
+fn a_keyboards_all_notes_off_ends_only_its_own_notes() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    let (note_off, pedal_up) = (w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0xB0, 64, 0]));
+    for (mode, sent) in [(123, vec![note_off.clone()]), (120, vec![note_off, pedal_up.clone()]), (121, vec![pedal_up]), (122, vec![])] {
+        let mut thru = Thru::default();
+        play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(1, 0x90, 64, 100), ev(0, 0xB0, 64, 127)]);
+        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, mode, 0)]), sent, "controller {mode}");
+        assert_eq!(play(&mut thru, &s, &names, &[ev(1, 0x80, 64, 0)]), [w("PC1X", &[0x80, 64, 0])], "the pads let go later");
+    }
+}
+
+/// The mode messages that imply All Notes Off (124 to 127) are not sent on either, and leave what
+/// Thru holds: the device heard none of them. After All Notes Off, with nothing held anywhere, it
+/// still goes nowhere, and the same key pressed and let go again goes out as usual.
+#[test]
+fn channel_mode_messages_are_never_sent_on() {
     let (mut s, names) = (session(), names());
     track(&mut s, TrackKind::Midi, "SYN", 0);
-    for cc in [123, 120, 124] {
+    for mode in 124..=127 {
         let mut thru = Thru::default();
-        let wire = play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0x90, 62, 100), ev(1, 0x90, 64, 100), ev(0, 0xB0, cc, 0)]);
-        let mut ended = wire[3..].to_vec();
-        ended.sort();
-        assert_eq!(ended, [w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 62, 0])], "CC {cc}: not sent on while Pads holds a key");
-        assert!(thru.holds(), "CC {cc}: the other input's note is still held");
-        let wire = play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0), ev(0, 0x90, 60, 90), ev(0, 0x80, 60, 0), ev(1, 0x80, 64, 0)]);
-        assert_eq!(wire, [w("SYN", &[0x90, 60, 90]), w("SYN", &[0x80, 60, 0]), w("SYN", &[0x80, 64, 0])], "CC {cc}");
-        assert!(!thru.holds());
-        // Nothing else held: it goes out as it is.
-        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, cc, 0)]), [w("SYN", &[0xB0, cc, 0])], "CC {cc}");
+        play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100)]);
+        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, mode, 0)]), Wire::new(), "controller {mode}");
+        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0)]), [w("SYN", &[0x80, 60, 0])], "controller {mode}");
     }
-    // All Sound Off with the pedal down: the note ends, the pedal goes up, then the message.
     let mut thru = Thru::default();
-    let wire = play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 64, 127), ev(0, 0xB0, 120, 0)]);
-    assert_eq!(wire[2..], [w("SYN", &[0x80, 60, 0]), w("SYN", &[0xB0, 64, 0]), w("SYN", &[0xB0, 120, 0])]);
+    play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(0, 0xB0, 123, 0)]);
     assert!(!thru.holds());
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 123, 0), ev(0, 0xB0, 120, 0)]), Wire::new());
+    let wire = play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0), ev(0, 0x90, 60, 90), ev(0, 0x80, 60, 0)]);
+    assert_eq!(wire, [w("SYN", &[0x90, 60, 90]), w("SYN", &[0x80, 60, 0])]);
 }
 
 /// The user's Stop ends what arrived up to it; a key pressed after it, which the worker sent on
@@ -331,4 +339,30 @@ fn a_stop_ends_only_what_arrived_before_it() {
     thru.release_before(200, &mut send);
     assert_eq!(wire[2..], [w("SYN", &[0x80, 60, 0])]);
     assert!(thru.holds(), "the key pressed after the Stop");
+}
+
+/// Reset All Controllers from a keyboard lifts its pedal and brings back to rest the wheel,
+/// expression and pressure it moved, on the destinations it still reaches. A control another
+/// keyboard holds off rest there stays, and so do that keyboard's own.
+#[test]
+fn reset_all_controllers_brings_back_what_the_keyboard_moved() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    let keys = [(0xE0, 0, 80), (0xB0, 1, 40), (0xB0, 11, 20), (0xB0, 7, 50), (0xD0, 30, 0), (0xA0, 60, 30), (0xB0, 64, 127)];
+    let pads = [(0xB0, 66, 127), (0xB0, 1, 100)];
+    let mut events: Vec<LiveMidi> = keys.iter().map(|&(st, a, b)| ev(0, st, a, b)).collect();
+    events.extend(pads.iter().map(|&(st, a, b)| ev(1, st, a, b)));
+    events.push(ev(0, 0x90, 60, 100));
+    play(&mut thru, &s, &names, &events);
+    let mut wire = play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]);
+    wire.sort();
+    let mut want =
+        vec![w("SYN", &[0xA0, 60, 0]), w("SYN", &[0xB0, 11, 127]), w("SYN", &[0xB0, 64, 0]), w("SYN", &[0xD0, 0]), w("SYN", &[0xE0, 0, 64])];
+    want.sort();
+    assert_eq!(wire, want, "not the mod wheel Pads holds, nor the volume");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0)]), [w("SYN", &[0x80, 60, 0])], "the note was not ended");
+    let mut wire = play(&mut thru, &s, &names, &[ev(1, 0xB0, 121, 0)]);
+    wire.sort();
+    assert_eq!(wire, [w("SYN", &[0xB0, 1, 0]), w("SYN", &[0xB0, 66, 0])], "Pads' own");
 }

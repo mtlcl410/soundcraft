@@ -121,8 +121,9 @@ pub(crate) struct TrackMidi {
     present: Vec<(TrackId, u8)>,
     /// Reused for the next update's [`TrackMidi::present`].
     arriving: Vec<(TrackId, u8)>,
-    /// The tracks that arrived in this update and the play position they were chased at: their
-    /// events start there, not at the cursor.
+    /// The tracks that arrived in this update and the position they were chased at: their events
+    /// start there. That is the play position, or the cursor for a track that its mute automation
+    /// unmutes.
     arrived: Vec<(TrackId, i64)>,
     /// Reused for the notes of tracks that left, each update.
     leaving: Vec<Held>,
@@ -284,7 +285,10 @@ impl TrackMidi {
     /// over their Note-Offs (MIDI 1.0 p A-5) and no track there will lift it. A track that newly
     /// plays here (routed, unmuted or made active) gets its controllers and program at the play
     /// position, as a locate does, and plays from there ([`TrackMidi::arrived`]).
-    fn follow_routing(&mut self, s: &Session, at: i64, send: &mut dyn FnMut(&[u8])) {
+    ///
+    /// A track that its mute automation unmutes was here all along, so its notes since the update
+    /// before play too. It is chased where that window begins (`from`).
+    fn follow_routing(&mut self, s: &Session, from: i64, at: i64, send: &mut dyn FnMut(&[u8])) {
         self.arrived.clear();
         let mut here = std::mem::take(&mut self.arriving);
         unmuted(s, &self.port, at, &mut here);
@@ -294,15 +298,18 @@ impl TrackMidi {
             }
         }
         let present = std::mem::take(&mut self.present);
-        let mut newcomers = false;
-        for &(id, channel) in &here {
-            if !present.contains(&(id, channel)) {
-                self.arrived.push((id, at));
-                newcomers = true;
+        // Muted in the session of now at the update before, or where the window begins: only the
+        // automation can have unmuted it since. A hand change in a window where the automation
+        // unmutes it as well counts as the automation's: its notes since that unmute play, late
+        // by up to one update.
+        let automated = |id: TrackId| s.track(id).is_some_and(|t| [from.saturating_sub(1), from].iter().any(|&p| midi_output_muted(s, t, p)));
+        for (by_automation, start) in [(true, from.min(at)), (false, at)] {
+            let arriving = |routed: &(TrackId, u8)| !present.contains(routed) && automated(routed.0) == by_automation;
+            let before = self.arrived.len();
+            self.arrived.extend(here.iter().filter(|routed| arriving(routed)).map(|&(id, _)| (id, start)));
+            if self.arrived.len() > before {
+                self.chase(s, &here, arriving, start, send);
             }
-        }
-        if newcomers {
-            self.chase(s, &here, |routed| !present.contains(routed), at, send);
         }
         self.present = present;
         self.arriving = std::mem::replace(&mut self.present, here);
@@ -314,8 +321,11 @@ impl TrackMidi {
         for (t, channel) in routed(s, &self.port) {
             let offset = midi_offset(s, t);
             // A track that arrived in this update was chased at that position (the controllers
-            // before it): its events start there.
-            let from = self.arrived.iter().find(|(id, _)| *id == t.id).map_or(from, |&(_, at)| from.max(at));
+            // before it): its events start there. Of the controllers after it, those that its
+            // automation still mutes count as well: the notes after the unmute need them. Not
+            // the channel mode messages, which the chase leaves out too.
+            let arrived = self.arrived.iter().find(|(id, _)| *id == t.id).map(|&(_, at)| at);
+            let from = arrived.map_or(from, |at| from.max(at));
             if from >= to {
                 continue;
             }
@@ -330,7 +340,8 @@ impl TrackMidi {
                 }
                 ClipEvent::Ctrl { at, message, .. } => {
                     let at = at.saturating_add(offset);
-                    if !midi_output_muted(s, t, at) {
+                    let mode = message[0] & 0xf0 == 0xb0 && message[1] >= 120;
+                    if (arrived.is_some() && !mode) || !midi_output_muted(s, t, at) {
                         events.push(Pending {
                             at,
                             rank: rank(&message),
@@ -380,7 +391,7 @@ impl TrackMidi {
             for h in gone.drain(..) {
                 self.release(h.channel, h.pitch, &mut out);
             }
-            self.follow_routing(s, at, &mut out);
+            self.follow_routing(s, from, at, &mut out);
         }
         self.leaving = gone;
         if from < to || !self.arrived.is_empty() {

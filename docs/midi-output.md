@@ -136,7 +136,9 @@ available.
   deleting it, ends its sounding notes on the old port and channel; if no other track plays
   there, the sustain pedal goes up there too. A track that starts playing to a port and channel
   while playing (routed there, unmuted or made active) first sends its controllers, pitch bend,
-  pressure and program at the play position, as on a locate.
+  pressure and program at the play position, as on a locate. A track that its mute automation
+  unmutes plays from where the automation unmutes it, with the controllers set before that point,
+  also when SoundCraft notices the unmute a little later.
 - **Event › All MIDI Notes Off** (Cmd+Shift+.) sends, on every MIDI output port in use, a Note-Off
   for each sounding note, then sustain pedal up, All Notes Off and All Sound Off on all 16
   channels. Playback carries on.
@@ -152,16 +154,18 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   [midi-input.md](midi-input.md)).
 - Notes, the sustain pedal and other controllers, pitch bend, aftertouch and program changes go
   through. System exclusive and clock do not.
+- All Notes Off and All Sound Off from a keyboard (some send one when the last key comes up) end
+  the notes that keyboard holds through thru on that channel, each with its own Note-Off (a
+  sustain pedal held down keeps them sounding until it goes up); All Sound Off also lifts its
+  pedal. Reset All Controllers lifts its pedal and brings back the pitch bend, modulation wheel,
+  expression, pressure and the other pedals it moved, where that keyboard still reaches and no
+  other keyboard holds the same control there. They and the other channel-mode messages (controllers
+  120 to 127) are not sent on: they would also end the clips' notes and another keyboard's on that
+  port and channel. For a stuck note, use **Event › All MIDI Notes Off**.
 - Thru goes out as soon as the message arrives: MIDI Track Offsets and the delay compensation
   preference do not apply to it (they are for what the clips play), as in an established DAW.
 - Several record-enabled tracks that take the same input each send it to their own output. Two
   tracks on the same port and channel send it there once.
-- All Notes Off or All Sound Off from your keyboard (or a mode message, which implies All Notes
-  Off) ends the notes you hold through thru from that keyboard and channel, each with its own
-  Note-Off; All Sound Off also lifts the sustain pedal you hold there. The message itself goes out
-  only where another keyboard holds no note or pedal through thru on that port and channel, so a
-  panic button still quiets a note thru did not start (the clips' notes on that port and channel
-  end too), and another player's notes go on.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
   the Note-Off only when the later of the two ends, since a device ends notes by key, and a key
@@ -211,7 +215,11 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   while MIDI Thru is off) is taken for the echo of what was sent: what MIDI Thru sent is then
   neither played nor recorded, and the clips' is neither played nor recorded on the track that
   plays them, nor sent on through MIDI Thru unless it is a release. A repeated key or a controller sweeping back and
-  forth on the channel the track sends on is the usual case. To avoid it, connect the keyboard you
+  forth on the channel the track sends on is the usual case. A controller, pitch bend or pressure
+  value is not taken for an echo while an older value of the same control, sent there up to 20 ms
+  before it, has not come back yet (a line sends back in order): a wheel that springs back over
+  the values just sent comes to rest where you leave it, as long as it stops short of the first
+  value sent in those 20 ms. To avoid it, connect the keyboard you
   play and the synth you send to as two devices (a separate port or interface each), so that
   nothing from the keyboard is ever taken for an echo.
 - When more waits on a device's line than the check keeps track of (over 512 messages to one of

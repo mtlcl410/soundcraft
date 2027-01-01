@@ -525,6 +525,28 @@ fn a_track_routed_here_while_playing_plays_nothing_from_before_it_arrived() {
 }
 
 #[test]
+fn a_note_soon_after_the_automation_unmutes_its_track_plays_with_the_controllers_set_before() {
+    // Muted by automation up to sample 2000. The updates are at 40 ms (sample 1920, muted) and 100 ms
+    // (sample 4800). Between them come a volume at sample 1950, still muted, and a note at 2500.
+    let mut s = session();
+    let ctrls = vec![cc(0, CtrlKind::Cc(7), 70), cc(78, CtrlKind::Cc(7), 90)];
+    let t = add_track(&mut s, TrackKind::Midi, vec![note(60, 100, 100, 960)], ctrls, "DIN", 0);
+    let track = s.track_mut(t).unwrap();
+    track.mixer.automation_mode = soundcraft_model::AutomationMode::Read;
+    track.lane_mut(&AutoParam::Mute).points =
+        vec![AutomationPoint { at: 0, value: 1.0 }, AutomationPoint { at: 2000, value: 1.0 }, AutomationPoint { at: 2001, value: 0.0 }];
+    let base = Instant::now();
+    let b = rolling(base, 1, 0);
+    let mut enc = TrackMidi::new("DIN");
+    let mut wire = Wire::new();
+    enc.update(b, base + Duration::from_millis(40), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    assert!(wire.is_empty(), "muted: {wire:?}");
+    enc.update(b, base + Duration::from_millis(100), &s, &mut |at, m| wire.push((at, m.to_vec())));
+    assert_eq!(bytes(&wire), [vec![0xb0, 7, 70], vec![0xb0, 7, 90], vec![0x90, 60, 100]]);
+    assert!(wire[2].0 < base + Duration::from_millis(100), "on time: {wire:?}");
+}
+
+#[test]
 fn a_timing_loss_before_a_stop_does_not_restart_the_next_pass() {
     // The timing was lost while playing, then the transport stopped before the next update. The
     // next pass starts once: its notes are not cut by a second start one update later.
