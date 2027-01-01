@@ -752,7 +752,7 @@ impl SoundApp {
         let (takes, armed_at) = if audio_tracks {
             // An audio track is record-enabled: its audio has to be recordable. A pass that would
             // quietly record only the MIDI tracks is refused, with the reason.
-            match self.arm_recorder(asked) {
+            match self.arm_recorder(asked, from_stop) {
                 Ok((takes, Some(soundcraft_playback::record::Armed::Waiting))) => {
                     // The input waits for a callback of an earlier try: the pass starts once it is
                     // armed (`poll_arming`, after each frame's transport requests), as the kind of
@@ -1140,10 +1140,12 @@ impl SoundApp {
     /// takes it records, and how the input was armed: at the audio engine's playhead then
     /// ([`Armed::At`](soundcraft_playback::record::Armed::At)), or waiting for a callback of an
     /// earlier try ([`Armed::Waiting`](soundcraft_playback::record::Armed::Waiting), see
-    /// `poll_arming`); `None` when only busses are recorded.
+    /// `poll_arming`); `None` when only busses are recorded. `from_stop`: the pass starts the
+    /// transport itself, at normal speed, also when it is planned again while playback runs.
     fn arm_recorder(
         &mut self,
         asked: Option<Range>,
+        from_stop: bool,
     ) -> Result<(Vec<soundcraft_engine::io::Take>, Option<soundcraft_playback::record::Armed>), String> {
         #[cfg(test)]
         if let Some(arm) = self.arm_in_test.take() {
@@ -1179,8 +1181,9 @@ impl SoundApp {
         // without an autosave folder no temporary one is made for them.
         let unsaved_dir = if media_folder.is_some() && self.autosave_dir.is_none() { std::path::PathBuf::new() } else { self.unsaved_media_dir()? };
         let still = self.position();
-        // Punched in while playing at half speed, the timeline runs slower than the input.
-        let speed = if self.is_playing() { self.player.as_ref().map_or(1.0, |p| p.speed()) } else { 1.0 };
+        // Punched in while playing at half speed, the timeline runs slower than the input. A pass
+        // from stop plays at normal speed (`stop_for_pass_from_stop`).
+        let speed = if !from_stop && self.is_playing() { self.player.as_ref().map_or(1.0, |p| p.speed()) } else { 1.0 };
         // A replacement input is not what the tracks' input routes were set for: a track on a channel
         // it does not have would record another one, wrapped into its range, and the take could not be
         // put right afterwards. (On an input the user chose, or the default, `plan_takes` refuses it below.)
@@ -5403,6 +5406,43 @@ mod tests {
         app.stop_play();
     }
 
+    /// The same with Half-Speed Play pressed during the wait: the pass from stop plays at normal
+    /// speed, and its take is recorded at the session's rate, not at twice it as a punch at half
+    /// speed is.
+    #[test]
+    fn a_pass_from_stop_planned_again_during_half_speed_play_records_at_the_session_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::timed_silent_for_tests(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (first, second) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        let input = app.engine.session().tracks[0].mixer.input.clone();
+        app.engine.session_mut().tracks[1].mixer.input = input;
+        app.run("mix.record_arm", json!({"tracks": [first], "value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": [first], "start": 240_000, "end": 288_000})).unwrap();
+        let rate = app.engine.session().sample_rate.hz();
+        app.recorder = Some(recorder_held_up());
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        app.engine.transport_requests.push(TransportRequest::HalfSpeed);
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && app.player.as_ref().is_some_and(|p| p.speed() == 0.5), "half speed plays");
+        assert!(app.record_arming.is_some(), "the pass still waits");
+        app.run("mix.record_arm", json!({"tracks": [first], "value": false})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [second], "value": true})).unwrap();
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        assert_eq!(app.player.as_ref().map(soundcraft_playback::Player::speed), Some(1.0), "at normal speed");
+        assert_eq!(app.recorder.as_ref().map(|r| r.take_rate()), Some(rate), "the take at the session's rate");
+        app.stop_play();
+    }
+
     /// The same with a running audio engine: playback Play started is stopped before the pass
     /// starts from its pre-roll, so the audio engine times the take (its record stamp) from where
     /// the pass starts, not from where Play had got to. The engine runs on a clock timed as a
@@ -5918,8 +5958,7 @@ mod tests {
             app.ui.record_offset = -480;
             app.run("edit.select", json!({"start": 0, "end": 48_000})).unwrap();
             let take = |bus| soundcraft_engine::io::Take { track: TrackId(1), path: std::path::PathBuf::from("take.wav"), channels: 1, bus };
-            let from_stop = !app.is_playing();
-            app.begin_recording(bus.map(take).into_iter().collect(), None, None, from_stop);
+            app.begin_recording(bus.map(take).into_iter().collect(), None, None, true);
             let input = bus == Some(false);
             assert_eq!(app.record_alignment_pending, input, "{case}");
             assert_eq!(app.waiting_for_punch_tail(0.0), input, "{case}");

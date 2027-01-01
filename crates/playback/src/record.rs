@@ -509,8 +509,9 @@ impl Shared {
     }
 
     /// Arm the input for a take that starts now: without what the ring holds, and with no first
-    /// capture, frame taken in, input sent, skip, or frame followed or left out yet (an earlier
-    /// try's are not this take's). `following`: the take is kept in time with the output.
+    /// capture, frame taken in, input sent, skip, or frame followed or left out yet, and no first
+    /// block, frame count or first played block on the shared output clock (an earlier try's are
+    /// not this take's). `following`: the take is kept in time with the output.
     fn start_capture(&self, following: bool) {
         self.ring.tail.store(self.ring.head.load(Ordering::Acquire), Ordering::Release);
         self.sent.store(0, Ordering::Relaxed);
