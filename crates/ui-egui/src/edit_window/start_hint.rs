@@ -113,7 +113,9 @@ fn run(app: &mut SoundApp, action: Start) {
 /// rather than through the transport queue, so a pass that can't start (no input device, or none ready) is known at
 /// once: the new track is then taken back as a cancelled gesture, so the session and its history are as they were
 /// (the Redo list, and an entry the new step pushed past the history limit, come back), the hint stays and the status
-/// keeps the reason. While a take is already being recorded nothing is made: the pass is refused up front.
+/// keeps the reason. A pass that waits for its input to be armed has started: the track stays, and the pass records
+/// once the input is armed, or is given up with its reason after the wait, as any Record's is. While a take is already
+/// being recorded nothing is made: the pass is refused up front.
 fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     const GESTURE: &str = "start_hint.record_on_new_track";
     // Undo can take the only track away while its take is still being recorded: the hint shows again, but a new pass
@@ -131,7 +133,7 @@ fn record_on_new_track(app: &mut SoundApp) -> Result<(), String> {
     let started =
         app.engine.execute_merged("mix.record_arm", &json!({"tracks": tracks, "value": true}), GESTURE).map_err(|e| e.to_string()).map(|_| {
             app.start_recording(None);
-            app.engine.transport.recording
+            app.engine.transport.recording || app.record_arming.is_some()
         });
     if started == Ok(true) {
         app.engine.end_merge();
@@ -163,5 +165,58 @@ mod tests {
         assert!(opened.len() < recent.len(), "the hint offers fewer sessions than the menu lists");
         assert!(opened.windows(2).all(|w| recent.iter().position(|p| p == w[0]) < recent.iter().position(|p| p == w[1])), "newest first");
         assert_eq!(actions(&[], &[]).len(), starts, "with no recent sessions only the ways to start remain");
+    }
+
+    /// An app whose input is held up by a callback of an earlier arming: a Record waits to be armed.
+    fn app_with_the_input_held_up() -> (SoundApp, tempfile::TempDir) {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        let dir = tempfile::tempdir().unwrap();
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        let mut r = soundcraft_playback::record::Recorder::without_device(48_000, 1);
+        let files = soundcraft_playback::record::TakeFiles {
+            create_parent: true,
+            samples: soundcraft_engine::io::take_file_samples(48_000, 48_000),
+            part: soundcraft_engine::io::take_part,
+            header: soundcraft_engine::io::take_header,
+        };
+        assert_eq!(r.arm(Vec::new(), files, &|| 0), Ok(soundcraft_playback::record::Armed::At(0)));
+        r.input_callback_for_test();
+        r.finish();
+        app.recorder = Some(r);
+        (app, dir)
+    }
+
+    /// Record on a New Track pressed while the input waits to be armed keeps the new track, and the pass starts once
+    /// the input is armed.
+    #[test]
+    fn a_record_on_a_new_track_waiting_for_its_input_keeps_the_track_and_starts_once_armed() {
+        let (mut app, _dir) = app_with_the_input_held_up();
+        assert_eq!(record_on_new_track(&mut app), Ok(()), "{}", app.ui.status);
+        assert_eq!(app.engine.session().tracks.len(), 1, "the new track stays");
+        assert!(app.record_arming.is_some() && !app.engine.transport.recording, "the pass waits: {}", app.ui.status);
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_none() && app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        app.stop_play();
+    }
+
+    /// Record on a New Track whose input stays held up past the wait: the pass is given up with its reason, as any
+    /// Record's; the track made for it stays.
+    #[test]
+    fn a_record_on_a_new_track_whose_input_stays_held_up_is_given_up_with_its_reason() {
+        let (mut app, _dir) = app_with_the_input_held_up();
+        assert_eq!(record_on_new_track(&mut app), Ok(()), "{}", app.ui.status);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        std::thread::sleep(soundcraft_playback::record::ARM_WAIT + std::time::Duration::from_millis(50));
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_none() && !app.engine.transport.recording, "the pass is given up");
+        assert!(app.ui.status.starts_with("Cannot record:"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("callback"), "the wait's reason: {}", app.ui.status);
+        assert_eq!(app.engine.session().tracks.len(), 1, "the new track stays");
     }
 }
