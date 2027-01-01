@@ -3572,3 +3572,36 @@ fn an_older_session_still_shows_the_sub_counter_chosen_in_it() {
     e.execute("view.sub_counter", &json!({"visible": false})).unwrap();
     assert!(!shown(&e));
 }
+
+/// A MIDI take cuts a time-locked clip around itself: a note held in that clip where the take begins ends there, as in
+/// an unlocked clip and in an edit-locked one the take is recorded into, and Restore Performance keeps it so.
+#[test]
+fn a_midi_take_ends_a_note_held_in_a_time_locked_clip() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    for (time, edit) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut e = Engine::default();
+        run(&mut e, "track.new", json!({"name": "Keys", "kind": "instrument"}));
+        let t = e.session().tracks[0].id;
+        run(&mut e, "track.input", json!({"tracks": [t.0], "input": "none"}));
+        run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
+        run(&mut e, "midi.new_clip", json!({"track": t.0, "start": 0, "end": 192_000}));
+        let clip = e.session().tracks[0].clips()[0].id.0;
+        run(&mut e, "midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 100, "length_ticks": 7000}));
+        run(&mut e, "event.flatten_performance", json!({"clips": [clip]}));
+        let c = e.session_mut().find_clip_mut(ClipId(clip)).unwrap();
+        (c.time_locked, c.edit_locked) = (time, edit);
+        let note = |at, status, data2| MidiTakeEvent { at, device: 0, status, data1: 72, data2 };
+        add_midi_recording(&mut e, Range::new(48_000, 96_000), &[note(50_000, 0x90, 100), note(60_000, 0x80, 0)], &["Keys".into()], false);
+        let held = |e: &Engine| {
+            let s = e.session();
+            let ringing = soundcraft_mix::notes_ringing_up_to(s, s.track(t).unwrap(), 70_000);
+            ringing.iter().filter(|(id, _)| *id == ClipId(clip)).count()
+        };
+        assert_eq!(held(&e), 0, "time lock {time}, edit lock {edit}");
+        let c = e.session_mut().find_clip_mut(ClipId(clip)).unwrap();
+        (c.time_locked, c.edit_locked) = (false, false);
+        run(&mut e, "event.restore_performance", json!({"clips": [clip]}));
+        assert_eq!(held(&e), 0, "time lock {time}, edit lock {edit}: as played");
+    }
+}
