@@ -183,9 +183,12 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   unchanged: their input opens on the first record or monitor. An input opened this way that goes
   away or asks to be reopened while unused is closed without a word, without reopening the devices,
   and opens again on the next record or monitor, after the output; on ASIO a later input opens on
-  the driver that plays. An input opened first is dropped when the output falls back to another
-  rate. The tuner listens to that input and leaves it open when it closes (UFX: the same 1154 after
-  the tuner opened and closed). The automatic reopen after a device reset asks for the rate the
+  the driver that plays. On ASIO an input left at Default is looked up as the output's driver, as
+  the device picker and that later input take it. On macOS a device at another rate is switched by
+  the throwaway stream, and its late report waited for, before the input opens. An input opened
+  first is dropped when the output falls back to another rate. The tuner listens to that input and
+  leaves it open when it closes (UFX: the same 1154 after the tuner opened and closed); a check of
+  the system default input that only the tuner made is made again at the first record or monitor. The automatic reopen after a device reset asks for the rate the
   device runs at now, for the input too. On the UFX, with another copy of the app changing the rate
   to 44.1 kHz and back, each automatic reopen opened the input first at the new rate, and the round
   trip was 1154 again afterwards.

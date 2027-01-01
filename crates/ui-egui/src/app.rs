@@ -82,6 +82,9 @@ impl SoundApp {
             punch_reached: false,
             recorder_failed: false,
             default_input_unchecked: false,
+            default_input_tuner_checked: false,
+            #[cfg(test)]
+            default_input_moved_in_test: false,
             input_problem: None,
             auto_reopened: None,
             reopen_pending: None,
@@ -390,7 +393,7 @@ impl SoundApp {
             if input.is_some() {
                 self.adopt_input(input);
             } else {
-                self.default_input_unchecked = false;
+                (self.default_input_unchecked, self.default_input_tuner_checked) = (false, false);
             }
         }
     }

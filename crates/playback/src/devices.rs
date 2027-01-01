@@ -789,6 +789,18 @@ pub(crate) fn chosen_or_default(host: &cpal::Host, cfg: &AudioConfig, output: bo
     }
 }
 
+/// How the input-first open ([`open_in_order`]) looks up the output (`true`) and the input under
+/// audio system `host`, through `lookup` (the device chosen, else the system default). On ASIO an
+/// input left unchosen is the output's device (`input_chosen` false): only one ASIO driver can be
+/// loaded at a time, so the device picker's Default input and the capture that opens later are
+/// both the output's driver (see `Player::open_input`), not the default input the host reports,
+/// which can be another driver. Elsewhere the input is looked up on its own (Core Audio's system
+/// default input can be another device than its default output).
+pub(crate) fn input_first_lookup<D>(host: &str, input_chosen: bool, lookup: impl Fn(bool) -> Option<D>) -> impl Fn(bool) -> Option<D> {
+    let follows_output = host == "ASIO" && !input_chosen;
+    move |output| lookup(output || follows_output)
+}
+
 /// Whether an input opened first as the system default under audio system `system` is compared
 /// with the default of the moment (see [`moved`]): only with no input `chosen`, and only on Core
 /// Audio, where the input opens first and the system default input can change; ASIO has no
@@ -1232,6 +1244,30 @@ mod tests {
         };
         let got = open_in_order("ASIO", find, |_| true, |_, d: &&str| Some(*d));
         assert_eq!(got, Some(("ASIO Fireface USB", None)));
+    }
+
+    /// Two ASIO drivers, the output on the second and the input left at Default: the host's default
+    /// input is the first driver, but Default is the output's driver (the picker and the capture
+    /// that opens later say so), so the input opens first on it, also when the two are listed
+    /// again after the rate was set. A chosen input, and any input on Core Audio, is looked up on
+    /// its own.
+    #[test]
+    fn an_unchosen_asio_input_is_looked_up_as_the_output_driver() {
+        let lookups = std::cell::RefCell::new(Vec::new());
+        let lookup = |output: bool| {
+            lookups.borrow_mut().push(output);
+            Some(if output { "ASIO Fireface USB" } else { "ASIO4ALL v2" })
+        };
+        for set_rate in [false, true] {
+            lookups.borrow_mut().clear();
+            let got = open_in_order("ASIO", input_first_lookup("ASIO", false, lookup), |_| set_rate, |_, i: &&str| Some(*i));
+            assert_eq!(got, Some(("ASIO Fireface USB", Some("ASIO Fireface USB"))), "listed again: {set_rate}");
+            assert!(lookups.borrow().iter().all(|&output| output), "the host's default input was asked for");
+        }
+        // Chosen by name, the input is the one chosen: another driver is not opened first.
+        assert_eq!(open_in_order("ASIO", input_first_lookup("ASIO", true, lookup), |_| false, |_, i: &&str| Some(*i)), None);
+        // Core Audio keeps its own default input: another device than the output is not opened first.
+        assert_eq!(open_in_order("CoreAudio", input_first_lookup("CoreAudio", false, lookup), |_| false, |_, i: &&str| Some(*i)), None);
     }
 
     /// The default input moved only when both identities are known and differ, and is asked only

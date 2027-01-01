@@ -227,7 +227,7 @@ impl SoundApp {
 
     /// Take up the input the player opened first with the output (see `Player::with_input`).
     pub(super) fn adopt_input(&mut self, input: Option<soundcraft_playback::record::Recorder>) {
-        self.default_input_unchecked = input.is_some();
+        (self.default_input_unchecked, self.default_input_tuner_checked) = (input.is_some(), false);
         self.recorder = input;
         // What the tuner opened or met was the input this one replaces.
         (self.tuner_opened_input, self.tuner_only_input) = (false, false);
@@ -254,13 +254,26 @@ impl SoundApp {
     /// was chosen in the system settings since it opened), close it, so that [`Self::ensure_input`]
     /// opens the default as it is now. An input opened by a record or monitor is the default of
     /// that moment and is not checked again. An input writing a take stays; the check waits for the
-    /// next record or monitor.
+    /// next record or monitor. A check the tuner alone asked for is due again once the tuner closes
+    /// (see [`Self::release_tuner_input`]).
     pub(super) fn recheck_default_input(&mut self) {
-        if !self.default_input_unchecked || self.recorder.as_ref().is_some_and(|r| r.holds_take()) || self.take_tail.is_some() {
+        let wanted = wants_audio_input(self.engine.session());
+        // A check the tuner alone made does not stand for a track that asks while the tuner is still open.
+        let due = self.default_input_unchecked || (self.default_input_tuner_checked && wanted);
+        if !due || self.recorder.as_ref().is_some_and(|r| r.holds_take()) || self.take_tail.is_some() {
             return;
         }
-        self.default_input_unchecked = false;
-        if let Some(r) = self.recorder.as_ref().filter(|r| r.default_input_moved(&self.ui.audio)) {
+        (self.default_input_unchecked, self.default_input_tuner_checked) = (false, !wanted);
+        // Tests stand in for the system default: the stand-in answers for any audio system and
+        // choice, where `Recorder::default_input_moved` asks only on Core Audio with no input chosen.
+        #[cfg(test)]
+        let moved = {
+            let moved = self.default_input_moved_in_test;
+            move |_: &soundcraft_playback::record::Recorder, _: &soundcraft_playback::AudioConfig| moved
+        };
+        #[cfg(not(test))]
+        let moved = soundcraft_playback::record::Recorder::default_input_moved;
+        if let Some(r) = self.recorder.as_ref().filter(|r| moved(r, &self.ui.audio)) {
             log::info!("the system default input is no longer “{}”; opening the default input now", r.device_name);
             self.recorder = None;
         }
@@ -321,7 +334,7 @@ impl SoundApp {
     /// output. One opened for the tuner closes once they are done with it.
     pub(crate) fn release_tuner_input(&mut self) {
         let Some(r) = &self.recorder else {
-            self.tuner_opened_input = false;
+            (self.tuner_opened_input, self.default_input_tuner_checked) = (false, false);
             // A failure only the tuner met is forgotten with it.
             if std::mem::take(&mut self.tuner_only_input) {
                 self.recorder_failed = false;
@@ -330,15 +343,16 @@ impl SoundApp {
         };
         // True only as it closes: an input that is open for another reason isn't the tuner's to close later.
         let listened = r.tune(None);
+        let in_use = self.recording_audio() || self.take_tail.is_some() || wants_audio_input(self.engine.session());
+        // The tuner checked the input opened first against the system default for itself: the
+        // default can change before the first record or monitor, which then checks it again.
+        if std::mem::take(&mut self.default_input_tuner_checked) && r.opened_first && !in_use {
+            self.default_input_unchecked = true;
+        }
         // An input opened first with the output is not the tuner's either: it stays open as it was
         // before the tuner listened, or it would open again after the output on the next record or
         // monitor and monitor a device cycle late (see `Player::with_input`).
-        if (listened || self.tuner_opened_input)
-            && !r.opened_first
-            && !self.recording_audio()
-            && self.take_tail.is_none()
-            && !wants_audio_input(self.engine.session())
-        {
+        if (listened || self.tuner_opened_input) && !r.opened_first && !in_use {
             self.recorder = None;
             (self.tuner_opened_input, self.tuner_only_input) = (false, false);
         }
@@ -670,7 +684,7 @@ impl SoundApp {
                 }
             }
             self.input_width.reset();
-            self.default_input_unchecked = false;
+            (self.default_input_unchecked, self.default_input_tuner_checked) = (false, false);
             return;
         }
         // An input opened first that only the tuner used: what it met is forgotten with the tuner,
@@ -2560,6 +2574,73 @@ mod audio_input_tests {
         app.ensure_input();
         assert!(!app.default_input_unchecked, "checked");
         assert!(!app.input_wanted_now(), "once");
+    }
+
+    /// The tuner alone checked the input opened first against the system default, and was closed;
+    /// the system default input then changed before the first arm: that arm checks again and
+    /// reopens the input on the default of the moment, instead of recording the previous one.
+    #[test]
+    fn a_default_input_change_after_the_tuner_closed_is_checked_at_the_first_arm() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        app.ui.show_tuner = true;
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "the tuner checked it");
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(app.recorder.is_some(), "the input opened first stays open");
+        assert!(app.default_input_unchecked, "checked for the tuner alone: due again");
+        assert!(!app.input_wanted_now(), "nothing asks until a track does");
+        // Another microphone chosen in the system settings, then the first arm.
+        app.default_input_moved_in_test = true;
+        app.ensure_input();
+        assert!(app.recorder.is_none(), "the arm kept the previous default input");
+        assert!(!app.default_input_unchecked);
+    }
+
+    /// The tuner alone checked the input opened first against the system default and is still open;
+    /// the system default input changed, then a track is armed: that arm checks again.
+    #[test]
+    fn a_track_armed_while_the_tuner_is_open_checks_the_default_input_again() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        app.ui.show_tuner = true;
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "the tuner checked it");
+        app.default_input_moved_in_test = true;
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.recheck_default_input();
+        assert!(app.recorder.is_none(), "the arm kept the previous default input");
+        assert!(!app.default_input_tuner_checked, "checked for the track now");
+    }
+
+    /// A track used the input while the tuner checked it: that check stands, as one made at a record
+    /// or monitor, when the tuner closes.
+    #[test]
+    fn a_check_made_while_a_track_used_the_input_is_not_due_again() {
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        let s = app.engine.session_mut();
+        let id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(id).unwrap().mixer.record_arm = true;
+        app.ui.show_tuner = true;
+        app.ensure_input();
+        assert!(!app.default_input_unchecked, "checked");
+        app.ui.show_tuner = false;
+        app.release_tuner_input();
+        assert!(!app.default_input_unchecked, "checked once, with the armed track");
+        // Disarmed later: still not due again.
+        app.engine.session_mut().track_mut(id).unwrap().mixer.record_arm = false;
+        app.release_tuner_input();
+        assert!(!app.default_input_unchecked);
     }
 
     /// An input taken up from the player replaces the one the tuner opened: closing the tuner then
