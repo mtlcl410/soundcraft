@@ -19,6 +19,12 @@ impl SoundApp {
         }
     }
 
+    /// Whether a control assigned with MIDI Learn to `parameter` of `track` is turning: it holds
+    /// that control as a pointer drag does.
+    pub(crate) fn midi_turning(&self, track: soundcraft_model::TrackId, parameter: Parameter) -> bool {
+        self.midi_moves.iter().any(|(target, _)| *target == Target { track, parameter })
+    }
+
     /// Whether the continuous turn has ended: no move is still held, and no queued value arrived
     /// soon enough after the last one to carry it on. A stalled frame outlives the held moves of
     /// a turn that never paused.
@@ -119,7 +125,7 @@ impl SoundApp {
         if cfg!(target_arch = "wasm32") {
             return;
         }
-        context_menu(response, |ui| self.midi_learn_options(ui, target));
+        crate::widgets::context_menu(response, true, |ui| self.midi_learn_options(ui, target));
     }
 
     pub(crate) fn midi_learn_options(&mut self, ui: &mut egui::Ui, target: Target) {
@@ -179,6 +185,24 @@ impl SoundApp {
                         if modifiers.matches_logically(egui::Modifiers::NONE))
                 })
         });
+    }
+
+    /// Each frame, after the MIDI inputs are serviced: moves of controls assigned with MIDI Learn reach the mixer (or
+    /// Learn takes them), and the window wakes for the next one and for the end of a turn.
+    pub(super) fn service_midi_controls(&mut self, ctx: &egui::Context) {
+        if let Some(input) = &self.midi_inputs {
+            input.feed().set_control_wake({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            });
+        }
+        self.note_midi_learn_escape(ctx);
+        if self.service_midi_learn() {
+            ctx.request_repaint();
+        }
+        if let Some(deadline) = self.midi_moves.iter().map(|(_, deadline)| *deadline).min_by(f64::total_cmp) {
+            ctx.request_repaint_after_secs((deadline - self.uptime).max(0.0) as f32);
+        }
     }
 
     pub(super) fn service_midi_learn(&mut self) -> bool {
@@ -273,15 +297,6 @@ impl SoundApp {
         }
         true
     }
-}
-
-/// A context menu that opens with a secondary click, and with Shift+F10 on the focused control.
-pub(crate) fn context_menu(response: &egui::Response, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let by_key = response.has_focus()
-        && response.ctx.input(|i| i.key_pressed(egui::Key::F10) && i.modifiers.shift && !i.modifiers.alt && !i.modifiers.command);
-    let popup = egui::Popup::context_menu(response);
-    let popup = if by_key { popup.open_memory(egui::SetOpenCommand::Bool(true)).anchor(response.rect) } else { popup };
-    popup.show(add_contents);
 }
 
 fn mixer_move(
@@ -488,10 +503,13 @@ mod tests {
             let pans = points(&app, AutoParam::Pan(0));
             let sends = points(&app, AutoParam::SendLevel(0));
             assert!(volumes > 0 && pans > 0 && sends > 0);
+            // The turn ends: Touch writes the glide back to where it was, once.
             frame(&mut app, 400);
-            assert_eq!(points(&app, AutoParam::Volume) > volumes, mode != "touch");
-            assert_eq!(points(&app, AutoParam::Pan(0)) > pans, mode != "touch");
-            assert_eq!(points(&app, AutoParam::SendLevel(0)) > sends, mode != "touch");
+            let (volumes, pans, sends) = (points(&app, AutoParam::Volume), points(&app, AutoParam::Pan(0)), points(&app, AutoParam::SendLevel(0)));
+            frame(&mut app, 100);
+            assert_eq!(points(&app, AutoParam::Volume) > volumes, mode != "touch", "{mode}");
+            assert_eq!(points(&app, AutoParam::Pan(0)) > pans, mode != "touch", "{mode}");
+            assert_eq!(points(&app, AutoParam::SendLevel(0)) > sends, mode != "touch", "{mode}");
             assert_eq!(app.engine.undo_history().len(), before + 1);
             app.run("transport.stop", json!({})).unwrap();
             frame(&mut app, 20);
@@ -550,6 +568,7 @@ mod tests {
         assert_eq!(midi_learn::bindings(app.engine.session()).count(), 1);
         app.start_midi_learn(target).unwrap();
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Key {
             key: egui::Key::Escape,
@@ -576,6 +595,7 @@ mod tests {
         let target = Target { track: id, parameter: Parameter::Pan(0) };
         let original = app.engine.session().track(id).unwrap().mixer.volume_db;
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let escape = || {
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Key {
@@ -785,9 +805,12 @@ mod tests {
             let touched = points(&app, 1);
             assert!(touched > 0);
             app.pointer_down = false;
+            // Let go: Touch writes its glide back once, then nothing more.
+            frame(&mut app);
+            let touched = points(&app, 1);
             frame(&mut app);
             assert_eq!(points(&app, 0) > 0, mode == "write");
-            assert_eq!(points(&app, 1) > touched, mode != "touch");
+            assert_eq!(points(&app, 1) > touched, mode != "touch", "{mode}");
         }
     }
 
@@ -863,6 +886,8 @@ mod tests {
         assert!(points(&app) > returned, "the new MIDI move latched the send again");
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"Other"})).unwrap();
         app.run("mix.send", json!({"track":id,"slot":0,"bus":"FX"})).unwrap();
+        // The next pass lets the released lane go back to its curve, once.
+        frame(&mut app);
         let returned = points(&app);
         for _ in 0..3 {
             frame(&mut app);
@@ -870,8 +895,132 @@ mod tests {
         assert_eq!(points(&app), returned, "released between the two commands");
     }
 
+    fn frames(ctx: &egui::Context) -> impl Fn(&mut SoundApp, u64) + '_ {
+        move |app, ms| {
+            app.advance_test_clock(std::time::Duration::from_millis(ms));
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+        }
+    }
+
+    /// A learned pan knob turned in Touch over a pan curve: once the turn ends the lane glides
+    /// back to that curve, and Stop leaves the curve in place after the stop point.
     #[test]
-    fn midi_touch_pan_writes_its_last_point_at_stop() {
+    fn a_learned_pan_knob_in_touch_goes_back_to_the_pan_curve() {
+        use soundcraft_model::AutoParam;
+        let (mut app, feed, id, port) = controller();
+        app.run("midi.learn.bind", json!({"target":{"track":id,"parameter":{"pan":0}},"source":{"device":"Keys","channel":1,"cc":75}})).unwrap();
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        for at in [0, 30 * sec] {
+            app.run("automation.set_point", json!({"track":id,"param":"pan","at":at,"value":-0.5})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks":[id],"mode":"touch"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = frames(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, 50);
+        }
+        for value in [100, 105, 110] {
+            feed.receive(port, &[0xb0, 75, value]);
+            frame(&mut app, 50);
+        }
+        let ridden = app.engine.transport.position;
+        for _ in 0..30 {
+            frame(&mut app, 50);
+        }
+        let stop = app.engine.transport.position;
+        app.run("transport.stop", json!({})).unwrap();
+        frame(&mut app, 10);
+        let lane = app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+        assert_eq!(lane.value_at(ridden, 0.0), pan(110), "the turn is written");
+        let back = lane.value_at(ridden + sec, 0.0);
+        assert!((back - -0.5).abs() < 1e-3, "a second after the turn the curve plays again ({back})");
+        assert!((lane.value_at(stop + sec / 10, 0.0) - -0.5).abs() < 1e-3, "the curve goes on after Stop");
+        assert!((lane.value_at(sec / 10, 0.0) - -0.5).abs() < 1e-3, "before the turn the curve stays");
+    }
+
+    /// A knob moving a track that writes nothing, while another track could write, is one undo
+    /// step for its turn, not one per frame.
+    #[test]
+    fn a_turn_that_writes_no_automation_is_one_undo_step_during_playback() {
+        let (mut app, feed, _kick, port) = controller();
+        let keys = app.engine.session().track_by_name("Keys").unwrap().id;
+        app.run("mix.automation_mode", json!({"tracks":[keys],"mode":"touch"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = frames(&ctx);
+        frame(&mut app, 20);
+        let before = app.engine.undo_history().len();
+        for value in 20..30 {
+            feed.receive(port, &[0xb0, 71, value]);
+            frame(&mut app, 30);
+        }
+        frame(&mut app, 600);
+        assert_eq!(app.engine.undo_history().len(), before + 1, "the turn is one step");
+        feed.receive(port, &[0xb0, 71, 90]);
+        frame(&mut app, 30);
+        assert_eq!(app.engine.undo_history().len(), before + 2, "the next turn is its own step");
+    }
+
+    /// A knob still turning when the loop starts over writes nothing in the new round until its
+    /// turn has ended and it is turned again, as a fader held over the loop end.
+    #[test]
+    fn a_knob_still_turning_at_the_loop_end_writes_nothing_after_it_until_turned_again() {
+        use soundcraft_model::AutoParam;
+        let (mut app, feed, id, port) = controller();
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        app.run("automation.clear", json!({"track":id,"param":"volume"})).unwrap();
+        for at in [0, 30 * sec] {
+            app.run("automation.set_point", json!({"track":id,"param":"volume","at":at,"value":-10.0})).unwrap();
+        }
+        app.run("mix.automation_mode", json!({"tracks":[id],"mode":"touch"})).unwrap();
+        app.run("options.loop_playback", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 2 * sec, "end": 4 * sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = frames(&ctx);
+        while app.engine.transport.position < 2 * sec + 16 * sec / 10 {
+            frame(&mut app, 50);
+        }
+        // Turning into the next round.
+        let mut value = 80;
+        let mut after_wrap = Vec::new();
+        while after_wrap.len() < 5 {
+            let was = app.engine.transport.position;
+            feed.receive(port, &[0xb0, 71, value]);
+            value += 1;
+            frame(&mut app, 50);
+            if app.engine.transport.position < was || !after_wrap.is_empty() {
+                after_wrap.push(app.engine.transport.position);
+            }
+        }
+        // The turn ends, and the knob is turned again.
+        for _ in 0..8 {
+            frame(&mut app, 50);
+        }
+        for value in [30, 31, 32] {
+            feed.receive(port, &[0xb0, 71, value]);
+            frame(&mut app, 50);
+        }
+        let again = app.engine.transport.position;
+        frame(&mut app, 50);
+        app.run("transport.stop", json!({})).unwrap();
+        frame(&mut app, 10);
+        assert!(again > after_wrap[4], "still in the same round");
+        let lane = app.engine.session().track(id).unwrap().lane(&AutoParam::Volume).unwrap().clone();
+        for at in &after_wrap {
+            let db = lane.value_at(*at, 0.0);
+            assert!((db - -10.0).abs() < 1e-3, "nothing is written after the wrap while the knob still turns ({db} at {at})");
+        }
+        let db = lane.value_at(again, 0.0);
+        let turned = soundcraft_model::fader_pos_to_db(32.0 / 127.0);
+        assert!((db - turned).abs() < 1e-3, "turned again, it writes ({db}, not {turned})");
+    }
+
+    /// A Touch pan still turning at Stop holds its last value to the stop point and steps back
+    /// right after it to what it was before the pass.
+    #[test]
+    fn midi_touch_pan_holds_its_last_value_to_stop_then_steps_back() {
         use soundcraft_model::AutoParam;
         let (mut app, feed, id, port) = controller();
         app.run("midi.learn.bind", json!({"target":{"track":id,"parameter":{"pan":0}},"source":{"device":"Keys","channel":1,"cc":75}})).unwrap();
@@ -887,11 +1036,14 @@ mod tests {
         frame(&mut app, 50);
         feed.receive(port, &[0xb0, 75, 110]);
         frame(&mut app, 10);
-        let last = |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().points.last().map(|p| p.value);
-        assert_ne!(last(&app), Some(pan(110)), "the second move lands between automation samples");
+        let lane = |app: &SoundApp| app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+        assert!(lane(&app).points.iter().all(|p| p.value != pan(110)), "the second move lands between automation samples");
+        let stop = app.engine.transport.position;
         app.run("transport.stop", json!({})).unwrap();
         frame(&mut app, 10);
-        assert_eq!(last(&app), Some(pan(110)), "Stop writes the pan's final value");
+        let lane = lane(&app);
+        assert_eq!(lane.value_at(stop, 0.0), pan(110), "Stop writes the pan's final value at the stop point");
+        assert_eq!(lane.value_at(stop + 1, 0.0), 0.0, "and the pan before the pass right after it");
         assert!(app.touched_pans.is_empty());
     }
 
