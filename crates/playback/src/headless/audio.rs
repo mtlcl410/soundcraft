@@ -86,7 +86,17 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64, 
     await_output(&player, &devices.stop).map_err(refused)?;
     if devices.stop.asked() {
         let problems = ["stopped before the recording started: nothing was recorded"];
-        return Ok(json!({"clips": [], "from": start, "to": start, "audio_device": null, "audio_input": input.device_name, "problems": problems}));
+        return Ok(json!({
+            "clips": [],
+            "over_edit_locked": over.name(),
+            "held_takes": [],
+            "cut": 0,
+            "from": start,
+            "to": start,
+            "audio_device": null,
+            "audio_input": input.device_name,
+            "problems": problems
+        }));
     }
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
@@ -168,7 +178,7 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64, 
     if !locked.is_empty() {
         let names = locked.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
         problems.push(format!(
-            "the take would change the edit-locked clip(s) {names}: it is held off the timeline, its file in the Clip List (`transport.held_takes`; `transport.place_held_takes` places it)"
+            "the take(s) would change the edit-locked clip(s) {names}: they are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)"
         ));
     }
     if placed.clips.is_empty() && e.locked_takes.held.is_empty() {

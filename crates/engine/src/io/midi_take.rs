@@ -1135,6 +1135,28 @@ mod tests {
         }
     }
 
+    /// In an edit-locked clip the take records into, a note is ended as the track's Real-Time Properties play it:
+    /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too.
+    #[test]
+    fn a_take_into_an_edit_locked_clip_ends_a_note_real_time_properties_stretch() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        let ticks = |e: &Engine, at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        let (start, take) = (ticks(&e, 36_000), ticks(&e, 72_000));
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": take - start - 20})).unwrap();
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 200.0);
+        let events = [ev(100_000, 0, 0x90, 64, 100), ev(101_000, 0, 0x80, 64, 0)];
+        add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+        let clips = e.session().track(t).unwrap().clips();
+        assert_eq!(clips[0].id.0, clip, "recorded into the clip");
+        let ClipContent::Midi { sequence } = &clips[0].content else { panic!() };
+        let note = sequence.notes.iter().find(|n| n.pitch == 60).unwrap();
+        // Played twice as long, it ends where the take begins.
+        assert!(note.start + 2 * note.length <= take + 1, "{note:?}: plays on to {}", note.start + 2 * note.length);
+    }
+
     /// A take ends a held note of the performance kept for Restore Performance too, once: restoring it does not bring
     /// the note back over the take, and the take's own performance is kept.
     #[test]

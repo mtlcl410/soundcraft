@@ -129,7 +129,8 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range. An earlier note that still sounds where the take begins ends there,
-unless its clip is locked. No note is deleted for this, and none is stored shorter than one tick.
+also in a locked clip the take cuts or records into; a locked clip that ends before the take, and a
+muted edit-locked clip the take goes over, keep theirs. No note is deleted for this, and none is stored shorter than one tick.
 So when the track's Real-Time Properties lengthen its notes, one that starts right before the take
 can still sound a moment into it: at most 9 ticks (960 make a quarter note), at 1000 % duration.
 Recording from an insertion point with pre-roll on starts at the

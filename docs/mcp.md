@@ -279,7 +279,8 @@ to set or replace a key signature at a position. Both detail levels of `inspect_
   edit-locked clip goes as `over_edit_locked` says: `keep` (the default) holds it off the timeline,
   `place` cuts the clip around it, and `ask` holds it as `keep` does, as nobody is there to ask. The
   reply lists the takes held (`held_takes`, as `transport.held_takes` gives them), and
-  `transport.place_held_takes` places them. With automation roots the take's folder
+  `transport.place_held_takes` places them while the session stays open; after that their files
+  stay in the Clip List. With automation roots the take's folder
   must lie inside a write root and a read root, as the take is read back to be placed. Without
   `seconds` they fail and say they need the open window, as the other commands that start playback or
   recording do. `bounce_mix` renders without it.

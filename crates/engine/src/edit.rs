@@ -1451,17 +1451,17 @@ pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
 /// A muted edit-locked MIDI clip does not play, so the two never sound together: it is left whole,
 /// neither recorded into nor cut, and the take goes over it. A note of any other clip that is still
 /// held where the take begins ends there, as [`place_midi_take`] ends it, also in a time-locked clip the
-/// take cuts; a locked clip the take does not cut stays as it is.
+/// take cuts and in an edit-locked clip it records into; a locked clip the take does not reach stays as it is.
 /// Returns the ids of the clips that received the take (the edit-locked clips recorded into, then the
 /// new clips), and how many pieces of the take cut a time-locked clip.
 pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
     let range = take.range();
     let is_midi = matches!(take.content, ClipContent::Midi { .. });
     if is_midi {
-        // A note still held where the take begins ends there, as [`place_midi_take`] ends it, in the clips the
-        // take cuts or leaves before it. An edit-locked clip is left to the recording into it, which ends its
-        // notes itself, and a locked clip the take does not cut stays as it is.
-        end_held_notes_but(s, track, range.start, &|c| c.edit_locked || (locked(c) && c.end() <= range.start));
+        // A note still held where the take begins ends there, as [`place_midi_take`] ends it (as the track's
+        // Real-Time Properties play it), in the clips the take cuts, records into or leaves before it. A locked
+        // clip the take does not reach stays as it is, and so does a muted edit-locked clip it goes over.
+        end_held_notes_but(s, track, range.start, &|c| locked(c) && (c.end() <= range.start || (c.muted && c.edit_locked)));
     }
     // Set the muted edit-locked MIDI clips aside while the take is placed: nothing here touches them.
     let muted = take_out(s, track, |c| {
