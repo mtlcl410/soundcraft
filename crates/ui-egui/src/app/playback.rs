@@ -2162,8 +2162,10 @@ impl SoundApp {
             app.stop_before(rest);
             json!({"result": "stopped", "reason": "no take was recording; playback stopped"})
         };
-        let placed_in_post_roll = self.engine.transport.playing && self.post_roll_take.is_some();
-        let pending_in_post_roll = self.engine.transport.playing && self.pass_ended && self.take_tail.is_some();
+        // A pass that waited is the one cancelled: the take an earlier punch-out placed in this
+        // post-roll stays, and the press stops playback as when no take was recording.
+        let placed_in_post_roll = !waited && self.engine.transport.playing && self.post_roll_take.is_some();
+        let pending_in_post_roll = !waited && self.engine.transport.playing && self.pass_ended && self.take_tail.is_some();
         if !(self.engine.transport.recording || pending_in_post_roll || placed_in_post_roll) {
             if waited && !self.is_playing() {
                 return json!({"result": "nothing", "reason": "no take was recording yet: the record pass waiting to start was given up"});
@@ -7875,6 +7877,35 @@ mod tests {
                 assert!(app.engine.undo() && app.engine.redo());
                 assert!(app.engine.session().track(track).unwrap().clips().is_empty());
                 assert!(!app.engine.has_unsaved_recording());
+            }
+            drop(app);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Cancel Take in the post-roll while a punch on the fly pressed there waits for its input:
+    /// the waiting pass is given up, and the take the punch-out placed before it stays.
+    #[test]
+    fn cancel_take_in_post_roll_gives_up_a_waiting_punch_and_keeps_the_placed_take() {
+        for waiting in [false, true] {
+            let (mut app, track, path) = app_punched_to_60_000(&format!("cancel-waiting-{waiting}"));
+            app.play_end = Some(102_000);
+            app.sim = Some((96_000, app.play_end, None));
+            app.handle_transport(0.0);
+            assert!(app.is_playing() && app.take_tail.is_none() && app.post_roll_take.is_some());
+            if waiting {
+                app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: false, inputs: app.armed_audio_inputs() });
+            }
+            app.remote_request = true;
+            let reply = app.run("transport.cancel_take", json!({})).unwrap();
+            assert!(app.record_arming.is_none());
+            let kept = !app.engine.session().track(track).unwrap().clips().is_empty();
+            if waiting {
+                assert_eq!(reply["result"], "stopped", "{reply}");
+                assert!(kept && path.exists(), "the placed take stays");
+            } else {
+                assert_eq!(reply["result"], "cancelled", "{reply}");
+                assert!(!kept && !path.exists());
             }
             drop(app);
             let _ = std::fs::remove_file(path);
