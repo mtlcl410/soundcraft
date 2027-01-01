@@ -854,6 +854,8 @@ impl SoundApp {
             self.ui.status = crate::localized_format!("Cannot record: {err}", err = crate::localization::text("no audio input device"));
             return;
         };
+        // The output the take keeps in time with, as it is now.
+        r.follow(player.and_then(|p| p.output_clock(r)));
         match r.retry_arm(&|| player.map_or(still, soundcraft_playback::Player::position)) {
             Ok(soundcraft_playback::record::Armed::At(at)) => {
                 self.signal.new_take();
