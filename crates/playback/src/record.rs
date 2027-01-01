@@ -1250,10 +1250,15 @@ impl Recorder {
         if self._stream.is_none() || self.fell_back || self.shared.fault.load(Ordering::Acquire) != 0 || self.shared.probe.changed() {
             return Err("Choose and open an individual input device before measuring.");
         }
-        if self.shared.armed.load(Ordering::Acquire) || self.writer.is_some() {
+        if self.takes_input() {
             return Err("Finish recording before measuring.");
         }
         Ok(&self.shared.probe)
+    }
+
+    /// Whether a take holds the input: armed, writing, or waiting to be armed ([`Armed::Waiting`]).
+    fn takes_input(&self) -> bool {
+        self.shared.armed.load(Ordering::Acquire) || self.writer.is_some() || self.arming.is_some()
     }
 
     pub(crate) fn loopback_buffers(&self) -> (Option<u32>, Option<u32>) {
@@ -2743,6 +2748,27 @@ mod tests {
         let (takes, problem) = r.finish();
         assert_eq!((takes, problem), (Vec::new(), None), "nothing from the held callback is in the take");
         assert!(!path.exists());
+    }
+
+    /// A take waiting for a held-up callback holds the input as an armed one does: a loopback
+    /// measurement is refused until the take is armed and finished, or given up.
+    #[test]
+    fn a_take_waiting_to_be_armed_holds_the_input() {
+        let shared = Arc::new(Shared::new(CaptureRing::new(64), 1, 0));
+        let mut r = recorder(&shared);
+        assert!(!r.takes_input());
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        assert!(!shared.armed.load(Ordering::SeqCst) && r.writer.is_none(), "neither armed nor writing yet");
+        assert!(r.takes_input(), "the waiting take holds the input");
+        r.cancel_arm();
+        assert!(!r.takes_input(), "given up");
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.arm(Vec::new(), ONE_FILE, &held_up(&shared)), Ok(Armed::Waiting));
+        shared.inside.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(r.retry_arm(&|| 0), Ok(Armed::At(0)));
+        assert!(r.takes_input(), "armed");
+        r.finish();
+        assert!(!r.takes_input(), "finished");
     }
 
     /// A callback of the first arming that runs on past [`ARM_WAIT`]: recording fails, and the take
