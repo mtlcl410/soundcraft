@@ -1122,6 +1122,29 @@ fn live_input_goes_out_at_once_on_the_track_output_and_stop_or_disarm_end_it() {
     assert_eq!(ended, [[0x83, 61, 0], [0x83, 62, 0]]);
     feed.receive(0, &[0x80, 61, 0]);
     assert!(next(Duration::from_millis(100)).is_err(), "the key's release sends nothing more");
+    // The user's Stop while playing ends what was held then at once; a key pressed after it,
+    // before the stop is published, is not ended by the transport stopping.
+    let base = Instant::now();
+    view.lock().unwrap().push(block(base, 480., 960., Duration::ZERO));
+    worker.unpark();
+    while got.recv_timeout(Duration::from_secs(2)).unwrap().1.get(..2) != Some(&[0xb0, 1][..]) {}
+    let seen = stats.iterations.load(Relaxed) + 2;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stats.iterations.load(Relaxed) < seen && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    feed.receive(0, &[0x90, 64, 100]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x93, 64, 100]);
+    tx.send(Update::ThruStop(feed.clock())).unwrap();
+    worker.unpark();
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x83, 64, 0], "the user's Stop");
+    feed.receive(0, &[0x90, 65, 100]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x93, 65, 100]);
+    view.lock().unwrap().push(Presentation { playing: false, ..block(base, 960., 960., Duration::ZERO) });
+    worker.unpark();
+    assert!(next(Duration::from_millis(300)).is_err(), "the key pressed after the Stop stays held");
+    feed.receive(0, &[0x80, 65, 0]);
+    assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x83, 65, 0]);
     // Out of record: a key held then ends.
     feed.receive(0, &[0x90, 62, 100]);
     assert_eq!(next(Duration::from_secs(2)).unwrap().1, [0x93, 62, 100]);

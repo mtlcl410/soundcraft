@@ -160,7 +160,8 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   Off) ends the notes you hold through thru from that keyboard and channel, each with its own
   Note-Off; All Sound Off also lifts the sustain pedal you hold there. The message itself goes out
   only where another keyboard holds no note or pedal through thru on that port and channel, so a
-  panic button still quiets a note thru did not start, and another player's notes go on.
+  panic button still quiets a note thru did not start (the clips' notes on that port and channel
+  end too), and another player's notes go on.
 - The track's clips keep playing while you play along (they are merged, as on an instrument track).
   When a clip and your keyboard sound the same key on the same port and channel, the device hears
   the Note-Off only when the later of the two ends, since a device ends notes by key, and a key

@@ -783,6 +783,9 @@ struct LiveThru {
     feed: Option<Arc<MidiFeed>>,
     thru: Thru,
     was_playing: bool,
+    /// When the user pressed Stop during this playback ([`Update::ThruStop`]): the transport
+    /// stopping after it ends only what arrived up to then, not a key pressed in between.
+    stopped_at: Option<i64>,
 }
 impl LiveThru {
     /// Take live input from `next` from now on. What the old input held is let go of: its keys'
@@ -831,10 +834,20 @@ impl LiveThru {
             self.thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
         }
     }
-    /// The thru notes off and pedals up that arrived up to `at` (the user's Stop).
-    fn release_before<C: SyncPort>(&mut self, at: i64, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+    /// The user pressed Stop at `at`: the thru notes off and pedals up that arrived up to then.
+    /// While playing, the transport stopping after it ends no more than that.
+    fn user_stop<C: SyncPort>(&mut self, at: i64, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats) {
+        if self.was_playing {
+            self.stopped_at = Some(at);
+        }
         if let Some(f) = &self.feed {
             self.thru.release_before(at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+        }
+    }
+    /// A transport command went to the callback: after a Play, a Stop pressed before it is over.
+    fn transport_command(&mut self, stop: bool) {
+        if !stop {
+            self.stopped_at = None;
         }
     }
     /// Send what arrived, and let go of what lost ports, a Stop or a change of the session end.
@@ -852,7 +865,11 @@ impl LiveThru {
         }
         let playing = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state().is_some_and(|(_, playing)| playing);
         if std::mem::replace(&mut self.was_playing, playing) && !playing {
-            thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
+            let mut send = |name: &str, msg: &[u8]| send_thru(ports, name, msg, f, stats, None);
+            match self.stopped_at.take() {
+                Some(at) => thru.release_before(at, &mut send),
+                None => thru.release_all(&mut send),
+            }
         }
         if thru.holds() {
             let at = at.unwrap_or_else(|| play_position(view, now));
@@ -1172,8 +1189,9 @@ fn drive_ports<C: SyncPort>(
                         messages(&mut |msg| send_now(name, p, msg, &stats));
                     }
                 }
-                Update::ThruStop(at) => live.release_before(at, &mut ports, &stats),
+                Update::ThruStop(at) => live.user_stop(at, &mut ports, &stats),
                 Update::Wake(before, stop) => {
+                    live.transport_command(stop);
                     // A Stop the callback has not answered yet still ends the notes, by its own
                     // deadline, when another command follows it.
                     let unanswered = transition.filter(|&(_, _, stopping)| stopping).map(|(_, deadline, _)| deadline);
