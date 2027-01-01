@@ -1135,6 +1135,27 @@ mod tests {
         }
     }
 
+    /// A clip recorded into from its start keeps the notes of its kept performance from before its start (after a trim),
+    /// whatever the delay: one that goes on past the start ends there.
+    #[test]
+    fn a_take_into_an_edit_locked_clip_keeps_the_performance_before_its_start() {
+        for delay in [0.0, 300.0] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+            let note = |start, length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length };
+            let kept = Sequence { notes: vec![note(-500, 100), note(-100, 960)], ..Sequence::default() };
+            e.session_mut().midi_originals.insert(clip, kept);
+            e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), delay);
+            let events = [ev(50_000, 0, 0x90, 64, 100), ev(51_000, 0, 0x80, 64, 0)];
+            add_midi_recording(&mut e, Range::new(48_000, 120_000), &events, &["Keys".to_string()], false);
+            let notes: Vec<(i64, i64)> =
+                e.session().midi_originals[&clip].notes.iter().filter(|n| n.pitch == 60).map(|n| (n.start, n.length)).collect();
+            assert_eq!(notes, [(-500, 100), (-100, 100)], "delay {delay}");
+        }
+    }
+
     /// In an edit-locked clip the take records into, a note is ended as the track's Real-Time Properties play it:
     /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too,
     /// and one that a shorter duration ends before the take is left as it is. A note that a delay plays from inside the
@@ -1168,7 +1189,7 @@ mod tests {
         add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
         let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
         assert_eq!(sequence.notes.iter().find(|n| n.pitch == 60).map(|n| n.length), Some(length), "played shorter, it is kept whole");
-        // Delayed, a note stored just before the take plays inside it: it gives way to the take, in the clip and in its
+        // Delayed, a note stored just before the take plays from its start on: it gives way to the take, in the clip and in its
         // kept performance. One that the delay still plays before the take ends there.
         for (before, delay, kept) in [(100, 300_i32, false), (100, 50, true)] {
             let mut e = Engine::default();
