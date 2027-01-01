@@ -975,6 +975,7 @@ impl SoundApp {
             }
         }
         if let Some(r) = self.recorder.as_mut().filter(|_| !inputs.is_empty()) {
+            r.follow(self.player.as_ref().and_then(|p| p.output_clock(r)));
             r.arm(inputs, files(r.take_rate()))?;
             self.signal.new_take();
         }
@@ -5092,6 +5093,8 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app);
         }
+        // The clock stands still, so a frame longer than the tail doesn't end it.
+        app.advance_test_clock(std::time::Duration::ZERO);
         app.engine.transport_requests.push(TransportRequest::Stop);
         let delay = frame(&mut app);
         assert!(app.take_tail.is_some(), "the Stop started the tail");
