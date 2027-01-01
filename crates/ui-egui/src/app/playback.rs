@@ -5365,6 +5365,44 @@ mod tests {
         app.stop_play();
     }
 
+    /// The same when another audio track was record-enabled during the wait, so the pass is planned again while Play
+    /// runs: also with Punch Recording off it is a pass from stop, not a punch on the fly to refuse.
+    #[test]
+    fn a_pass_from_stop_planned_again_while_play_runs_is_no_punch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.path().to_path_buf());
+        app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+        let (first, second) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        // Both record the input's only channel.
+        let input = app.engine.session().tracks[0].mixer.input.clone();
+        app.engine.session_mut().tracks[1].mixer.input = input;
+        app.run("mix.record_arm", json!({"tracks": [first], "value": true})).unwrap();
+        app.run("edit.select", json!({"tracks": [first], "start": 240_000, "end": 288_000})).unwrap();
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        assert!(!soundcraft_engine::cmd::punches_audio_on_the_fly(&app.engine.session().edit), "Punch Recording is off");
+        let pre = app.engine.session().edit.pre_roll;
+        app.recorder = Some(recorder_held_up());
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        app.engine.transport_requests.push(TransportRequest::Play);
+        app.handle_transport(0.0);
+        assert!(app.is_playing() && app.record_arming.is_some(), "Play plays; the pass still waits");
+        app.run("mix.record_arm", json!({"tracks": [first], "value": false})).unwrap();
+        app.run("mix.record_arm", json!({"tracks": [second], "value": true})).unwrap();
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        assert!(!app.ui.status.contains("Punch Recording"), "{}", app.ui.status);
+        assert_eq!((app.record_start, app.punch), (240_000 - pre, Some(Range::new(240_000, 288_000))), "from its pre-roll, into its punch range");
+        let takes: Vec<_> = app.take_plan.as_ref().unwrap().takes.iter().map(|t| t.track).collect();
+        assert_eq!(takes, [second], "onto the track enabled during the wait");
+        app.stop_play();
+    }
+
     /// The same with a running audio engine: playback Play started is stopped before the pass
     /// starts from its pre-roll, so the audio engine times the take (its record stamp) from where
     /// the pass starts, not from where Play had got to. The engine runs on a clock timed as a
