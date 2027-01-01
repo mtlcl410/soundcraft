@@ -1172,7 +1172,7 @@ fn pan_sliders(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     ui.spacing_mut().slider_width = 120.0;
     let stereo = track.mixer.pan.len() > 1;
     for (i, side) in ["L", "R"].into_iter().enumerate().take(track.mixer.pan.len()) {
-        let before = track.mixer.pan.get(i).copied().unwrap_or(0.0);
+        let before = crate::mix_window::mixer_display_pan(app, track, i);
         let mut pan = before;
         // ponytail: no double-click reset on the sliders; the readout's Alt-click resets every panner at once.
         // No step either: a slider rounds to it when drawn, which would rewrite a pan off the grid just by opening the popup.

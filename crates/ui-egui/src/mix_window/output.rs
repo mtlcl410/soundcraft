@@ -65,7 +65,7 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.add_space(((ui.available_width() - 36.0 * n as f32) / 2.0).max(0.0));
                         for i in 0..n {
                             ui.vertical(|ui| {
-                                let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
+                                let mut v = crate::mix_window::mixer_display_pan(app, &track, i);
                                 let before = v;
                                 let resp = pan_knob(ui, 32.0, &mut v, &format!("{name} output pan {} (drag; double-click centres)", i + 1));
                                 if resp.dragged() {

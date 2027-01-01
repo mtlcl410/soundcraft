@@ -1901,7 +1901,11 @@ impl SoundApp {
     pub(crate) fn release_retargeted_sends(&mut self) {
         let session = self.engine.session();
         let send_route = |t, slot: usize| session.track(t).and_then(|tr| tr.mixer.sends.get(slot)?.as_ref()).map(|send| &send.target);
-        self.touched_sends.retain(|&(t, slot), route| send_route(t, slot) == Some(route));
+        // Only the same send, given another destination: one removed or replaced is another send, which
+        // `forget_replaced_sends` sets aside with its latch for an Undo to bring back.
+        let (engine, seen) = (&self.engine, &self.write_pass.send_gens);
+        let same_send = |t, slot| seen.get(&(t, slot)).is_none_or(|known| *known == engine.send_generation(t, slot));
+        self.touched_sends.retain(|&(t, slot), route| send_route(t, slot).is_none_or(|now| now == route || !same_send(t, slot)));
         self.midi_moves.retain(|(target, _)| match target.parameter {
             soundcraft_engine::midi_learn::Parameter::SendLevel { slot, bus } | soundcraft_engine::midi_learn::Parameter::SendPan { slot, bus } => {
                 send_route(target.track, slot) == Some(&soundcraft_model::Route::Bus(bus))
@@ -2250,6 +2254,28 @@ impl SoundApp {
             Some(Gesture::Pan { track, index }) if dragging => Some((*track, *index)),
             _ => None,
         };
+        // The group members a learned control's turn moves along, and those of a dragged pan: written along with it.
+        let riding = |t: &&soundcraft_model::Track| matches!(t.mixer.automation_mode, M::Touch | M::Latch | M::TouchLatch);
+        let pan_members = |lead: TrackId, i: usize| {
+            let s = self.engine.session();
+            soundcraft_engine::cmd::pan_group_members(s, lead)
+                .into_iter()
+                .filter_map(|id| s.track(id))
+                .filter(riding)
+                .map(move |t| (t.id, pan_lane(i).to_string()))
+        };
+        let mut along: Vec<(TrackId, String)> = panned.map_or_else(Vec::new, |(lead, i)| pan_members(lead, i).collect());
+        for (target, _) in self.midi_moves.iter().filter(|(target, _)| !self.write_pass.held_knobs.contains(target)) {
+            match target.parameter {
+                Parameter::Volume => along.extend(crate::mix_window::ridden_members(self, target.track, None).map(|t| (t.id, "volume".to_string()))),
+                Parameter::SendLevel { slot, .. } => {
+                    along.extend(crate::mix_window::ridden_members(self, target.track, Some(slot)).map(|t| (t.id, send_lane(slot))));
+                }
+                Parameter::Pan(i) => along.extend(pan_members(target.track, i)),
+                _ => {}
+            }
+        }
+        let along = |t: TrackId, lane: &str| along.iter().any(|(id, l)| *id == t && l == lane);
         // A surround panner is no left/right pan.
         let surround: Vec<TrackId> =
             self.engine.session().tracks.iter().filter(|t| crate::mix_window::surround_panned(self, t)).map(|t| t.id).collect();
@@ -2258,7 +2284,7 @@ impl SoundApp {
         for t in &self.engine.session().tracks {
             let m = t.mixer.automation_mode;
             let member = fader_group.contains(&t.id);
-            let turned_now = turned(t.id, Parameter::Volume);
+            let turned_now = turned(t.id, Parameter::Volume) || along(t.id, "volume");
             if writes(m, dragging && (fader_track == Some(t.id) || member) || turned_now, self.touched.contains(&t.id)) {
                 points.push((t.id, "volume".to_string(), t.mixer.volume_db, m));
                 self.touched.insert(t.id);
@@ -2272,7 +2298,8 @@ impl SoundApp {
                 let Some(s) = s else { continue };
                 let member = send_fader.is_some_and(|(_, held)| held == slot) && send_group.contains(&t.id);
                 let lead = send_fader == Some((t.id, slot));
-                let turned_now = matches!(s.target, soundcraft_model::Route::Bus(bus) if turned(t.id, Parameter::SendLevel { slot, bus }));
+                let turned_now = matches!(s.target, soundcraft_model::Route::Bus(bus) if turned(t.id, Parameter::SendLevel { slot, bus }))
+                    || along(t.id, &send_lane(slot));
                 let latched = self.touched_sends.get(&(t.id, slot)) == Some(&s.target);
                 if writes(m, dragging && (lead || member) || turned_now, latched) {
                     points.push((t.id, send_lane(slot), s.level_db, m));
@@ -2289,7 +2316,7 @@ impl SoundApp {
                 continue;
             }
             for (i, pan) in t.mixer.pan.iter().take(2).enumerate() {
-                let touched_now = panned == Some((t.id, i)) || turned(t.id, Parameter::Pan(i));
+                let touched_now = panned == Some((t.id, i)) || turned(t.id, Parameter::Pan(i)) || along(t.id, pan_lane(i));
                 if writes(m, touched_now, self.touched_pans.contains(&(t.id, i))) {
                     points.push((t.id, pan_lane(i).to_string(), *pan, m));
                     self.touched_pans.insert((t.id, i));
@@ -3220,12 +3247,12 @@ pub(super) const PASS: &str = "automation_pass";
 /// Seconds a lane let go of in Touch takes to glide back to the curve it had before the pass.
 const TOUCH_RETURN: f64 = 0.25;
 
-/// The id of the automation lane of send `slot`'s level.
 /// The lane id of a track's panner `index` (0 left or mono, 1 right).
 fn pan_lane(index: usize) -> &'static str {
     if index == 0 { "pan" } else { "pan2" }
 }
 
+/// The id of the automation lane of send `slot`'s level.
 fn send_lane(slot: usize) -> String {
     let letter = u8::try_from(slot).ok().and_then(|s| b'a'.checked_add(s)).map_or('?', char::from);
     format!("send_{letter}_level")

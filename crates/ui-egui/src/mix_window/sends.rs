@@ -408,7 +408,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// The level a send's slot and its Send window show, as [`super::mixer_display_volume_db`] does for a fader: what its
 /// automation plays, or `stored`, its own level, while it is held or set by hand.
-fn displayed_send_db(app: &SoundApp, track: &Track, slot: usize, stored: f32) -> f32 {
+pub(crate) fn displayed_send_db(app: &SoundApp, track: &Track, slot: usize, stored: f32) -> f32 {
     let Ok(param) = u8::try_from(slot).map(soundcraft_model::AutoParam::SendLevel) else { return stored };
     let id = track.id;
     let grabbed = matches!(app.gesture, Some(crate::Gesture::SendFader { track: lead, slot: held })

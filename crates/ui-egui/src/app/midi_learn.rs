@@ -205,6 +205,20 @@ impl SoundApp {
         }
     }
 
+    /// The value the control of `target` shows, for a relative encoder to step from: a fader, pan or send level shows
+    /// the curve its automation plays until it is touched.
+    fn shown_value(&self, target: Target) -> Option<f32> {
+        let track = self.engine.session().track(target.track)?;
+        Some(match target.parameter {
+            Parameter::Volume => crate::mix_window::mixer_display_volume_db(self, track, target.track),
+            Parameter::Pan(i) => crate::mix_window::mixer_display_pan(self, track, i),
+            Parameter::SendLevel { slot, .. } => {
+                crate::mix_window::displayed_send_db(self, track, slot, track.mixer.sends.get(slot)?.as_ref()?.level_db)
+            }
+            _ => return None,
+        })
+    }
+
     pub(super) fn service_midi_learn(&mut self) -> bool {
         self.sync_midi_routes();
         let Some(feed) = self.midi_inputs.as_ref().map(|inputs| Arc::clone(inputs.feed())) else { return false };
@@ -262,7 +276,8 @@ impl SoundApp {
         let now = feed.clock();
         for ((binding, change), start) in updates.into_iter().zip(starts) {
             let target = binding.target;
-            let Some((id, params)) = mixer_move(self.engine.session(), &binding, change) else { continue };
+            let shown = self.shown_value(target);
+            let Some((id, params)) = mixer_move(self.engine.session(), &binding, change, shown) else { continue };
             // A switch is a discrete edit. Each press keeps its own undo step.
             if switch(&binding) {
                 if let Err(err) = self.engine.execute(id, &params) {
@@ -299,10 +314,13 @@ impl SoundApp {
     }
 }
 
+/// The command that moves `binding`'s control for `change`. A relative encoder steps from `shown`, the value its control
+/// shows (the curve while automation plays it), when there is one.
 fn mixer_move(
     session: &soundcraft_model::Session,
     binding: &Binding,
     change: soundcraft_playback::midi::ControlChange,
+    shown: Option<f32>,
 ) -> Option<(&'static str, Value)> {
     let target = binding.target;
     if !target.available(session) {
@@ -318,9 +336,9 @@ fn mixer_move(
     }
     let value = if binding.mode == ControlMode::Relative64 {
         let pos = match parameter {
-            Parameter::Volume => soundcraft_model::fader_db_to_pos(mix.volume_db) * 127.0,
-            Parameter::Pan(i) => pan_cc(*mix.pan.get(i)?),
-            Parameter::SendLevel { slot, .. } => soundcraft_model::fader_db_to_pos(mix.sends.get(slot)?.as_ref()?.level_db) * 127.0,
+            Parameter::Volume => soundcraft_model::fader_db_to_pos(shown.unwrap_or(mix.volume_db)) * 127.0,
+            Parameter::Pan(i) => pan_cc(shown.unwrap_or(*mix.pan.get(i)?)),
+            Parameter::SendLevel { slot, .. } => soundcraft_model::fader_db_to_pos(shown.unwrap_or(mix.sends.get(slot)?.as_ref()?.level_db)) * 127.0,
             Parameter::SendPan { slot, .. } => pan_cc(mix.sends.get(slot)?.as_ref()?.pan),
             _ => return None,
         };
@@ -504,12 +522,21 @@ mod tests {
             let sends = points(&app, AutoParam::SendLevel(0));
             assert!(volumes > 0 && pans > 0 && sends > 0);
             // The turn ends: Touch writes the glide back to where it was, once.
+            let pan_before = 0.0;
             frame(&mut app, 400);
+            let back = app.engine.transport.position;
+            let half_second = i64::from(app.engine.session().sample_rate.hz()) / 2;
             let (volumes, pans, sends) = (points(&app, AutoParam::Volume), points(&app, AutoParam::Pan(0)), points(&app, AutoParam::SendLevel(0)));
             frame(&mut app, 100);
             assert_eq!(points(&app, AutoParam::Volume) > volumes, mode != "touch", "{mode}");
             assert_eq!(points(&app, AutoParam::Pan(0)) > pans, mode != "touch", "{mode}");
             assert_eq!(points(&app, AutoParam::SendLevel(0)) > sends, mode != "touch", "{mode}");
+            // Past the glide back, before Stop.
+            frame(&mut app, 400);
+            if mode == "touch" {
+                let pan_then = app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().value_at(back + half_second, 0.0);
+                assert_eq!(pan_then, pan_before, "let go, Touch is back on the pan it had");
+            }
             assert_eq!(app.engine.undo_history().len(), before + 1);
             app.run("transport.stop", json!({})).unwrap();
             frame(&mut app, 20);
@@ -937,6 +964,59 @@ mod tests {
         assert!((back - -0.5).abs() < 1e-3, "a second after the turn the curve plays again ({back})");
         assert!((lane.value_at(stop + sec / 10, 0.0) - -0.5).abs() < 1e-3, "the curve goes on after Stop");
         assert!((lane.value_at(sec / 10, 0.0) - -0.5).abs() < 1e-3, "before the turn the curve stays");
+    }
+
+    /// A relative encoder over a pan curve steps from the pan the curve plays, not from the stored one.
+    #[test]
+    fn a_relative_pan_encoder_steps_from_the_curve() {
+        use soundcraft_model::AutoParam;
+        let (mut app, feed, id, port) = controller();
+        app.run(
+            "midi.learn.bind",
+            json!({"target":{"track":id,"parameter":{"pan":0}},"source":{"device":"Keys","channel":1,"cc":75},"mode":"relative_64"}),
+        )
+        .unwrap();
+        let sec = i64::from(app.engine.session().sample_rate.hz());
+        for at in [0, 30 * sec] {
+            app.run("automation.set_point", json!({"track":id,"param":"pan","at":at,"value":-0.5})).unwrap();
+        }
+        app.run("mix.pan", json!({"track":id,"pan":0.0,"index":0})).unwrap();
+        app.run("mix.automation_mode", json!({"tracks":[id],"mode":"touch"})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = frames(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, 50);
+        }
+        feed.receive(port, &[0xb0, 75, 65]);
+        frame(&mut app, 50);
+        let ridden = app.engine.transport.position;
+        frame(&mut app, 50);
+        let lane = app.engine.session().track(id).unwrap().lane(&AutoParam::Pan(0)).unwrap().clone();
+        assert_eq!(lane.value_at(ridden, 0.0), pan(33), "one step right of the curve's -0.5 (CC 32)");
+    }
+
+    /// A learned fader turned on a group's lead writes the members it moves, as a drag does.
+    #[test]
+    fn a_learned_fader_on_a_group_lead_writes_its_members() {
+        use soundcraft_model::AutoParam;
+        let (mut app, feed, kick, port) = controller();
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        app.run("mix.automation_mode", json!({"tracks":[kick, snare],"mode":"latch"})).unwrap();
+        app.run("track.group", json!({"tracks":[kick, snare],"attributes":["volume"]})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        let frame = frames(&ctx);
+        frame(&mut app, 50);
+        for value in [60, 62, 64] {
+            feed.receive(port, &[0xb0, 71, value]);
+            frame(&mut app, 50);
+        }
+        let ridden = app.engine.transport.position;
+        frame(&mut app, 50);
+        let level = app.engine.session().track(snare).unwrap().mixer.volume_db;
+        let lane = app.engine.session().track(snare).unwrap().lane(&AutoParam::Volume).cloned();
+        assert_eq!(lane.map(|l| l.value_at(ridden, 0.0)), Some(level), "the member is written where the turn moved it");
     }
 
     /// A knob moving a track that writes nothing, while another track could write, is one undo

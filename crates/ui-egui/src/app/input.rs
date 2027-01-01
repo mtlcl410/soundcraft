@@ -131,7 +131,8 @@ impl SoundApp {
         let taken_back = lock(&press).taken_back.take();
         if let Some(on_a_control) = taken_back {
             // Only a fader that this window's press holds: the mouse can hold one in Edit.
-            if on_a_control && self.fader_gesture_in_mix && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
+            let fader = self.fader_gesture_in_mix && matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. }));
+            if on_a_control && (fader || matches!(self.gesture, Some(Gesture::Pan { .. }))) {
                 self.gesture = None;
             }
             ctx.input_mut(|i| i.pointer = Default::default());

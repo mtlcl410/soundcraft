@@ -456,6 +456,13 @@ pub fn group_members(s: &Session, t: TrackId, send: Option<usize>) -> Vec<TrackI
     ids
 }
 
+/// The members of `t`'s active mix groups whose pan moves with its own (`mix.pan`), `t` left out.
+pub fn pan_group_members(s: &Session, t: TrackId) -> Vec<TrackId> {
+    let mut ids = grouped_ids(s, t, "pan");
+    ids.retain(|id| *id != t);
+    ids
+}
+
 /// `t` plus the members of its active mix groups that share `attr`.
 /// `t` and its active mix-group siblings that share `attr`. A basic folder has no audio path, so
 /// it neither leads a group change nor follows one.

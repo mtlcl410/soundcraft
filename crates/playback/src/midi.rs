@@ -786,7 +786,6 @@ impl MidiFeed {
             if shut() || open.is_some_and(|o| !o.load(Ordering::Acquire)) {
                 return None;
             }
-            self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
             // A control change assigned (or being learned) with MIDI Learn goes to the UI thread,
             // not to the audio thread.
             let ev = unpack(e);
@@ -803,6 +802,8 @@ impl MidiFeed {
                     return Some(true);
                 }
             }
+            // Captured control changes hold no note or pedal: only what goes on to the audio thread counts.
+            self.heard.fetch_or(midi_port_bit(port), Ordering::Release);
             let now = self.now();
             // Losses from a full queue go into the queue first, where they happened: ahead of
             // the first event that fits again. Each mark carries the time its port's events

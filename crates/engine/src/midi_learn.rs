@@ -32,7 +32,7 @@ impl Target {
             Parameter::SendLevel { slot, bus } | Parameter::SendPan { slot, bus } => {
                 track.mixer.sends.get(slot).and_then(Option::as_ref).is_some_and(|send| send.target == soundcraft_model::Route::Bus(bus))
             }
-            Parameter::Pan(index) => index < 2 && track.kind != TrackKind::Vca && index < track.mixer.pan.len(),
+            Parameter::Pan(index) => index < 2 && soundcraft_mix::has_pan_and_sends(track.kind) && index < track.mixer.pan.len(),
         })
     }
 }
@@ -96,8 +96,8 @@ pub(crate) fn stored(session: &Session) -> impl Iterator<Item = (&String, Bindin
 
 /// A send to `bus` moved from send slot `from` to `to` (`mix.send_transfer`) takes the assignments of its level and pan
 /// along, as it takes its automation lanes; a copy (`from` is `None`) takes none, as a control has one assignment. Those
-/// of the send replaced in `to` go with that send. Assignments of another bus in `from` (kept for an Undo that brings
-/// that send back) stay.
+/// of the send replaced in `to` go with that send, also those kept for another bus. In `from`, assignments for another
+/// bus stay, as they do in any slot: a send put back on that bus there gets its controls again.
 pub(crate) fn move_send(session: &mut Session, from: Option<(TrackId, usize)>, to: (TrackId, usize), bus: Option<soundcraft_model::BusId>) {
     let on = |target: Target, (track, slot): (TrackId, usize)| {
         target.track == track && matches!(target.parameter, Parameter::SendLevel { slot: s, .. } | Parameter::SendPan { slot: s, .. } if s == slot)

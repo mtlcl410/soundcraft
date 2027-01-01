@@ -4148,6 +4148,41 @@ fn a_looped_latch_pan_ends_each_round_at_the_loop_end() {
     assert!(app.touched_pans.is_empty(), "Stop ends the pass");
 }
 
+/// A pan dragged on a group's lead moves the members linked for pan, and the pass writes them along.
+#[test]
+fn a_grouped_pan_writes_the_members_it_moves() {
+    let (mut app, kick, sec) = kick_pan_ride("latch");
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    let width = |app: &SoundApp, t| app.engine.session().track(t).unwrap().mixer.pan.len();
+    assert_eq!(width(&app, kick), width(&app, snare), "a pan moves members of the same width");
+    app.run("mix.automation_mode", json!({"tracks": [snare.0], "mode": "latch"})).unwrap();
+    app.run("track.group", json!({"tracks": [kick.0, snare.0], "attributes": ["pan"]})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    grab_pan(&mut app, kick, 0.8);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 10);
+    let stop = stop_pass(&mut app);
+    let moved = app.engine.session().track(snare).unwrap().mixer.pan[0];
+    let lane = app.engine.session().track(snare).unwrap().lane(&soundcraft_model::AutoParam::Pan(0)).cloned();
+    let written = lane.map(|l| l.value_at(stop - sec / 10, 0.0));
+    assert_eq!(written, Some(moved), "the member's pan is written where it was moved to");
+}
+
+/// A pan knob grabbed over a curve starts from the pan the curve plays, as a fader does.
+#[test]
+fn a_pan_grabbed_over_a_curve_starts_from_it() {
+    let (mut app, kick, sec) = kick_pan_ride("touch");
+    app.run("mix.pan", json!({"track": kick.0, "pan": 0.0, "index": 0})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    let track = app.engine.session().track(kick).unwrap().clone();
+    assert!((crate::mix_window::mixer_display_pan(&app, &track, 0) - -0.5).abs() < 1e-3, "the knob shows the curve, not the stored centre");
+}
+
 /// A pan latched in one pass is not latched in the next: that pass, touching nothing, leaves the curve as it is.
 #[test]
 fn a_latched_pan_is_let_go_at_stop() {

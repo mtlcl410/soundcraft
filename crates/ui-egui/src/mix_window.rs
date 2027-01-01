@@ -41,6 +41,7 @@ pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{
     free_bus_name, input_name, midi_output_popup, midi_output_selector, output_available, output_name, route_popup, strip_output,
 };
+pub(crate) use sends::displayed_send_db;
 #[cfg(test)]
 use sends::dragged_send_db;
 #[cfg(test)]
@@ -1398,7 +1399,7 @@ fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -
             let cx = if n == 2 { x0 + inner_w * (0.25 + 0.5 * i as f32) } else { x0 + inner_w * 0.5 };
             let kr = Rect::from_center_size(pos2(cx, y + 17.0), vec2(ks, ks));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
-            let mut v = track.mixer.pan.get(i).copied().unwrap_or(0.0);
+            let mut v = mixer_display_pan(app, track, i);
             let before = v;
             let resp = pan_knob(&mut c, ks, &mut v, &crate::localized_format!("{} pan {} (drag; double-click centres)", track.name, i + 1));
             if resp.dragged() {
@@ -1670,6 +1671,18 @@ pub(crate) fn carried_members(app: &SoundApp, lead: TrackId, send: Option<usize>
 /// remainder of the pass. Before a Latch fader has been touched, it still follows playback.
 fn fader_overrides_automation(grabbed: bool, mode: soundcraft_model::AutomationMode, latched: bool) -> bool {
     grabbed || matches!(mode, soundcraft_model::AutomationMode::Latch | soundcraft_model::AutomationMode::TouchLatch) && latched
+}
+
+/// The pan a knob or slider shows: while playing, what its lane plays, unless it is held, turned by a learned control
+/// or latched, as [`mixer_display_volume_db`] does for a fader; stopped, the panner's own value. A grab starts from it.
+pub(crate) fn mixer_display_pan(app: &SoundApp, track: &Track, index: usize) -> f32 {
+    let stored = track.mixer.pan.get(index).copied().unwrap_or(0.0);
+    let Ok(side) = u8::try_from(index) else { return stored };
+    let held = matches!(app.gesture, Some(crate::Gesture::Pan { track: t, index: i }) if t == track.id && i == index);
+    let grabbed = held || app.midi_turning(track.id, Parameter::Pan(index));
+    let overrides =
+        !app.is_playing() || fader_overrides_automation(grabbed, track.mixer.automation_mode, app.touched_pans.contains(&(track.id, index)));
+    displayed_db(track, &AutoParam::Pan(side), stored, app.position(), overrides).clamp(-1.0, 1.0)
 }
 
 /// Both Mix displays follow playback while running, and show the level where Play starts while stopped.
