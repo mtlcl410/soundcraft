@@ -124,7 +124,7 @@ impl SoundApp {
         let s = self.engine.session();
         self.engine.transport.playing
             || soundcraft_mix::monitors_audio_input(s, self.recorder.is_some())
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected() && s.tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(s, t)))
     }
 
     /// Puts on record whether audio runs through installed plugins, for the next launch in case one of them ends this
@@ -162,6 +162,8 @@ impl SoundApp {
         self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(false);
         player.locate(at);
@@ -501,6 +503,17 @@ impl SoundApp {
             self.loss_said = (trouble != OutputTrouble::ClockTooSlow).then(|| lost.clone());
             self.with_shown_stop_note(if note_playing { lost } else { self.after_take_notice(lost) })
         };
+        // An armed transport is told apart: Record Ready ends with it. Not for a reset or a slow
+        // clock, which SoundCraft recovers from by itself (a Play meanwhile is refused and says why).
+        let gone = matches!(trouble, OutputTrouble::Gone | OutputTrouble::Stalled | OutputTrouble::Bug);
+        let said = match gone.then(|| self.record_ready_cancelled(true, &cause, then)).flatten() {
+            // What the line says goes once the output runs again, as the loss's own line does.
+            Some(cancelled) => {
+                self.loss_said = Some(cancelled.clone());
+                cancelled
+            }
+            None => said,
+        };
         self.say_audio_problem(said, note_recording);
         if recording {
             self.say_again_once_placed(&cause, Some(then));
@@ -642,6 +655,9 @@ impl SoundApp {
             self.after_take_notice(input_status(false, false, &what, then))
         };
         if device {
+            // As for the output: a lost input ends Record Ready for a pass that takes it in.
+            let gone = reconnect.is_some();
+            let said = gone.then(|| self.record_ready_cancelled(false, &what, then)).flatten().unwrap_or(said);
             self.say_audio_problem(said, recording);
         } else {
             // A disk or writer problem has nothing to do with the devices: it is said as any other line.
@@ -749,6 +765,8 @@ impl SoundApp {
         self.cancel_arming();
         self.recorder = None;
         self.recorder_failed = false;
+        // A loss that cancelled Record Ready was of the devices before.
+        self.record_ready_lost = None;
         self.signal_measured_anew();
         let player = self.reopen_player(after_reset);
         self.set_player(Some(player));
@@ -784,8 +802,14 @@ impl SoundApp {
         if self.player.as_ref().is_some_and(Player::uses_asio) {
             drop(self.player.take());
         }
+        // As playback hears it: a record-enabled audio track at its record level.
+        let session = self.engine.audio_session_arc();
+        #[cfg(test)]
+        {
+            self.opened_player_session = Some(std::sync::Arc::clone(&session));
+        }
         let player = reopen(&mut self.player, &self.ui.audio, || {
-            Player::in_place_of(own, self.engine.session_arc(), self.engine.state_generations(), &self.ui.audio, after_reset)
+            Player::in_place_of(own, session, self.engine.state_generations(), &self.ui.audio, after_reset)
         });
         self.restore_refused_plugin_states(&player, &before, &polled, &captured);
         self.attach_midi(&player);
@@ -827,8 +851,16 @@ impl SoundApp {
         let polled = self.stored_plugin_states();
         let unread = self.capture_plugin_states_checked();
         let captured = self.stored_plugin_states();
+        // As playback hears it: a record-enabled audio track at its record level.
+        let session = self.engine.audio_session_arc();
+        #[cfg(test)]
+        {
+            if self.player.as_ref().is_some_and(Player::output_answered) {
+                self.opened_player_session = Some(std::sync::Arc::clone(&session));
+            }
+        }
         let Some(p) = &self.player else { return };
-        let Some(player) = p.late_output(self.engine.session_arc(), self.engine.state_generations()) else {
+        let Some(player) = p.late_output(session, self.engine.state_generations()) else {
             if !p.output_pending() {
                 self.ui.say(output_cannot_open().into());
             }
@@ -2271,6 +2303,26 @@ mod reset_tests {
         }
     }
 
+    /// The automatic reopen after a device reset opens the player on the session as it is heard: an armed track at
+    /// −20 dB stays at its record level, without its volume lane.
+    #[test]
+    fn a_reset_reopen_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::services::Services::default());
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        assert_eq!(app.reopen_after_reset(CAUSE, ResetSide::Output, false, false), REOPENS);
+        app.watch_output();
+        assert!(app.reopen_pending.is_none(), "the pending reopen is done");
+        let s = app.opened_player_session.clone().expect("the reset reopened the player");
+        let tr = s.track(vox).unwrap();
+        assert_eq!((tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some()), (-20.0, false));
+        close(&mut app);
+    }
+
     #[test]
     fn a_driver_that_resets_again_on_its_own_is_left_to_the_user() {
         let mut app = app_after_an_automatic_reopen();
@@ -3080,6 +3132,66 @@ mod signal_tests {
         app.ui.status = "Saved".into();
         app.reconnect_audio();
         assert_eq!(app.ui.status, "Saved");
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// An output device that answers late is taken up with the session as it is heard: a record-enabled audio track at
+    /// its record level, without its volume lane.
+    #[test]
+    fn a_late_output_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = app();
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        app.player = Some(soundcraft_playback::Player::waiting_for_output(app.engine.session_arc(), answered));
+        answer.send(true).unwrap();
+        let came = (0..1_000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.player.as_ref().is_some_and(soundcraft_playback::Player::output_answered)
+        });
+        assert!(came, "the device did not answer");
+        app.await_output();
+        assert!(app.player.as_ref().is_some_and(|p| !p.silent), "the late device is taken up");
+        let s = app.opened_player_session.clone().expect("the late device's player got a session");
+        let tr = s.track(vox).unwrap();
+        assert_eq!((tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some()), (-20.0, false));
+        if let Some(p) = app.player.take() {
+            p.stop();
+        }
+    }
+
+    /// A device change (Apply) or Reconnect opens the player on the session as it is heard: a
+    /// record-enabled audio track at its record level, without its volume lane, not at its play
+    /// level until the next edit or Play.
+    #[test]
+    fn a_reopened_player_hears_an_armed_track_at_its_record_level() {
+        use soundcraft_model::AutoParam;
+        let mut app = app();
+        app.run("track.new", serde_json::json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": 0.0})).unwrap();
+        app.engine.session_mut().track_mut(vox).unwrap().lane_mut(&AutoParam::Volume).set_point(0, -3.0);
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": true})).unwrap();
+        app.run("mix.volume", serde_json::json!({"track": vox.0, "db": -20.0})).unwrap();
+        let heard = |app: &super::SoundApp| {
+            let s = app.opened_player_session.clone().expect("a player was opened");
+            let tr = s.track(vox).unwrap();
+            (tr.mixer.volume_db, tr.lane(&AutoParam::Volume).is_some())
+        };
+        app.apply_audio_config(app.ui.audio.clone()).unwrap();
+        assert_eq!(heard(&app), (-20.0, false), "Apply");
+        app.opened_player_session = None;
+        app.reconnect_audio();
+        assert_eq!(heard(&app), (-20.0, false), "Reconnect");
+        app.run("mix.record_arm", serde_json::json!({"track": vox.0, "value": false})).unwrap();
+        app.reconnect_audio();
+        assert_eq!(heard(&app), (0.0, true), "disarmed: the play level and its automation");
         if let Some(p) = app.player.take() {
             p.stop();
         }

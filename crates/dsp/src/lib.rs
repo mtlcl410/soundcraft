@@ -13,6 +13,7 @@
 //!
 //! Audio is planar `f32`: `io[channel][frame]`.
 
+mod analog_shape;
 pub mod biquad;
 pub mod follow;
 pub mod load_turn;
@@ -26,6 +27,7 @@ pub mod pitch_detect;
 pub mod plugin_activity;
 pub mod plugins;
 pub mod spectrum;
+mod sysex;
 mod util;
 pub mod view;
 
@@ -33,9 +35,10 @@ pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
+pub use plugins::dynamics::{CLIP_COMP_INFO, Compressor, compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
+pub use sysex::{SysExQueue, SysExSpan};
 pub use view::{ChoiceIs, EqBand, EqView, PluginView};
 
 use std::sync::Arc;
@@ -265,6 +268,13 @@ pub struct PluginInfo {
 }
 
 impl PluginInfo {
+    /// What `param` is set to in a new insert, and by the factory default. A session's insert that lacks a parameter has
+    /// its default instead, which can differ where a newer sound must not reach older songs.
+    pub fn start(&self, param: &ParamInfo) -> f32 {
+        let own = if self.id == plugins::eq::EQ1_INFO.id { plugins::eq::EQ1_START } else { &[] };
+        own.iter().find(|(id, _)| *id == param.id).map_or(param.default, |(_, v)| *v)
+    }
+
     /// Looks up a parameter description by id.
     pub fn param(&self, id: &str) -> Option<&'static ParamInfo> {
         self.params.iter().find(|p| p.id == id)
@@ -430,8 +440,16 @@ pub trait Plugin: Send {
     fn gain_reduction_db(&self) -> f32 {
         0.0
     }
+    /// The least of it within the last block: a gate that opened for less than a block says so only here.
+    fn least_gain_reduction_db(&self) -> f32 {
+        self.gain_reduction_db()
+    }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
+    /// Instruments: a SysEx message at a sample offset within the next block, in order with the notes and controllers
+    /// given at that offset. `message` gives its bytes in one or more parts, F0 and F7 included. The built-in
+    /// instruments know none.
+    fn sysex(&mut self, _offset: usize, _message: &mut dyn Iterator<Item = &[u8]>) {}
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
@@ -458,7 +476,7 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
-    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// Effects that play an impulse response (the Convolution Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for
     /// steady-state audio processing. The response is copied: the caller's stays its own.
