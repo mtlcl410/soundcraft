@@ -76,6 +76,39 @@ fn a_path_beyond_the_device_is_named_unavailable() {
     assert_eq!(combo.accesskit_node().value().as_deref(), Some("Phones (Unavailable)"));
 }
 
+/// A path on outputs the device counts but no device plays now (an added device missing, stopped
+/// or not answering) is named "(Unavailable)" too, as the AFL/PFL path's row says Unavailable
+/// then: previews play on the main path. Once its outputs play, the name is plain again.
+#[test]
+fn a_path_on_outputs_that_cannot_play_is_named_unavailable() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("setup.io", json!({"action": "create_output", "name": "Phones", "first_channel": 2})).unwrap();
+    app.run("setup.audition_path", json!({"path": "Phones"})).unwrap();
+    let session = std::sync::Arc::new(app.engine.session().clone());
+    app.set_player(Some(soundcraft_playback::Player::new(session)));
+    // Outputs 3-4 are counted for an added device, but none plays them.
+    let player = app.player_mut().unwrap();
+    (player.device_channels, player.main_device_channels) = (4, 2);
+    app.run("window.io_setup", json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let value = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::ComboBox, "Audition Path").accesskit_node().value();
+    assert_eq!(value(&h).as_deref(), Some("Phones (Unavailable)"));
+    assert!(h.state().player().is_some_and(|p| p.unplayable_outputs()[0] == 0b1100), "and previews go to the main path");
+    // The main device has them after all.
+    h.state_mut().player_mut().unwrap().main_device_channels = 4;
+    h.run_steps(2);
+    assert_eq!(value(&h).as_deref(), Some("Phones"));
+}
+
 /// No Output is listed first. Choosing it, and deleting the chosen path (which sets it), are said,
 /// and a preview then says it isn't heard.
 #[test]

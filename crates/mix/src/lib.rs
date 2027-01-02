@@ -125,8 +125,8 @@ pub use listen::{
     listen_level_db, listen_mode, listened, solo_shades, stored_listen_mode,
 };
 pub use listen_paths::{
-    AUDITION_NONE, AUDITION_PATH_KEY, PreviewTarget, audition_off, audition_path, main_fader_gain, names_no_output, output_path_named, path_fits,
-    path_setting, preview_target,
+    AUDITION_NONE, AUDITION_PATH_KEY, PreviewTarget, audition_off, audition_path, main_fader_gain, names_no_output, output_path_named, path_setting,
+    preview_target,
 };
 pub use live_midi::{
     AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_SILENT, AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS,
@@ -827,7 +827,7 @@ impl MixEngine {
     /// The hardware outputs no device can play now: a further device that is missing, stopped or
     /// narrower than it was given. The AFL/PFL path is heard only where all its outputs play: on
     /// one that isn't, nothing is listened and the main mix plays on, as on a path the device
-    /// lacks.
+    /// lacks. Previews go to the main path from such an Audition Path ([`preview_target`]).
     pub fn set_unplayable_outputs(&mut self, mask: OutputMask) {
         self.listen.unplayable = mask;
     }

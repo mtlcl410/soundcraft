@@ -9,10 +9,12 @@
 //! The level is the callback's to follow, so a change is heard at once. A looped file starts over
 //! in the same ring: the worker decides that only when the end is about to be heard.
 //!
-//! The callback puts the two sides where the session's Audition Path is ([`PreviewTarget`]). A
+//! The callback puts the two sides where the session's Audition Path is ([`PreviewTarget`]), or on
+//! the main path while the Audition Path's outputs can't play (an added device gone). A
 //! preview stays where it began: a new path is taken by the next one, so nothing jumps between
 //! speakers while it plays. One heard nowhere (No Output) has nowhere to jump from: it fades in on
-//! a path chosen while it plays.
+//! a path chosen while it plays. One whose outputs stop playing is not heard either: it fades in
+//! on the main path.
 
 use soundcraft_dsp::offline::StreamResampler;
 use soundcraft_mix::{PreviewTarget, itu_stereo_fold};
@@ -334,7 +336,7 @@ pub(crate) struct PreviewOut {
     /// The level reached: it glides to the one asked for.
     gain: f32,
     /// Where the preview under way plays, taken when it began (or, heard nowhere, when a path was
-    /// chosen).
+    /// chosen, also once its outputs stopped playing).
     target: PreviewTarget,
     /// The preview count ([`PreviewRing::begun`]) `target` was taken for.
     seen: u64,
@@ -350,6 +352,20 @@ impl Default for PreviewOut {
 }
 
 impl PreviewOut {
+    /// Audio thread: a preview under way on outputs that can't play now (an added device gone,
+    /// stopped or not answering, in `unplayable`) leaves them, as the AFL/PFL path does: it is
+    /// taken as heard nowhere, so the next [`PreviewOut::mix`] fades it in where a preview that
+    /// begins then plays (`aim`, the main path). Nothing of it was heard there, so nothing dies
+    /// away. An `aim` on such outputs too (it never is: the main path is on the main device's) is
+    /// no place to go, so it stays.
+    pub(crate) fn leave_unplayable(&mut self, unplayable: &soundcraft_mix::OutputMask, aim: &Aim) {
+        let gone = |c: usize| unplayable.get(c / 64).is_some_and(|w| w & (1 << (c % 64)) != 0);
+        let lost = |t: &PreviewTarget| t.channels().any(|(c, _)| gone(c));
+        if self.target.width > 0 && lost(&self.target) && !lost(&aim.target) {
+            self.target = PreviewTarget::SILENT;
+        }
+    }
+
     /// Audio thread: adds the preview to a rendered device buffer, where `aim` says when it begins
     /// in this buffer, else where it began. Leaves the buffer alone when there is none.
     pub(crate) fn mix(&mut self, ring: &PreviewRing, out: &mut [f32], channels: usize, aim: Aim) {
@@ -660,7 +676,10 @@ mod tests {
         ring.push(turn, &[vec![0.8; 8], vec![0.2; 8]], 0);
         // A mono main device with outputs added: the preview is the average of its sides there
         // and stays off the other outputs. (The callback aims it by the session and the two widths.)
-        let aim = |main| Aim { target: soundcraft_mix::preview_target(&soundcraft_model::Session::default(), 4, main), main_gain: 1.0 };
+        let aim = |main| Aim {
+            target: soundcraft_mix::preview_target(&soundcraft_model::Session::default(), 4, main, &[0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64]),
+            main_gain: 1.0,
+        };
         let mut buf = vec![0.0f32; 16];
         PreviewOut::default().mix(&ring, &mut buf, 4, aim(1));
         for frame in buf.chunks(4) {

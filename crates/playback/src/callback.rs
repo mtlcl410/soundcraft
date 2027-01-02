@@ -489,8 +489,9 @@ pub(crate) struct AudioState {
     /// Adds the file being listened to, after the session's mix.
     preview: crate::preview::PreviewOut,
     /// Where a preview would play on a device of so many channels, of which the main device has
-    /// so many, worked out once per session.
-    preview_target: Option<((usize, usize), soundcraft_mix::PreviewTarget)>,
+    /// so many, with these outputs unable to play: worked out once per session, and again when any
+    /// of these changes.
+    preview_target: Option<((usize, usize, soundcraft_mix::OutputMask), soundcraft_mix::PreviewTarget)>,
     /// For each port (by the place of its bit in `midi_lost`), the time up to which its losses
     /// were dealt with at their mark in the queue: the port's flag for the same loss, seen a
     /// callback later, is not a second loss.
@@ -1919,15 +1920,18 @@ impl AudioState {
         // plays, on the main device's outputs only. The master faders are read where the main mix
         // reads them, at the block it renders next (where the transport stands).
         let main = self.mix.main_device_outputs(channels.max(1));
-        let target = match self.preview_target {
-            Some((known, target)) if known == (channels, main) => target,
+        // An Audition Path whose outputs can't play now (an added device gone, stopped or not
+        // answering) gives previews to the main path, so the outputs that play are part of the key.
+        let target = match &self.preview_target {
+            Some(((c, m, mask), target)) if (*c, *m) == (channels, main) && *mask == unplayable => *target,
             _ => {
-                let target = soundcraft_mix::preview_target(&self.session, channels, main);
-                self.preview_target = Some(((channels, main), target));
+                let target = soundcraft_mix::preview_target(&self.session, channels, main, &unplayable);
+                self.preview_target = Some(((channels, main, unplayable), target));
                 target
             }
         };
         let aim = crate::preview::Aim { target, main_gain: soundcraft_mix::main_fader_gain(&self.session, self.next) };
+        self.preview.leave_unplayable(&unplayable, &aim);
         self.preview.mix(&self.shared.preview, out, channels, aim);
         // Only a quiet, stopped device can send a measurement. Work after the mix so
         // the signal cannot enter a track, meter, send, print or recorded take.

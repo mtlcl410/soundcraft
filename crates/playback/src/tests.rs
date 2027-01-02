@@ -10101,6 +10101,54 @@ fn a_preview_heard_nowhere_is_heard_as_soon_as_a_path_is_chosen() {
     assert!((frames[2048][2] - 0.5).abs() < 1e-3 && (frames[2048][3] - 0.25).abs() < 1e-3, "{:?}: at its level", frames[2048]);
 }
 
+/// An Audition Path whose outputs can't play now (an added device missing, stopped or not
+/// answering: [`Player::refresh_unplayable_outputs`]) gives the next preview to the main path, as
+/// the AFL/PFL path then plays nothing; once they play again, the next one is back on the path. The
+/// callback works out where previews play once per session: what can play is part of what it knows.
+#[test]
+fn a_preview_plays_on_the_main_path_while_the_audition_paths_outputs_cannot_play() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, _, _, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    let (tx, rx) = channel();
+    drop(tx);
+    let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25], "on the path while it plays");
+    let next = |audio: &mut AudioState, unplayable: u64| {
+        shared.unplayable[0].store(unplayable, Ordering::Relaxed);
+        shared.preview.hold(&[vec![0.5; 4096], vec![0.25; 4096]]);
+        heard_on_four(audio, 1024)
+    };
+    assert_eq!(next(&mut audio, 0b1100), [0.5, 0.25, 0.0, 0.0], "outputs 3-4 can't play: the main path");
+    assert_eq!(next(&mut audio, 0b1000), [0.5, 0.25, 0.0, 0.0], "one of them can't: the main path");
+    assert_eq!(next(&mut audio, 0), [0.0, 0.0, 0.5, 0.25], "they play again: the path");
+}
+
+/// A preview under way on the Audition Path whose outputs then can't play leaves them at once, as
+/// the AFL/PFL path does: it fades in on the main path, with no click, and plays on there when
+/// they play again.
+#[test]
+fn a_preview_under_way_leaves_outputs_that_stop_playing() {
+    use soundcraft_model::ChannelFormat::Stereo;
+    let (shared, _, _, mut s) = previewing(&[("Out 1-2", 0, Stereo), ("Phones", 2, Stereo)]);
+    s.edit.flags.insert(format!("{}=Phones", soundcraft_mix::AUDITION_PATH_KEY));
+    let (tx, rx) = channel();
+    drop(tx);
+    let mut audio = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    assert_eq!(heard_on_four(&mut audio, 64), [0.0, 0.0, 0.5, 0.25]);
+    shared.unplayable[0].store(0b1100, Ordering::Relaxed);
+    let mut out = vec![0.0; 4 * 2048];
+    audio.fill(&mut out, 4);
+    let frames = out.as_chunks::<4>().0;
+    assert!(frames.iter().all(|f| f[2] == 0.0 && f[3] == 0.0), "nothing more on 3-4");
+    assert!(frames[0][0] < 0.05, "{:?}: from silence", frames[0]);
+    assert!(frames.windows(2).all(|w| (w[1][0] - w[0][0]).abs() < 0.05 && (w[1][1] - w[0][1]).abs() < 0.05), "it fades in, with no click");
+    assert!((frames[2047][0] - 0.5).abs() < 1e-3 && (frames[2047][1] - 0.25).abs() < 1e-3, "{:?}: on the main path", frames[2047]);
+    shared.unplayable[0].store(0, Ordering::Relaxed);
+    let heard = heard_on_four(&mut audio, 64);
+    assert!((heard[0] - 0.5).abs() < 1e-3 && (heard[1] - 0.25).abs() < 1e-3 && heard[2..] == [0.0; 2], "{heard:?}: it stays where it went");
+}
+
 #[test]
 fn a_preview_stays_where_it_began_and_the_next_one_takes_the_new_path() {
     use soundcraft_model::ChannelFormat::Stereo;

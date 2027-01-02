@@ -370,8 +370,9 @@ impl SoundApp {
     /// session recovered. Said after a line said since the last frame (the device's, the
     /// recovery's), which is about the same news, rather than in its place.
     pub(crate) fn follow_solo_frame(&mut self) {
-        // The mix hears the AFL/PFL path only where all of it plays, as [`path_plays`] says: it
-        // learns which outputs can't, as further devices come and go.
+        // The mix hears the AFL/PFL path only where all of it plays, as [`path_plays`] says, and
+        // previews play on the Audition Path only then: it learns which outputs can't, as further
+        // devices come and go.
         if let Some(player) = &self.player {
             player.refresh_unplayable_outputs();
         }
@@ -469,7 +470,8 @@ fn solo_mode_line(mode: Option<ListenMode>, path: &str, lacking: bool, cleared: 
 }
 
 /// The Audition Path row: Default (the main path) or any output path. A path beyond the device's
-/// `channels` outputs (0: not known) is marked Unavailable, and previews play on the main path.
+/// `channels` outputs (0: not known), or on outputs that can't play now, is marked Unavailable, and
+/// previews play on the main path.
 pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     let s = app.engine.session();
     let main = s.outputs.first().map(|path| path.name.clone()).unwrap_or_default();
@@ -477,7 +479,8 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
     let named = soundcraft_mix::audition_path(s).filter(|(index, _)| *index > 0).map(|(_, path)| path.name.clone());
     // A setting that names no other path plays on the main path; Default takes it off.
     let stored = soundcraft_mix::path_setting(s, soundcraft_mix::AUDITION_PATH_KEY).is_some();
-    // Each other path, named as the track output selectors name it: "(Unavailable)" beyond the device.
+    // Each other path, named as the track output selectors name it: "(Unavailable)" beyond the device
+    // or on outputs that can't play now.
     // A path a session file calls by the No Output words can't be chosen: those words mean No Output.
     let paths: Vec<(String, String)> = s
         .outputs
@@ -514,7 +517,7 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
         } else if available {
             "Where previews of files play"
         } else {
-            "The path is beyond this device's outputs: previews play on the main path"
+            "The path's outputs can't play on this device: previews play on the main path"
         };
         combo.response.labelled_by(label.id).on_hover_text(crate::localization::text(hover));
     });
@@ -523,9 +526,13 @@ pub(super) fn audition_row(app: &mut SoundApp, ui: &mut egui::Ui, channels: usiz
     }
 }
 
-/// Whether previews can play on output path `name` on a device of `channels` outputs (0: not known).
+/// Whether previews can play on output path `name` on a device of `channels` outputs (0: not known):
+/// by the AFL/PFL path's rule ([`path_plays`]), it fits the device and its outputs all play, so an
+/// output of an added device that is missing, stopped or not answering doesn't count.
 fn path_fits(app: &SoundApp, name: &str, channels: usize) -> bool {
-    channels == 0 || soundcraft_mix::output_path_named(app.engine.session(), name).is_some_and(|(_, path)| soundcraft_mix::path_fits(path, channels))
+    channels == 0
+        || soundcraft_mix::output_path_named(app.engine.session(), name)
+            .is_some_and(|(index, path)| soundcraft_mix::output_path_fits(path, channels) && path_plays(app, index))
 }
 
 /// `name`, with "(Unavailable)" after it when previews can't play on it on this device, in the

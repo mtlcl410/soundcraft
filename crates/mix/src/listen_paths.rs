@@ -7,7 +7,9 @@
 
 use super::automation::{Level, volume_level};
 use super::pan::{PanSpec, build_matrix};
-use super::{MAX_CHANNELS, PanLaw, Samples, Session, Speaker, TrackKind, fitted_channels, main_channels, main_first_channel};
+use super::{
+    MAX_CHANNELS, OutputMask, PanLaw, Samples, Session, Speaker, TrackKind, all_playable, fitted_channels, main_channels, main_first_channel,
+};
 use soundcraft_dsp::db_to_gain;
 use soundcraft_model::{ChannelFormat, OutputPath};
 use std::ops::Bound;
@@ -45,12 +47,6 @@ pub fn path_setting<'a>(s: &'a Session, key: &str) -> Option<&'a str> {
 /// The output path called `name` (any case) and its place in `Session::outputs`; 0 is the main path.
 pub fn output_path_named<'a>(s: &'a Session, name: &str) -> Option<(usize, &'a OutputPath)> {
     s.outputs.iter().enumerate().find(|(_, path)| path.name.eq_ignore_ascii_case(name))
-}
-
-/// Whether previews can play on `path` on a device of `channels` outputs: the rule playback places
-/// output paths by.
-pub fn path_fits(path: &OutputPath, channels: usize) -> bool {
-    fitted_channels(path, channels).is_some()
 }
 
 /// The Audition Path the session names, when that path exists. No Output names none.
@@ -132,16 +128,19 @@ impl PreviewTarget {
 
 /// Where previews play on a device of `channels` outputs, of which the first `main_device` are the
 /// main device's (the rest are added devices'): nowhere with No Output, on the Audition Path when
-/// the session names one that fits the device, else where the main mix plays, on the main device
-/// only, folded to its first two channels (one on a mono main device) as the main mix is when it
-/// doesn't fit.
-pub fn preview_target(s: &Session, channels: usize, main_device: usize) -> PreviewTarget {
+/// the session names one that fits the device and whose outputs all play (none is in `unplayable`,
+/// as [`super::MixEngine::set_unplayable_outputs`] has them: an added device that is missing,
+/// stopped or not answering), else where the main mix plays, on the main device only, folded to its
+/// first two channels (one on a mono main device) as the main mix is when it doesn't fit. Allocates
+/// nothing: the audio thread calls it.
+pub fn preview_target(s: &Session, channels: usize, main_device: usize, unplayable: &OutputMask) -> PreviewTarget {
     if audition_off(s) {
         return PreviewTarget::SILENT;
     }
     if let Some((index, path)) = audition_path(s)
         && index > 0
         && let Some(range) = fitted_channels(path, channels)
+        && all_playable(unplayable, range.clone())
     {
         return PreviewTarget::on(range.start, path.format, false);
     }
@@ -178,6 +177,11 @@ pub fn main_fader_gain(s: &Session, at: Samples) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`super::preview_target`] with every output playable.
+    fn preview_target(s: &Session, channels: usize, main_device: usize) -> PreviewTarget {
+        super::preview_target(s, channels, main_device, &[0; super::super::MAX_HARDWARE_CHANNELS / 64])
+    }
 
     fn session(paths: &[(&str, u16, ChannelFormat)]) -> Session {
         let mut s = Session::default();
@@ -245,6 +249,27 @@ mod tests {
         name(&mut s, "Phones");
         assert_eq!(placed(preview_target(&s, 8, 2)), [(4, L), (5, R)], "a path on an added device's outputs");
         assert!(!preview_target(&s, 8, 2).main);
+    }
+
+    /// An Audition Path on an added device's outputs that can't play now (the device is missing,
+    /// stopped or not answering) plays previews on the main path, as the AFL/PFL path then plays
+    /// nothing; once they play again, previews are back on it. Outputs other than its own play no part.
+    #[test]
+    fn a_path_whose_outputs_cannot_play_gives_previews_to_the_main_path() {
+        let mut s = session(&[("Main", 0, ChannelFormat::Stereo), ("Phones", 2, ChannelFormat::Stereo)]);
+        name(&mut s, "Phones");
+        let on = |mask: u64| {
+            let mut unplayable = [0; super::super::MAX_HARDWARE_CHANNELS / 64];
+            unplayable[0] = mask;
+            super::preview_target(&s, 4, 2, &unplayable)
+        };
+        assert_eq!(placed(on(0)), [(2, L), (3, R)]);
+        assert!(!on(0).main);
+        for gone in [0b1100, 0b0100, 0b1000] {
+            assert_eq!(placed(on(gone)), [(0, L), (1, R)], "outputs {gone:#b}: the main path");
+            assert!(on(gone).main, "the master faders set its level there");
+        }
+        assert_eq!(placed(on(0b1_0000)), [(2, L), (3, R)], "another output that can't play: still the path");
     }
 
     /// Settings a session file may hold that no command writes: an empty name, a name with '=' in

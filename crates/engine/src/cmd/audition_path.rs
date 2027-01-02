@@ -97,8 +97,9 @@ fn state(s: &Session, device: Option<usize>) -> Value {
     });
     if let Some(device) = device {
         // The main mix plays on any device, folded when it is narrower; another path only where it
-        // fits (on any of the device's outputs: how many are the main device's plays no part).
-        state["fits"] = json!(index == 0 || !soundcraft_mix::preview_target(s, device, device).main);
+        // fits (on any of the device's outputs: how many are the main device's plays no part), by the
+        // rule the AFL/PFL path's `fits` uses.
+        state["fits"] = json!(index == 0 || path.is_some_and(|path| soundcraft_mix::output_path_fits(path, device)));
     }
     state
 }
@@ -349,6 +350,9 @@ mod tests {
         assert!(soundcraft_mix::audition_path(e.session()).is_none());
         io(&mut e, json!({"action": "default_outputs", "channels": 8}));
         assert!(soundcraft_mix::audition_path(e.session()).is_none(), "{:?}", named(&e));
-        assert!(soundcraft_mix::preview_target(e.session(), 8, 8).main, "previews stay on the main path");
+        assert!(
+            soundcraft_mix::preview_target(e.session(), 8, 8, &[0; soundcraft_mix::MAX_HARDWARE_CHANNELS / 64]).main,
+            "previews stay on the main path"
+        );
     }
 }

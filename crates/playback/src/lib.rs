@@ -745,7 +745,8 @@ impl Player {
     }
 
     /// Tell the mix which hardware outputs no device can play now ([`Player::has_outputs`]), so it
-    /// hears the AFL/PFL path only where all of it plays, as the solo status says. Cheap; called
+    /// hears the AFL/PFL path only where all of it plays, as the solo status says, and previews play
+    /// on the Audition Path only then (else on the main path). Cheap; called
     /// once a frame, as further devices come and go on their own.
     pub fn refresh_unplayable_outputs(&self) {
         let main = usize::from(self.main_device_channels);
