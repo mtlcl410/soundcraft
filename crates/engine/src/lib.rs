@@ -1818,7 +1818,9 @@ impl Engine {
             // warning once too often than a take lost without it.
             None => *midi_back,
         };
-        self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
+        // Undo takes back the note of a held take, but not its file.
+        self.locked_takes.unsaved(&self.doc, &self.saved, self.file_replaced)
+            || self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
     }
 
     /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,

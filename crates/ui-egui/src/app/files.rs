@@ -635,6 +635,15 @@ impl SoundApp {
                 if !self.engine.locked_takes.held.is_empty() {
                     let held = super::playback::held_takes_status(&self.engine.locked_takes);
                     status = format!("{status} {held}");
+                    // Part of such a take is on the timeline, and can't be taken back as Stop placed it.
+                    let split = self.engine.locked_takes.split;
+                    if split > 0 {
+                        let note = crate::localized_format!(
+                            "Part of {n} of them was already on the timeline and stays there: only the rest is held.",
+                            n = split
+                        );
+                        status = format!("{status} {note}");
+                    }
                     self.dialogs.ask_place_takes();
                 }
                 self.ui.say(status);
@@ -710,6 +719,9 @@ fn recovery_waits_for_the_open_sessions_unplaced_take_even_if_the_session_is_cle
         new_playlists: false,
         takes: vec![take],
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     });
     let blocked = dir.path().join("Blocked");
     std::fs::write(&blocked, b"file, not a folder").unwrap();
@@ -810,6 +822,9 @@ mod tests {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.recover(&left[0]);
         assert!(app.take_plan.is_some(), "{}", app.ui.status);

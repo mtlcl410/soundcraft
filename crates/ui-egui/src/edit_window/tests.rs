@@ -3262,6 +3262,9 @@ fn stop_a_take(app: &mut SoundApp, media: &std::path::Path, track: TrackId, name
         takes: vec![Take { track, path, channels: 1, bus: false }],
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -6104,6 +6107,9 @@ fn a_selection_made_while_recording_leaves_the_live_take_where_it_records() {
             takes: Vec::new(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let before = super::clips::live_take_span(&app, 1_500, false);
         assert!(before.is_some_and(|(_, shown)| shown.start == 2_000), "pass: {pass:?}");
@@ -6133,6 +6139,9 @@ fn an_aligned_live_loop_take_skips_the_pre_roll_and_leaves_busses_unshifted() {
         takes: Vec::new(),
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     });
     let shown = |len, bus| super::clips::live_take_span(&app, len, bus).map(|(_, span)| span);
     assert_eq!(shown(500, false), None, "still in the pre-roll");

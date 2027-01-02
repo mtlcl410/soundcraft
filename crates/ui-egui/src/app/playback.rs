@@ -100,10 +100,11 @@ struct EndedPass {
     device_channels: usize,
     /// The audio device skipped while it recorded a take.
     skipped: bool,
+    /// The pass's choice over edit-locked clips: a pass finished in the background is placed by it, whatever the
+    /// next pass has chosen by then.
+    over_edit_locked: soundcraft_engine::io::OverEditLocked,
     /// As [`TakeEnd::followed`](crate::TakeEnd::followed).
     followed: Option<((Range, Range), Range)>,
-    /// What the pass does with a take over an edit-locked clip.
-    over_edit_locked: soundcraft_engine::io::OverEditLocked,
 }
 
 /// A pass whose files a thread is finishing, and where it says it is done.
@@ -934,6 +935,9 @@ impl SoundApp {
             takes,
             new_playlists,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         self.take_plan_stopped = false;
         if let Some(root) = self.autosave_dir.clone() {
@@ -1350,8 +1354,8 @@ impl SoundApp {
             reached: self.punch_reached,
             stopped_at,
             unasked: false,
-            followed: None,
             over_edit_locked: self.engine.over_edit_locked,
+            followed: None,
         }
     }
 
@@ -1498,7 +1502,7 @@ impl SoundApp {
     /// The rest of `finish_recording`, once the input has taken in all the punch needs; the take
     /// is placed by the record offset in effect at the punch-out.
     fn complete_take(&mut self, end: TakeEnd) {
-        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, followed, over_edit_locked } = end;
+        let TakeEnd { midi_pass, play_loop, record_offset, offset_set, cut, reached, stopped_at, unasked, over_edit_locked, followed } = end;
         // The audio input stops taking in first: waiting for the MIDI below would otherwise add
         // what the input hears meanwhile to the audio takes. No input device is open when the
         // pass was MIDI only.
@@ -1555,6 +1559,9 @@ impl SoundApp {
             takes: Vec::new(),
             new_playlists: self.ui.loop_record_new_playlists,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
         // record start, which is stamped exactly.
@@ -1582,6 +1589,13 @@ impl SoundApp {
         let midi_punch = whole_punch.or(plan.punch);
         let midi_start = self.midi_record_start();
         self.record_heard_lag = 0;
+        // The takes an earlier pass held give way to this pass's; their files are still looked after. That is so from
+        // the Stop on, also while a long take is finished in the background: an earlier pass's question closes, and
+        // Place Held Takes doesn't place what it described.
+        let session = self.engine.session_arc();
+        self.engine.locked_takes.next_pass(&session);
+        drop(session);
+        self.dialogs.no_place_takes_due();
         let ended = EndedPass {
             plan,
             takes,
@@ -1602,8 +1616,8 @@ impl SoundApp {
             device_channels,
             // A bus take is made inside the mix: a device that skips leaves no hole in it.
             skipped: std::mem::take(&mut self.take_skipped) && from_device,
-            followed,
             over_edit_locked,
+            followed,
         };
         // The files of a long take in a Media Folder are read whole to finish them: that is done
         // off this thread, and the pass is placed after it. Its plan stays autosaved until then.
@@ -1611,7 +1625,8 @@ impl SoundApp {
         if !self.engine.transport.playing && soundcraft_engine::io::bytes_to_publish(&ended.takes) >= FINISH_IN_BACKGROUND {
             let (plan, takes, rate) = (ended.plan.clone(), ended.takes.clone(), self.engine.session().sample_rate.hz());
             if let Some((rx, roots)) = finish_in_background(move || soundcraft_engine::io::publish_takes(&plan, &takes, rate)) {
-                self.take_plan = Some(ended.plan.clone());
+                // A crash before it is placed recovers it by its pass's choice, as it would have been placed.
+                self.take_plan = Some(soundcraft_engine::io::Recording { over_edit_locked: Some(ended.over_edit_locked), ..ended.plan.clone() });
                 self.take_plan_stopped = !unasked;
                 self.last_take_kept = true;
                 self.finishing = Some(FinishingPass { ended, rx, roots, why: None });
@@ -1724,7 +1739,7 @@ impl SoundApp {
             && (id.starts_with("session.")
                 || id.starts_with("file.")
                 || id.starts_with("edit.copy")
-                || matches!(id, "edit.undo" | "edit.redo" | "app.quit")
+                || matches!(id, "edit.undo" | "edit.redo" | "app.quit" | "transport.held_takes")
                 || matches!(id, "edit.select_all" | "edit.tab" | "transport.go_to_end" | "view.zoom_fit")
                 || soundcraft_engine::find_command(id).is_some_and(|c| c.undoable))
         {
@@ -1755,8 +1770,8 @@ impl SoundApp {
             take_inputs,
             device_channels,
             skipped,
-            followed,
             over_edit_locked,
+            followed,
         } = ended;
         // What Cancel Take in the post-roll deletes, and how it knows the step this take makes.
         let files = plan.takes.iter().map(|t| t.path.clone()).chain(takes.iter().map(|(_, path)| path.clone())).collect();
@@ -1773,12 +1788,8 @@ impl SoundApp {
             Some(punch) => soundcraft_engine::io::Recording { punch: Some(punch), ..plan.clone() },
             None => plan.clone(),
         };
-        // The takes an earlier pass held give way to this pass's; their files are still looked after.
-        let session = self.engine.session_arc();
-        self.engine.locked_takes.next_pass(&session);
-        drop(session);
-        // The takes go over edit-locked clips by their pass's choice: a Record asked while a punch was in its tail
-        // has set the next pass's already.
+        // The takes go over edit-locked clips by their pass's choice: a Record asked while a punch was in its tail, or
+        // while a long take was finished in the background, has set the next pass's already.
         let next_choice = std::mem::replace(&mut self.engine.over_edit_locked, over_edit_locked);
         let (mut placed, kept) = soundcraft_engine::io::finish_recording_published(&mut self.engine, &placing, takes, unasked, published);
         self.engine.over_edit_locked = next_choice;
@@ -1917,18 +1928,8 @@ impl SoundApp {
         } else if !silent_inputs.is_empty() && !ids.is_empty() {
             self.say_silent_inputs(&silent_inputs);
         }
-        // A bus take is made inside the mix: a device that skips leaves no hole in it.
-        self.say_take_skipped(skipped, !ids.is_empty());
-        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
-        if !unasked && !waiting {
-            self.autosave_after_stop();
-        }
-    }
-
-    /// Say that the audio device skipped during the pass, when it did (`skipped`) and `placed` (a take from the
-    /// device was placed).
-    fn say_take_skipped(&mut self, skipped: bool, placed: bool) {
-        if skipped && placed {
+        // A take held over an edit-locked clip is in the session too, to be placed later as it was recorded.
+        if skipped && (!ids.is_empty() || held) {
             let note = crate::localization::text("The audio device skipped during this take: what comes after the skip may be out of time.");
             log::warn!("recording: the audio device skipped during the take");
             let before = self.ui.status.clone();
@@ -1937,6 +1938,10 @@ impl SoundApp {
             if self.signal.take_note.as_ref() == Some(&before) {
                 self.signal.take_note = Some(self.ui.status.clone());
             }
+        }
+        // (a take waiting to be placed was written, and waited for, above, with the Stop's mark)
+        if !unasked && !waiting {
+            self.autosave_after_stop();
         }
     }
 
@@ -3678,6 +3683,9 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -3688,6 +3696,8 @@ mod tests {
         app.stop_play();
         std::fs::rename(&aside, &take).unwrap();
         assert!(app.engine.session().track(track).unwrap().clips().is_empty() && !app.engine.is_dirty());
+        // (kept with its pass's choice)
+        let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
         assert_eq!(app.take_plan, Some(plan), "the plan outlives Stop");
         app.autosave_changes();
         app.autosaver.as_ref().unwrap().flush().unwrap();
@@ -3764,6 +3774,9 @@ mod tests {
             takes: vec![Take { track, path: std::path::PathBuf::from("Vox_01.wav"), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.run("session.new", json!({"replace": true})).unwrap();
         assert!(app.take_plan.is_none());
@@ -3815,6 +3828,9 @@ mod tests {
                 takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             };
             app.take_plan = Some(plan.clone());
             app.start_play(120, None, None);
@@ -3826,7 +3842,8 @@ mod tests {
             }
             let clips = |app: &SoundApp| app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
             assert!(app.finishing.is_some() && clips(&app).is_empty(), "Stop doesn't wait for the take");
-            assert_eq!(app.take_plan, Some(plan), "a crash now still recovers it");
+            let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
+            assert_eq!(app.take_plan, Some(plan), "a crash now still recovers it, by its pass's choice");
             assert!(app.has_unsaved_changes());
             match needed {
                 Some("app.quit") => assert!(crate::dialogs::ask_to_save(&mut app, "app.quit", &json!({})), "Quit asks about the take"),
@@ -3919,6 +3936,9 @@ mod tests {
                 takes: vec![Take { track, path: take, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -3970,6 +3990,9 @@ mod tests {
             takes: vec![Take { track, path: take, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4024,6 +4047,9 @@ mod tests {
                 record_offset: 0,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4126,6 +4152,9 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4185,6 +4214,9 @@ mod tests {
                 takes,
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4228,6 +4260,9 @@ mod tests {
                 takes: vec![take],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.punch = Some(range);
             app.start_play(0, None, pass.map(|_| range));
@@ -4278,6 +4313,9 @@ mod tests {
                 takes: vec![take],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let before = app.ui.announcements;
             match how {
@@ -4314,6 +4352,9 @@ mod tests {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let waiting = app.take_plan.clone();
 
@@ -4369,6 +4410,9 @@ mod tests {
                 takes: vec![take],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.recover(leftover);
             assert!(app.ui.status.starts_with(own) && app.ui.status.contains("won't be placed"), "{what}: {}", app.ui.status);
@@ -4392,6 +4436,9 @@ mod tests {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.recover(&gone);
         assert!(app.ui.status.starts_with("Couldn't recover ") && !app.ui.status.contains("won't be placed"), "{}", app.ui.status);
@@ -4437,6 +4484,9 @@ mod tests {
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4492,6 +4542,9 @@ mod tests {
                 takes: vec![Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -4536,6 +4589,9 @@ mod tests {
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4578,6 +4634,9 @@ mod tests {
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4734,6 +4793,9 @@ mod tests {
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4871,6 +4933,9 @@ mod tests {
             takes: vec![Take { track, path, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -4924,6 +4989,9 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(120, None, None);
         app.engine.transport.recording = true;
@@ -4972,6 +5040,9 @@ mod tests {
             takes: vec![Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         app.record_start = 120;
         app.take_plan = Some(plan.clone());
@@ -4981,6 +5052,8 @@ mod tests {
         std::fs::rename(&take, &aside).unwrap();
         app.stop_play();
         std::fs::rename(&aside, &take).unwrap();
+        // (kept with its pass's choice)
+        let plan = soundcraft_engine::io::Recording { over_edit_locked: Some(Default::default()), ..plan };
         assert_eq!(app.take_plan, Some(plan.clone()), "the plan outlives Stop");
         app.autosave_changes();
         app.autosaver.as_ref().unwrap().flush().unwrap();
@@ -5066,6 +5139,9 @@ mod tests {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app
     }
@@ -5127,6 +5203,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let end = app.take_end(None, false);
             app.complete_take(end);
@@ -5165,6 +5244,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let end = TakeEnd { record_offset: 96_000, ..app.take_end(None, false) };
         app.complete_take(end);
@@ -5201,6 +5283,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         let points = |app: &SoundApp| {
             app.engine
@@ -5258,6 +5343,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.advance_test_clock(std::time::Duration::ZERO);
             app.engine.transport.playing = true;
@@ -5785,6 +5873,9 @@ mod tests {
             takes: vec![],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let mut deadline = None;
         assert!(punch_tail_pending(&plan, 400, 1.0, &mut deadline));
@@ -5935,6 +6026,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             if half_speed {
                 app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
@@ -6027,6 +6121,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(96_000, None, None);
             app.engine.transport.recording = true;
@@ -6138,6 +6235,9 @@ mod tests {
             record_offset: 0,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         let midi_pass = app.end_capture();
@@ -6349,6 +6449,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(looped.start, None, Some(looped));
             app.engine.transport.recording = true;
@@ -6929,6 +7032,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.engine.transport_requests.push(request.clone());
@@ -6968,6 +7074,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -7009,6 +7118,9 @@ mod tests {
                 takes: vec![take],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             (app.engine.transport.playing, app.engine.transport.recording, app.engine.transport.position) = (true, true, 91_200);
             app.watch_output();
@@ -7075,6 +7187,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track: vox, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             let clips = |app: &SoundApp| app.engine.session().track(vox).unwrap().clips().len();
             let lane = |app: &SoundApp| app.engine.session().track(ride).unwrap().lane(&AutoParam::Volume).map(|l| l.points.clone());
@@ -7185,6 +7300,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
@@ -7568,6 +7686,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(60_000, None, None);
         app.engine.transport.recording = true;
@@ -8222,6 +8343,9 @@ mod tests {
             takes: vec![take],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.playing = true;
         app.engine.transport.recording = true;
@@ -8443,6 +8567,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.to_path_buf(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, pass.map(|len| Range::new(0, len)));
         app.engine.transport.recording = true;
@@ -8785,6 +8912,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.finish_recording(None);
@@ -9133,6 +9263,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = stopped_at;
@@ -9195,6 +9328,9 @@ mod tests {
             takes: vec![Take { track: a, path: read, channels: 1, bus: false }, Take { track: b, path: lost.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -9229,6 +9365,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: dir.join("Vox_01.wav"), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.last_autosave = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(121));
         app.autosave();
@@ -9268,6 +9407,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.engine.transport.playing = true;
@@ -9323,6 +9465,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path, channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -9370,6 +9515,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: path.to_path_buf(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.playing = true;
@@ -9428,6 +9576,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: path.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.engine.transport.position = 91_200;
@@ -9468,6 +9619,9 @@ mod tests {
                 takes: if audio { vec![take] } else { Vec::new() },
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.engine.transport.recording = true;
             app.input_failed(crate::app::Trouble::Device("“USB mic” is unavailable".into()));
@@ -9514,6 +9668,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -9561,6 +9718,9 @@ mod tests {
             takes,
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.stop_play();
@@ -9841,6 +10001,9 @@ mod tests {
                 takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
                 new_playlists: false,
                 placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
             });
             app.start_play(0, None, None);
             app.engine.transport.recording = true;
@@ -9889,6 +10052,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.advance_test_clock(std::time::Duration::ZERO);
         app.start_play(0, None, None);
@@ -10157,6 +10323,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -10204,6 +10373,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -10243,6 +10415,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.start_play(0, None, None);
         app.engine.transport.recording = true;
@@ -10574,8 +10749,39 @@ mod tests {
             new_playlists: false,
             placed: Vec::new(),
             takes: vec![soundcraft_engine::io::Take { track, path: take, channels: 1, bus: false }],
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         track
+    }
+
+    /// A take held over an edit-locked clip is in the session too: Stop says the device skipped during it, as for one
+    /// placed.
+    #[test]
+    fn a_held_take_is_said_to_have_been_skipped_during() {
+        for skipped in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            take_over_an_edit_locked_clip(&mut app, &format!("held-skipped-{skipped}"));
+            app.take_skipped = skipped;
+            let end = app.take_end(None, false);
+            app.complete_take(end);
+            assert_eq!(app.engine.locked_takes.held.len(), 1, "the take is held");
+            let status = &app.ui.status;
+            assert!(status.starts_with("1 take(s) not placed"), "{status}");
+            assert_eq!(status.contains("The audio device skipped during this take"), skipped, "{status}");
+        }
+    }
+
+    /// The status of a held take names the edit lock, and doesn't say the record offset moved the take out.
+    #[test]
+    fn a_held_take_is_not_said_to_be_moved_out_by_the_record_offset() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        take_over_an_edit_locked_clip(&mut app, "held-offset");
+        app.ui.record_offset = 100;
+        let end = app.take_end(None, false);
+        app.complete_take(end);
+        assert_eq!(app.ui.status, "1 take(s) not placed: they would change an edit-locked clip (they stay in the Clip List)");
     }
 
     /// A pass's takes go over edit-locked clips as that pass chose, also when a Record with another choice came in
@@ -10601,6 +10807,96 @@ mod tests {
                 assert_eq!(clips, [(0, 48_000, true), (48_000, 24_000, false), (72_000, 24_000, true)], "{pass:?}: cut");
             }
             assert_eq!(app.engine.over_edit_locked, next, "{pass:?}: the next pass keeps its choice");
+        }
+    }
+
+    /// A long take over an edit-locked clip, whose files Stop leaves to a thread, is placed by its own pass's choice
+    /// once they are finished, whatever the next pass has chosen by then: a `keep` or `ask` pass holds it (and `ask`
+    /// asks), a `place` pass cuts the clip. Then the autosave is written again without the plan, so a crash after
+    /// that doesn't recover the take a second time.
+    #[test]
+    fn a_long_take_finished_in_the_background_keeps_its_passs_choice() {
+        use soundcraft_engine::io::{OverEditLocked, Recording, Take};
+        for (pass, next) in [
+            (OverEditLocked::Keep, OverEditLocked::Place),
+            (OverEditLocked::Ask, OverEditLocked::Place),
+            (OverEditLocked::Place, OverEditLocked::Keep),
+        ] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-long-held-{}-{}", pass.name(), std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let root = dir.join("Autosave");
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            let base = dir.join("Base.wav");
+            write_wav(&base, 96_000);
+            soundcraft_engine::io::add_recording(&mut app.engine, 0, vec![(track, base)], None);
+            let clip = app.engine.session().tracks[0].clips()[0].id.0;
+            app.run("clip.edit_lock", json!({"clips": [clip]})).unwrap();
+            // An earlier pass held a take and asked about it.
+            let earlier = dir.join("Earlier.wav");
+            write_wav(&earlier, 4_800);
+            assert!(soundcraft_engine::io::add_recording(&mut app.engine, 9_600, vec![(track, earlier)], None).is_empty());
+            app.dialogs.ask_place_takes();
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+            let frames = FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(Recording {
+                start: 48_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![Take { track, path: take, channels: 1, bus: false }],
+                new_playlists: false,
+                placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
+            });
+            app.start_play(48_000, None, None);
+            app.engine.transport.recording = true;
+            app.engine.over_edit_locked = pass;
+            app.stop_play();
+            assert!(app.finishing.is_some(), "{pass:?}: Stop leaves the take to a thread");
+            let plan_left = || std::fs::read_dir(&root).map(|d| d.flatten().any(|d| d.path().join("recording.json").is_file())).unwrap_or(false);
+            assert!(plan_left(), "{pass:?}: the plan is autosaved until the take is placed");
+            let autosaved = app.take_plan.as_ref().and_then(|plan| plan.over_edit_locked);
+            assert_eq!(autosaved, Some(pass), "{pass:?}: with its pass's choice, for a recovery before then");
+            // The earlier pass's take gives way at the Stop: its question isn't asked, and Place Held Takes can't place
+            // this pass's take for it.
+            assert!(app.engine.locked_takes.held.is_empty() && !app.dialogs.place_takes_waiting(), "{pass:?}");
+            // The next pass's Record came in while the take was being finished.
+            app.engine.over_edit_locked = next;
+            // Asking for the held takes waits for this one.
+            let held = app.run("transport.held_takes", json!({})).unwrap();
+            assert!(app.finishing.is_none(), "{pass:?}");
+            let starts: Vec<_> = held["takes"].as_array().unwrap().iter().map(|t| t["start"].as_i64()).collect();
+            assert_eq!(starts, if pass == OverEditLocked::Place { vec![] } else { vec![Some(48_000)] }, "{pass:?}: {held}");
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+            if pass == OverEditLocked::Place {
+                assert_eq!(clips, [(0, 48_000, true), (48_000, frames as i64, false)], "{pass:?}: the locked clip is cut");
+                assert!(app.engine.locked_takes.held.is_empty(), "{pass:?}");
+            } else {
+                assert_eq!(clips, [(0, 96_000, true)], "{pass:?}: the locked clip stays whole");
+                assert_eq!(app.engine.locked_takes.held.len(), 1, "{pass:?}: the take is held");
+                assert!(app.ui.status.contains("1 take(s) not placed"), "{pass:?}: {}", app.ui.status);
+            }
+            assert_eq!(app.dialogs.place_takes_waiting(), pass == OverEditLocked::Ask, "{pass:?}: the question");
+            assert_eq!(app.engine.over_edit_locked, next, "{pass:?}: the next pass keeps its choice");
+            assert!(app.take_plan.is_none() && app.autosaved_rev == app.engine.revision, "{pass:?}: autosaved once placed");
+            assert!(!plan_left(), "{pass:?}: the autosave keeps no plan of the placed take");
+            app.close_autosave();
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

@@ -670,8 +670,6 @@ pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakeP
     for (tid, name, seq, played) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        // A note still held where the take begins ends there, rather than ringing over what was just played.
-        crate::edit::end_held_notes(s, tid, range.start, true);
         // Restore Performance keeps the notes as played by the clip's id; a take recorded into an edit-locked
         // clip hands them on to that clip ([`crate::edit::record_midi_take`]).
         if let Some(played) = played {
@@ -1093,6 +1091,147 @@ mod tests {
             crate::edit::place_midi_take(e.session_mut(), t, Clip::midi(soundcraft_model::ClipId(999), "take", 12_000, 24_000, Sequence::default()));
             assert_eq!(end(&e), if locked { before } else { 12_000 });
         }
+    }
+
+    /// A record pass ends a note still held where its take begins, in a clip the take cuts or one it comes after,
+    /// also in a time-locked clip the take cuts. A time-locked clip the take does not cut keeps its note ringing,
+    /// an edit-locked clip is left to the recording into it (which ends the note itself), and a muted edit-locked
+    /// clip, which the take goes over, stays whole.
+    #[test]
+    fn a_recorded_take_ends_the_notes_held_where_it_begins() {
+        // (the clip ends at, its lock, where the note it holds ends on the track after the take)
+        let cases = [
+            (96_000, None, 72_000),
+            (12_000, None, 72_000),
+            (96_000, Some("time"), 72_000),
+            (12_000, Some("time"), 84_000),
+            (96_000, Some("edit"), 72_000),
+            (96_000, Some("muted"), 84_000),
+        ];
+        for (clip_end, lock, ends) in cases {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            // The note plays from 0.125 s to 1.75 s, past the end of a short clip; the take begins at 1.5 s.
+            let ticks = |e: &Engine, at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+            let (start, length) = (ticks(&e, 6_000), ticks(&e, 84_000) - ticks(&e, 6_000));
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+            let c = e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap();
+            c.length = clip_end;
+            (c.time_locked, c.edit_locked, c.muted) = (lock == Some("time"), matches!(lock, Some("edit" | "muted")), lock == Some("muted"));
+            let events = [ev(100_000, 0, 0x90, 64, 100), ev(104_000, 0, 0x80, 64, 0)];
+            add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+            let end = soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+            let s = e.session();
+            // Where the earlier note ends (in ticks of the session), and the last one the take's own.
+            let earlier = s.track(t).unwrap().clips().iter().find_map(|c| match &c.content {
+                ClipContent::Midi { sequence } => {
+                    sequence.notes.iter().find(|n| n.pitch == 60).map(|n| s.tempo.samples_to_ticks(c.start, s.sample_rate) + n.end())
+                }
+                _ => None,
+            });
+            assert_eq!(earlier, Some(ticks(&e, ends)), "clip to {clip_end}, {lock:?} lock");
+            assert_eq!(end, 104_000, "clip to {clip_end}, {lock:?} lock");
+        }
+    }
+
+    /// A clip recorded into from its start keeps the notes of its kept performance from before its start (after a trim),
+    /// whatever the delay: one that goes on past the start ends there.
+    #[test]
+    fn a_take_into_an_edit_locked_clip_keeps_the_performance_before_its_start() {
+        for delay in [0.0, 300.0] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+            let note = |start, length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length };
+            let kept = Sequence { notes: vec![note(-500, 100), note(-100, 960)], ..Sequence::default() };
+            e.session_mut().midi_originals.insert(clip, kept);
+            e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), delay);
+            let events = [ev(50_000, 0, 0x90, 64, 100), ev(51_000, 0, 0x80, 64, 0)];
+            add_midi_recording(&mut e, Range::new(48_000, 120_000), &events, &["Keys".to_string()], false);
+            let notes: Vec<(i64, i64)> =
+                e.session().midi_originals[&clip].notes.iter().filter(|n| n.pitch == 60).map(|n| (n.start, n.length)).collect();
+            assert_eq!(notes, [(-500, 100), (-100, 100)], "delay {delay}");
+        }
+    }
+
+    /// In an edit-locked clip the take records into, a note is ended as the track's Real-Time Properties play it:
+    /// one stored to end just before the take, which a longer duration plays well into it, ends before the take too,
+    /// and one that a shorter duration ends before the take is left as it is. A note that a delay plays from inside the
+    /// take gives way to it.
+    #[test]
+    fn a_take_into_an_edit_locked_clip_ends_a_note_real_time_properties_stretch() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        let ticks = |e: &Engine, at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        let (start, take) = (ticks(&e, 36_000), ticks(&e, 72_000));
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": take - start - 20})).unwrap();
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 200.0);
+        let events = [ev(100_000, 0, 0x90, 64, 100), ev(101_000, 0, 0x80, 64, 0)];
+        add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+        let clips = e.session().track(t).unwrap().clips();
+        assert_eq!(clips[0].id.0, clip, "recorded into the clip");
+        let ClipContent::Midi { sequence } = &clips[0].content else { panic!() };
+        let note = sequence.notes.iter().find(|n| n.pitch == 60).unwrap();
+        // Played twice as long, it ends where the take begins.
+        assert!(note.start + 2 * note.length <= take + 1, "{note:?}: plays on to {}", note.start + 2 * note.length);
+        // At half its length it is over before the take: it stays as it is.
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+        let length = ticks(&e, 96_000) - start;
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length})).unwrap();
+        e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+        e.session_mut().edit.values.insert(format!("rtp.{}.duration", t.0), 40.0);
+        add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+        let ClipContent::Midi { sequence } = &e.session().track(t).unwrap().clips()[0].content else { panic!() };
+        assert_eq!(sequence.notes.iter().find(|n| n.pitch == 60).map(|n| n.length), Some(length), "played shorter, it is kept whole");
+        // Delayed, a note stored just before the take plays from its start on: it gives way to the take, in the clip and in its
+        // kept performance. One that the delay still plays before the take ends there.
+        for (before, delay, kept) in [(100, 300_i32, false), (100, 50, true)] {
+            let mut e = Engine::default();
+            let t = armed(&mut e, "Keys", "none");
+            let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": take - before, "length_ticks": 960})).unwrap();
+            e.execute("event.flatten_performance", &json!({"clips": [clip]})).unwrap();
+            e.session_mut().find_clip_mut(soundcraft_model::ClipId(clip)).unwrap().edit_locked = true;
+            e.session_mut().edit.values.insert(format!("rtp.{}.delay", t.0), f64::from(delay));
+            add_midi_recording(&mut e, Range::new(72_000, 120_000), &events, &["Keys".to_string()], false);
+            let s = e.session();
+            let ClipContent::Midi { sequence } = &s.track(t).unwrap().clips()[0].content else { panic!() };
+            for notes in [&sequence.notes, &s.midi_originals[&clip].notes] {
+                let note = notes.iter().find(|n| n.pitch == 60);
+                assert_eq!(note.is_some(), kept, "delay {delay}: {note:?}");
+                if let Some(n) = note {
+                    assert!(n.start + i64::from(delay) + n.length <= take + 1, "delay {delay}: {n:?} plays into the take");
+                }
+            }
+        }
+    }
+
+    /// A take ends a held note of the performance kept for Restore Performance too, once: restoring it does not bring
+    /// the note back over the take, and the take's own performance is kept.
+    #[test]
+    fn a_recorded_take_ends_the_kept_performance_of_a_held_note() {
+        let mut e = Engine::default();
+        let t = armed(&mut e, "Keys", "none");
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 100, "length_ticks": 1820})).unwrap();
+        e.execute("event.flatten_performance", &json!({"clips": [clip]})).unwrap();
+        e.execute("event.quantize", &json!({"clips": [clip], "grid": "1/4"})).unwrap();
+        let events = [ev(30_000, 0, 0x90, 64, 100), ev(32_000, 0, 0x80, 64, 0)];
+        add_midi_recording(&mut e, Range::new(24_000, 48_000), &events, &["Keys".to_string()], false);
+        let end = |e: &Engine| soundcraft_mix::notes_end(e.session(), e.session().track(t).unwrap(), 48_000 * 600);
+        assert_eq!(end(&e), 32_000);
+        e.execute("event.restore_performance", &json!({"clips": [clip]})).unwrap();
+        let first = &e.session().track(t).unwrap().clips()[0];
+        let ClipContent::Midi { sequence } = &first.content else { panic!() };
+        assert_eq!(sequence.notes[0].start, 100, "as played");
+        assert!(sequence.notes[0].end() <= e.session().tempo.samples_to_ticks(24_000, e.session().sample_rate), "as played: {:?}", sequence.notes[0]);
+        assert_eq!(end(&e), 32_000);
     }
 
     #[test]
