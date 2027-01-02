@@ -272,7 +272,7 @@ impl MidiTakeBuilder {
         let range = self.range;
         let filter = self.input.filter;
         let input = MidiInput::of(&self.input.route);
-        let own = self.input.output.as_ref().map(|(device, channel)| MidiOutput { device, channel: *channel });
+        let own = self.input.output();
         let rounds = self.rounds(s);
         // The last tick a note can start at and still be played: a key pressed within the last
         // samples of the range may round to the tick of its end, where the clip no longer plays.
@@ -333,6 +333,14 @@ impl MidiTakeBuilder {
             let round = self.round;
             let notes = &mut self.seq.notes;
             if e.ends_notes() {
+                // The pedals of the device go with its keys, up where they went: a release marked
+                // as an echo after this is not the player's. A channel another device still holds
+                // the pedal down on keeps it down.
+                let lifted = self.pedals.iter().filter(|p| lost_covers(e.device, p.0)).fold(0u16, |bits, p| bits | 1 << p.1);
+                self.pedals.retain(|p| !lost_covers(e.device, p.0));
+                for channel in (0..16u8).filter(|&c| lifted & (1 << c) != 0 && !self.pedals.iter().any(|p| p.1 == c)) {
+                    self.seq.ctrls.push(CtrlEvent { tick: at.min(last_start), channel, kind: CtrlKind::Cc(64), value: 0 });
+                }
                 let ended: Vec<(u8, u8, u8)> = self.down.keys().copied().filter(|k| lost_covers(e.device, k.0)).collect();
                 for key in ended {
                     if let Some(open) = self.down.remove(&key) {
@@ -514,6 +522,12 @@ impl MidiRecordInput {
     /// The input it records from.
     pub fn route(&self) -> &Route {
         &self.route
+    }
+
+    /// The MIDI output it played to as the pass started: an echo from there is its own playback
+    /// ([`soundcraft_mix::own_echo`]).
+    pub fn output(&self) -> Option<MidiOutput<'_>> {
+        self.output.as_ref().map(|(device, channel)| MidiOutput { device, channel: *channel })
     }
 }
 
@@ -2422,5 +2436,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let seq = sequence(&back, t, range);
         assert_eq!(seq.sysex.iter().map(|p| (p.tick, p.status, p.data.clone())).collect::<Vec<_>>(), [(960, 0xF0, XG_ON[1..].to_vec())]);
+    }
+
+    /// Two devices hold the pedal down on one channel and one of them loses input: the pedal stays
+    /// down until the other lifts it. The lost device's own channel gets its pedal up.
+    #[test]
+    fn a_pedal_another_device_still_holds_stays_down_when_one_device_loses_input() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        let range = Range::new(0, 96_000);
+        let events = [
+            ev(12_000, 0, 0xB0, 64, 127),
+            ev(12_000, 0, 0xB1, 64, 127),
+            ev(13_000, 1, 0xB0, 64, 127),
+            ev(18_000, 0, MidiTakeEvent::LOST, 0, 0),
+            ev(30_000, 1, 0xB0, 64, 0),
+        ];
+        add_midi_recording(&mut e, range, &events, &["A".to_string(), "B".to_string()], false);
+        let pedal: Vec<_> = sequence(&e, keys, range).ctrls.iter().map(|c| (c.tick, c.channel, c.value)).collect();
+        assert_eq!(pedal, [(480, 0, 127), (480, 1, 127), (520, 0, 127), (720, 1, 0), (1200, 0, 0)]);
+    }
+
+    /// A device that loses input lets go of its pedal in the take as of its keys, where it lost
+    /// it: the clips' pedal up echoed after that is not the player's and stays out.
+    #[test]
+    fn a_pedal_up_marked_as_an_echo_after_the_device_lost_input_stays_out() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "MIDI:*:*");
+        e.execute("track.midi_output", &json!({"tracks": [keys.0], "output": "MIDI:1:Keys"})).unwrap();
+        let range = Range::new(0, 96_000);
+        let events =
+            [ev(12_000, 0, 0xB0, 64, 127), ev(18_000, 0, MidiTakeEvent::LOST, 0, 0), MidiTakeEvent { echo: true, ..ev(24_000, 0, 0xB0, 64, 0) }];
+        add_midi_recording(&mut e, range, &events, &["Keys".to_string()], false);
+        let pedal: Vec<_> = sequence(&e, keys, range).ctrls.iter().map(|c| (c.tick, c.value)).collect();
+        assert_eq!(pedal, [(480, 127), (720, 0)]);
     }
 }
