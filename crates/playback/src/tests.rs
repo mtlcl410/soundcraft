@@ -9426,6 +9426,55 @@ fn a_first_move_undone_while_the_device_is_gone_goes_back_on_the_next_one() {
     }
 }
 
+/// A player started in place of another (as Apply, Reconnect and the reopen after a reset start
+/// it), with or without `after_reset`, and opened with an input first: Undo of a knob's first move
+/// made before the reopen still gives the plugin its own value on it, and it hands over the input
+/// opened first.
+#[test]
+fn a_first_move_undone_after_a_reopen_with_the_input_first_goes_back_to_its_own_value() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (own, moved) = (gain_state(0.5), gain_state(1.5));
+    for after_reset in [false, true] {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let gens = StateGenerations::from([((t, 0), 1)]);
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(&own);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let insert = |s: &mut Session, f: &dyn Fn(&mut Insert)| f(s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap());
+        let (tried, _rx, _gtx) = opened_output(&Arc::new(AtomicBool::new(false)));
+        let first = Player::on(tried, &Arc::new(s.clone())).started(Arc::new(s.clone()), &gens);
+        // The first move, then Apply: the next player's plugin is made from the state it left.
+        insert(&mut s, &|i| i.params.extend([("7".into(), 1.5)]));
+        first.update_session(Arc::new(s.clone()), &gens);
+        insert(&mut s, &|i| i.set_state_bytes(&moved));
+
+        let (mut tried, rx, gtx) = opened_output(&Arc::new(AtomicBool::new(false)));
+        if let Tried::Opened(output) = &mut tried {
+            let mut input = record::Recorder::detached("Interface", 48_000, 2);
+            input.opened_first = true;
+            output.input = Some(input);
+        }
+        let next = Player::on(tried, &Arc::new(s.clone())).started_in_place(first.own_values(), Arc::new(s.clone()), &gens, after_reset);
+        drop(first);
+        assert!(next.take_opened_input().is_some_and(|r| r.opened_first), "the input opened first comes with it");
+        assert_eq!(next.keeps_device_rate(), after_reset);
+        let mut st = AudioState::new(rx, test_shared(), Arc::new(Session::default()), 48_000.0, gtx);
+        let mut block = || (0..2).for_each(|_| st.fill(&mut [0.0; 2 * BLOCK], 2));
+        block();
+        assert_eq!(next.side().capture_states(), [(t, 0, moved.clone())], "made from what the session holds");
+
+        // As the window does on Undo.
+        insert(&mut s, &|i| i.params.clear());
+        next.tx.send(Cmd::GiveOwn(t, 0, "7")).unwrap();
+        next.update_session(Arc::new(s), &gens);
+        next.tx.send(Cmd::Play { from: 0, end: None, looped: None, id: 0 }).unwrap();
+        block();
+        assert_eq!(next.side().capture_states(), [(t, 0, own.clone())], "undone, after a reset: {after_reset}");
+    }
+}
+
 /// Automation moved a knob nothing else set, and the audio device opened again: once the automation is
 /// cleared, the plugin has its own value, not the last automated one its settings hold by then.
 #[test]

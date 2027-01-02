@@ -536,9 +536,8 @@ pub struct Player {
     /// The input opened before the output on its device, until the app takes it
     /// ([`Player::take_opened_input`]).
     opened_input: Mutex<Option<record::Recorder>>,
-    /// Opened by a reopen after a reset ([`Player::reopened_after_reset`],
-    /// [`Player::reopened_after_reset_with_input`]): the input does not ask for the chosen rate
-    /// either.
+    /// Opened by a reopen after a reset ([`Player::reopened_after_reset`], [`Player::in_place_of`]
+    /// with `after_reset`): the input does not ask for the chosen rate either.
     keeps_device_rate: bool,
 }
 
@@ -721,7 +720,7 @@ impl Player {
     /// uses it. The mix resamples when the rate differs from the session's. When the present rate
     /// cannot be read, the output opens as with `with_config`. The input this player opens later
     /// ([`Player::open_input`]) does not ask for the chosen rate either, for the same reason. No
-    /// input opens first here; [`Player::reopened_after_reset_with_input`] opens one.
+    /// input opens first here; [`Player::in_place_of`] with `input_first` opens one.
     pub fn reopened_after_reset(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         Player::reopened_after_reset_with_generations(session, &StateGenerations::new(), cfg)
     }
@@ -732,13 +731,6 @@ impl Player {
         Player::start(OwnValues::default(), session, gens, cfg, true, false)
     }
 
-    /// [`Player::reopened_after_reset_with_generations`] that opens the input first where it is
-    /// the output's own device, as [`Player::with_input`] does, at the rate the device runs at
-    /// now: the automatic reopen keeps the order of launch, Apply and Reconnect.
-    pub fn reopened_after_reset_with_input(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
-        Player::start(OwnValues::default(), session, gens, cfg, true, true)
-    }
-
     fn start(
         before: OwnValues,
         session: Arc<Session>,
@@ -747,9 +739,14 @@ impl Player {
         keep_device_rate: bool,
         input_first: bool,
     ) -> Player {
-        let mut p = Player::open(Arc::clone(&session), cfg, keep_device_rate, input_first);
-        p.keeps_device_rate = keep_device_rate;
-        p.started_after(before, session, gens)
+        Player::open(Arc::clone(&session), cfg, keep_device_rate, input_first).started_in_place(before, session, gens, keep_device_rate)
+    }
+
+    /// A player just opened (with or without an input opened first), started in place of the one
+    /// `before` is from, on `session` at `gens`; `keep_device_rate` as [`Player::keeps_device_rate`].
+    fn started_in_place(mut self, before: OwnValues, session: Arc<Session>, gens: &StateGenerations, keep_device_rate: bool) -> Player {
+        self.keeps_device_rate = keep_device_rate;
+        self.started_after(before, session, gens)
     }
 
     /// Hand the player the session it starts with, whose plugin slots are at `gens`.
@@ -1194,9 +1191,7 @@ impl Player {
             let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).take();
             match late {
                 Some(Late::Here(tried @ Tried::Opened(_))) => {
-                    let mut late = Player::on(tried, &session);
-                    late.keeps_device_rate = self.keeps_device_rate;
-                    Some(late.started_after(self.own_values(), session, gens))
+                    Some(Player::on(tried, &session).started_in_place(self.own_values(), session, gens, self.keeps_device_rate))
                 }
                 _ => None,
             }
@@ -2381,32 +2376,61 @@ type Configured = (Vec<stream::OutputConfig>, Option<stream::OutputConfig>, Stri
 /// On Core Audio, switch `device` to the rate of the first configuration `picked` before any
 /// stream that stays open is built on it, and wait for the device's late report of the switch (see
 /// [`settle_rate_switch`]): a stream built before that report ends on it. `read` gets the buffer
-/// size the throwaway read. Other audio systems build nothing.
-fn settle_output_rate(device: &cpal::Device, picked: &[stream::OutputConfig], name: &str, read: &std::cell::Cell<Option<Option<u32>>>) {
+/// size the throwaway read. Other audio systems build nothing. `false` when the device is left at
+/// another rate ([`left_at_another_rate`]).
+fn settle_output_rate(device: &cpal::Device, picked: &[stream::OutputConfig], name: &str, read: &std::cell::Cell<Option<Option<u32>>>) -> bool {
     use cpal::traits::DeviceTrait;
-    let Some((config, format, _)) = picked.first().copied() else { return };
-    let current = || device.default_output_config().ok().map(|c| c.sample_rate());
-    let target = config.sample_rate;
+    let Some((config, format, _)) = picked.first().copied() else { return true };
+    // Read on macOS only: elsewhere the settle reads nothing (see `settle_rate_switch`).
+    let before = (std::env::consts::OS == "macos").then(|| device.default_output_config().ok().map(|c| c.sample_rate())).flatten();
     let build = |device_buffer: bool, report| {
         let buffer_size = if device_buffer { cpal::BufferSize::Default } else { config.buffer_size };
         let stream = throwaway_output(device, cpal::StreamConfig { buffer_size, ..config }, format, report)?;
         Some(Throwaway { stream, sets_no_size: buffer_size == cpal::BufferSize::Default, read })
     };
-    if settle_rate_switch(std::env::consts::OS, current, target, build, RATE_SETTLE) {
+    settle_device_rate(std::env::consts::OS, before, config.sample_rate, build, RATE_SETTLE, name)
+}
+
+/// [`settle_rate_switch`] on `os` for a device that ran at `before` (`None` when not read), to
+/// `target`, with `build` making the throwaway and `wait` the longest wait for the device's report.
+/// `false` when the device is left at another rate ([`left_at_another_rate`]).
+fn settle_device_rate<S>(
+    os: &str,
+    before: Option<u32>,
+    target: u32,
+    build: impl FnMut(bool, std::sync::mpsc::Sender<()>) -> Option<S>,
+    wait: std::time::Duration,
+    name: &str,
+) -> bool {
+    let switched = settle_rate_switch(os, || before, target, build, wait);
+    if switched {
         log::info!("audio device: {name} switched to {target} Hz before opening");
     }
+    !left_at_another_rate(before, target, switched)
+}
+
+/// Whether a device that ran at `before` (read on macOS only) is still at another rate than
+/// `target` after a settle that did not switch it (`switched`): both throwaway builds failed.
+fn left_at_another_rate(before: Option<u32>, target: u32, switched: bool) -> bool {
+    !switched && before.is_some_and(|rate| rate != target)
 }
 
 /// Open an input first at the rate the output opens at (`at`), where the input `offers` it, after
 /// `settle` ran: on Core Audio a stream built on a device that is still to switch to that rate ends
 /// on the device's late report of the switch, so the switch and its wait come first. `open` gets
-/// the rate. Nothing is settled or opened when the input does not offer the rate.
-fn open_first_input<I>(at: u32, offers: impl Fn(u32) -> bool, settle: impl FnOnce(), open: impl FnOnce(u32) -> Option<I>) -> Option<I> {
+/// the rate. Nothing is settled or opened when the input does not offer the rate. When `settle`
+/// left the device at another rate (both throwaway builds failed), the input is not opened either: it
+/// would be the stream that switches the device, and end on its late report. The output then
+/// opens alone, with its own settle.
+fn open_first_input<I>(at: u32, offers: impl Fn(u32) -> bool, settle: impl FnOnce() -> bool, open: impl FnOnce(u32) -> Option<I>) -> Option<I> {
     let Some(rate) = input_first_rate(at, offers) else {
         log::info!("audio input not opened with the output: it does not offer {at} Hz, the rate the output opens at");
         return None;
     };
-    settle();
+    if !settle() {
+        log::info!("audio input not opened with the output: the device's rate did not switch before it");
+        return None;
+    }
     open(rate)
 }
 
@@ -2570,8 +2594,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
     let opened = first_working(
         candidates,
         |device| {
-            // The device the input opened first on was configured, and switched to its rate, before
-            // that input opened: what was read then is what the open goes on from.
+            // The device of the input-first open was configured there (and switched to its rate when
+            // a throwaway built), whether or not an input opened: what was read then is what the
+            // open goes on from.
             if let Some(carried) = configured.take() {
                 return Ok(carried);
             }
@@ -2591,7 +2616,9 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             // A device an input opened first on was switched before that input opened: it is at
             // the rate now, and nothing is waited for again.
             let read = std::cell::Cell::new(*switched_read);
-            settle_output_rate(device, picked, name, &read);
+            // Left at another rate, the output opens anyway: its own stream switches the device. Where
+            // both throwaway builds failed in the input-first open, this tries them once more.
+            let _ = settle_output_rate(device, picked, name, &read);
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
             let (probe, format, want) = probe_config(picked.first().copied(), *default)?;
@@ -2811,7 +2838,8 @@ mod tests;
 #[cfg(test)]
 mod input_first_tests {
     use super::{
-        first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, open_first_input, open_requests, output_request,
+        first_output_rate, input_first_dropped, input_first_rate, input_survives_output_open, left_at_another_rate, open_first_input, open_requests,
+        output_request, settle_device_rate,
     };
     use crate::AudioConfig;
 
@@ -2896,6 +2924,7 @@ mod input_first_tests {
             |_| true,
             || {
                 assert!(settle(Duration::from_secs(5), &built));
+                true
             },
             |_| Some((rate.get(), reported.load(Ordering::SeqCst))),
         );
@@ -2913,9 +2942,96 @@ mod input_first_tests {
     #[test]
     fn an_input_that_lacks_the_outputs_rate_switches_nothing() {
         let switched = std::cell::Cell::new(false);
-        let opened = open_first_input(48_000, |_| false, || switched.set(true), |_| Some(()));
+        let opened = open_first_input(
+            48_000,
+            |_| false,
+            || {
+                switched.set(true);
+                true
+            },
+            |_| Some(()),
+        );
         assert_eq!(opened, None);
         assert!(!switched.get());
+    }
+
+    /// A Core Audio device as the rate switch shows it: building any stream at another rate
+    /// switches the device, and the device reports that switch only later (0.2-0.8 s measured; here
+    /// 100 ms), ending every stream open by then ("Device sample rate changed").
+    struct LateReporting {
+        rate: std::sync::Mutex<u32>,
+        streams: std::sync::Mutex<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    }
+
+    impl LateReporting {
+        /// A stream at `rate`, alive until a late report ends it; the report also goes to `report`.
+        fn open(
+            self: &std::sync::Arc<Self>,
+            rate: u32,
+            report: Option<std::sync::mpsc::Sender<()>>,
+        ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            self.streams.lock().unwrap().push(alive.clone());
+            let switched = std::mem::replace(&mut *self.rate.lock().unwrap(), rate) != rate;
+            if switched {
+                let device = self.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    for stream in device.streams.lock().unwrap().iter() {
+                        stream.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(report) = report {
+                        let _ = report.send(());
+                    }
+                });
+            }
+            alive
+        }
+    }
+
+    /// The output that opens right after the input opened first is not ended by a late report
+    /// either: the switch and its report came before both. And where no throwaway builds and the
+    /// device is still at another rate, the input is not opened first, as it would be the stream
+    /// that switches the device.
+    #[test]
+    fn an_input_opened_first_and_the_output_after_it_outlive_the_rate_switch() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let device = std::sync::Arc::new(LateReporting { rate: std::sync::Mutex::new(44_100), streams: Default::default() });
+        let current = || Some(*device.rate.lock().unwrap());
+        let input = open_first_input(
+            48_000,
+            |_| true,
+            || {
+                settle_device_rate(
+                    "macos",
+                    current(),
+                    48_000,
+                    |_, report| Some(device.open(48_000, Some(report))),
+                    Duration::from_secs(2),
+                    "Interface",
+                )
+            },
+            |rate| Some(device.open(rate, None)),
+        )
+        .expect("opened");
+        let output = device.open(48_000, None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(output.load(Ordering::SeqCst), "a late report ended the output");
+        assert!(input.load(Ordering::SeqCst), "a late report ended the input opened first");
+
+        let device = std::sync::Arc::new(LateReporting { rate: std::sync::Mutex::new(44_100), streams: Default::default() });
+        let before = Some(*device.rate.lock().unwrap());
+        let opened = open_first_input(
+            48_000,
+            |_| true,
+            || settle_device_rate("macos", before, 48_000, |_, _| None::<()>, Duration::from_secs(2), "Interface"),
+            |rate| Some(device.open(rate, None)),
+        );
+        assert!(opened.is_none() && *device.rate.lock().unwrap() == 44_100, "the input switched the device");
+        assert!(!left_at_another_rate(Some(48_000), 48_000, false), "already at the rate");
+        assert!(!left_at_another_rate(None, 48_000, false), "a rate that cannot be read (and any system but macOS)");
+        assert!(!left_at_another_rate(Some(44_100), 48_000, true), "switched");
     }
 
     #[test]

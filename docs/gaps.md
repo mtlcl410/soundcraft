@@ -186,7 +186,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   the driver that plays. An input opened first is dropped when the output falls back to another
   rate. On Core Audio a device at another rate is switched to the output's rate on a throwaway
   stream, and the device's late report of it is waited for, before the input opens; the output then
-  finds the device at that rate and waits no second time. An input left at Default under ASIO is
+  finds the device at that rate and waits no second time. When no throwaway builds on a device
+  still at another rate, no input opens first: the output opens alone and switches the device, and
+  the input opens on the first record or monitor. An input left at Default under ASIO is
   the output's driver, as for a later input, not the host's default input. The tuner listens to
   that input and leaves it open when it closes (UFX: the same 1154 after the tuner opened and
   closed); the check of an input opened first against the system default input, due at the first
