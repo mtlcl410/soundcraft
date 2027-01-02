@@ -1096,6 +1096,10 @@ impl SoundApp {
             self.cancel_arming();
             self.arming_selection = pressed;
             self.request_pass(asked, from_stop);
+            // Refused when planned again: no pass carries the selection on.
+            if self.record_arming.is_none() && !self.engine.transport.recording {
+                self.arming_selection = None;
+            }
             return;
         }
         let still = self.position();
