@@ -790,6 +790,8 @@ impl SoundApp {
                     // pass it was pressed as.
                     self.say_refused_takes(&refused, from_input);
                     let inputs = self.armed_audio_inputs();
+                    // Cancel Take is about this pass from here, not about the take before it, in whose post-roll it was asked for.
+                    self.post_roll_take = None;
                     self.record_arming = Some(crate::WaitingPass { takes, asked, from_stop, inputs });
                     return;
                 }
@@ -2162,10 +2164,8 @@ impl SoundApp {
             app.stop_before(rest);
             json!({"result": "stopped", "reason": "no take was recording; playback stopped"})
         };
-        // A pass that waited is the one cancelled: the take an earlier punch-out placed in this
-        // post-roll stays, and the press stops playback as when no take was recording.
-        let placed_in_post_roll = !waited && self.engine.transport.playing && self.post_roll_take.is_some();
-        let pending_in_post_roll = !waited && self.engine.transport.playing && self.pass_ended && self.take_tail.is_some();
+        let placed_in_post_roll = self.engine.transport.playing && self.post_roll_take.is_some();
+        let pending_in_post_roll = self.engine.transport.playing && self.pass_ended && self.take_tail.is_some();
         if !(self.engine.transport.recording || pending_in_post_roll || placed_in_post_roll) {
             if waited && !self.is_playing() {
                 return json!({"result": "nothing", "reason": "no take was recording yet: the record pass waiting to start was given up"});
@@ -7883,30 +7883,30 @@ mod tests {
         }
     }
 
-    /// Cancel Take in the post-roll while a punch on the fly pressed there waits for its input:
-    /// the waiting pass is given up, and the take the punch-out placed before it stays.
+    /// Record pressed in the post-roll of a placed take, and Cancel Take while that new pass still waits for its input:
+    /// the new pass never starts, and the take before it stays, as it does once the new pass records.
     #[test]
-    fn cancel_take_in_post_roll_gives_up_a_waiting_punch_and_keeps_the_placed_take() {
-        for waiting in [false, true] {
-            let (mut app, track, path) = app_punched_to_60_000(&format!("cancel-waiting-{waiting}"));
-            app.play_end = Some(102_000);
+    fn cancel_take_while_a_pass_waits_in_the_post_roll_keeps_the_take_before_it() {
+        for waits in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut app, track, path) = app_punched_to_60_000(&format!("cancel-waiting-{waits}"));
+            app.autosave_dir = Some(dir.path().to_path_buf());
+            app.play_end = Some(202_000);
             app.sim = Some((96_000, app.play_end, None));
             app.handle_transport(0.0);
             assert!(app.is_playing() && app.take_tail.is_none() && app.post_roll_take.is_some());
-            if waiting {
-                app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: false, inputs: app.armed_audio_inputs() });
-            }
+            app.run("options.quickpunch", json!({"value": true})).unwrap();
+            app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+            app.recorder = Some(if waits { recorder_held_up() } else { soundcraft_playback::record::Recorder::without_device(48_000, 1) });
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(0.0);
+            assert_eq!((app.record_arming.is_some(), app.engine.transport.recording), (waits, !waits), "{}", app.ui.status);
             app.remote_request = true;
             let reply = app.run("transport.cancel_take", json!({})).unwrap();
-            assert!(app.record_arming.is_none());
-            let kept = !app.engine.session().track(track).unwrap().clips().is_empty();
-            if waiting {
-                assert_eq!(reply["result"], "stopped", "{reply}");
-                assert!(kept && path.exists(), "the placed take stays");
-            } else {
-                assert_eq!(reply["result"], "cancelled", "{reply}");
-                assert!(!kept && !path.exists());
-            }
+            assert!(!app.is_playing() && app.record_arming.is_none(), "waits {waits}: {reply}");
+            assert!(path.exists(), "waits {waits}: the placed take's file is still there: {reply}");
+            let clips: Vec<_> = app.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.end())).collect();
+            assert_eq!(clips, [(48_000, 60_480)], "waits {waits}: {reply}");
             drop(app);
             let _ = std::fs::remove_file(path);
         }
