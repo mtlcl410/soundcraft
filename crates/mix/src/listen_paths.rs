@@ -108,8 +108,11 @@ impl PreviewTarget {
             let spec = PanSpec { stereo: [-1.0, 1.0], surround: None };
             let m = build_matrix(ChannelFormat::Stereo, 2, format, width, &spec, PanLaw::Zero);
             let mut gains = [[0.0; 2]; MAX_CHANNELS];
+            // The matrix pans the first orders; a stereo track has nothing for the channels past
+            // them, so they stay silent, as the mix leaves them.
+            let gain = |side: usize, c: usize| m.get(side).and_then(|row| row.get(c)).copied().unwrap_or(0.0);
             for (c, g) in gains.iter_mut().enumerate().take(width) {
-                *g = [m[0][c], m[1][c]];
+                *g = [gain(0, c), gain(1, c)];
             }
             return PreviewTarget { first, width, gains, main };
         }
@@ -127,10 +130,12 @@ impl PreviewTarget {
     }
 }
 
-/// Where previews play on a device of `channels` outputs: nowhere with No Output, on the Audition
-/// Path when the session names one that fits the device, else where the main mix plays, folded to the first two
-/// channels (one on a mono device) as the main mix is when it doesn't fit.
-pub fn preview_target(s: &Session, channels: usize) -> PreviewTarget {
+/// Where previews play on a device of `channels` outputs, of which the first `main_device` are the
+/// main device's (the rest are added devices'): nowhere with No Output, on the Audition Path when
+/// the session names one that fits the device, else where the main mix plays, on the main device
+/// only, folded to its first two channels (one on a mono main device) as the main mix is when it
+/// doesn't fit.
+pub fn preview_target(s: &Session, channels: usize, main_device: usize) -> PreviewTarget {
     if audition_off(s) {
         return PreviewTarget::SILENT;
     }
@@ -140,10 +145,11 @@ pub fn preview_target(s: &Session, channels: usize) -> PreviewTarget {
     {
         return PreviewTarget::on(range.start, path.format, false);
     }
-    let first = main_first_channel(s, channels);
-    if first + main_channels(s) <= channels {
+    let main_device = main_device.min(channels);
+    let first = main_first_channel(s, main_device);
+    if first + main_channels(s) <= main_device {
         PreviewTarget::on(first, s.main_format(), true)
-    } else if channels <= 1 {
+    } else if main_device <= 1 {
         PreviewTarget::pair(0, 0, 0, true)
     } else {
         PreviewTarget::FRONT
@@ -209,19 +215,36 @@ mod tests {
     #[test]
     fn a_preview_plays_where_the_main_mix_does_unless_a_path_is_named() {
         let mut s = session(&[("Main", 2, ChannelFormat::Stereo), ("Phones", 4, ChannelFormat::Stereo)]);
-        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)], "the main path moved to 3-4");
-        assert!(preview_target(&s, 8).main);
-        assert_eq!(preview_target(&s, 2), PreviewTarget::FRONT, "folded as the main mix is");
+        assert_eq!(placed(preview_target(&s, 8, 8)), [(2, L), (3, R)], "the main path moved to 3-4");
+        assert!(preview_target(&s, 8, 8).main);
+        assert_eq!(preview_target(&s, 2, 2), PreviewTarget::FRONT, "folded as the main mix is");
         name(&mut s, "phones");
-        assert_eq!(placed(preview_target(&s, 8)), [(4, L), (5, R)]);
-        assert!(!preview_target(&s, 8).main);
-        assert_eq!(placed(preview_target(&s, 4)), [(2, L), (3, R)], "a path the device lacks: the main");
+        assert_eq!(placed(preview_target(&s, 8, 8)), [(4, L), (5, R)]);
+        assert!(!preview_target(&s, 8, 8).main);
+        assert_eq!(placed(preview_target(&s, 4, 4)), [(2, L), (3, R)], "a path the device lacks: the main");
         s.edit.flags.clear();
         name(&mut s, "Gone");
-        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)], "a path no longer there: the main");
+        assert_eq!(placed(preview_target(&s, 8, 8)), [(2, L), (3, R)], "a path no longer there: the main");
         s.edit.flags.clear();
         name(&mut s, "main");
-        assert!(preview_target(&s, 8).main);
+        assert!(preview_target(&s, 8, 8).main);
+    }
+
+    /// With devices added after the main one, the main path is placed on the main device's outputs
+    /// only, as the main mix is: folded onto its first two (one on a mono main device) when it
+    /// doesn't fit there, never onto an added device's. A named path may be on any output.
+    #[test]
+    fn the_main_path_stays_on_the_main_device_when_devices_are_added() {
+        let mut s = session(&[("Main", 2, ChannelFormat::Stereo), ("Phones", 4, ChannelFormat::Stereo)]);
+        assert_eq!(placed(preview_target(&s, 8, 4)), [(2, L), (3, R)], "it fits the main device");
+        assert!(preview_target(&s, 8, 4).main);
+        assert_eq!(preview_target(&s, 8, 2), PreviewTarget::FRONT, "folded on the main device, not on 3-4");
+        assert_eq!(placed(preview_target(&s, 8, 1)), [(0, BOTH)], "a mono main device");
+        assert_eq!(placed(preview_target(&s, 8, 0)), [(0, BOTH)], "no main outputs: as a mono one");
+        assert_eq!(preview_target(&s, 2, 8), PreviewTarget::FRONT, "the main device is no wider than the frame");
+        name(&mut s, "Phones");
+        assert_eq!(placed(preview_target(&s, 8, 2)), [(4, L), (5, R)], "a path on an added device's outputs");
+        assert!(!preview_target(&s, 8, 2).main);
     }
 
     /// Settings a session file may hold that no command writes: an empty name, a name with '=' in
@@ -248,7 +271,7 @@ mod tests {
                     name(&mut s, n);
                 }
                 for channels in [0, 1, 2, 3, 16, 64, 1024, usize::MAX] {
-                    let t = preview_target(&s, channels);
+                    let t = preview_target(&s, channels, channels);
                     assert!(t.width <= MAX_CHANNELS && t.gains.iter().flatten().all(|g| g.is_finite()), "{names:?} {channels}: {t:?}");
                     assert!(t.channels().count() > 0, "{names:?} {channels}: plays nowhere");
                     assert!(t.channels().all(|(c, _)| c < channels.max(1)), "{names:?} on {channels}: {:?}", placed(t));
@@ -278,28 +301,28 @@ mod tests {
         assert!(!names_no_output("Nonesuch") && !names_no_output("no outputs"));
         s.edit.flags.clear();
         name(&mut s, " No Output ");
-        assert!(audition_off(&s) && preview_target(&s, 8).channels().count() == 0, "stored in other words");
+        assert!(audition_off(&s) && preview_target(&s, 8, 8).channels().count() == 0, "stored in other words");
         for channels in [0, 1, 2, 4, 1024] {
-            assert_eq!(placed(preview_target(&s, channels)), [], "{channels}");
+            assert_eq!(placed(preview_target(&s, channels, channels)), [], "{channels}");
         }
     }
 
     #[test]
     fn speakers_past_the_widest_path_fall_back_to_the_first_channel() {
-        assert_eq!(placed(PreviewTarget::pair(4, 20, 21, false)), [(4, BOTH)]);
+        assert_eq!(placed(PreviewTarget::pair(4, MAX_CHANNELS, MAX_CHANNELS + 1, false)), [(4, BOTH)]);
     }
 
     #[test]
     fn a_path_takes_the_sides_on_its_left_and_right_speakers() {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("Mono", 6, ChannelFormat::Mono), ("LCR", 2, ChannelFormat::Lcr)]);
         name(&mut s, "Mono");
-        assert_eq!(placed(preview_target(&s, 8)), [(6, BOTH)]);
+        assert_eq!(placed(preview_target(&s, 8, 8)), [(6, BOTH)]);
         s.edit.flags.clear();
         name(&mut s, "LCR");
-        assert_eq!(placed(preview_target(&s, 8)), [(2, L), (3, R)]);
+        assert_eq!(placed(preview_target(&s, 8, 8)), [(2, L), (3, R)]);
         let surround = session(&[("Out 1-6", 0, ChannelFormat::Surround51)]);
-        assert_eq!(placed(preview_target(&surround, 8)), [(0, L), (1, R)]);
-        assert_eq!(placed(preview_target(&surround, 1)), [(0, BOTH)], "a mono device");
+        assert_eq!(placed(preview_target(&surround, 8, 8)), [(0, L), (1, R)]);
+        assert_eq!(placed(preview_target(&surround, 1, 1)), [(0, BOTH)], "a mono device");
     }
 
     /// As a stereo track panned to the sides is encoded: both sides in W, and mirrored left and
@@ -308,7 +331,7 @@ mod tests {
     fn an_ambisonics_path_takes_the_preview_encoded_as_a_stereo_track_is() {
         let mut s = session(&[("Out 1-2", 0, ChannelFormat::Stereo), ("FOA", 2, ChannelFormat::Ambisonics(1))]);
         name(&mut s, "FOA");
-        let t = preview_target(&s, 8);
+        let t = preview_target(&s, 8, 8);
         // ACN/SN3D (W Y Z X) of sources at 30 degrees either side.
         let half = 0.5f32;
         let x = 3f32.sqrt() / 2.0;
@@ -322,7 +345,7 @@ mod tests {
         let wide = {
             let mut s = s.clone();
             s.outputs[1].format = ChannelFormat::Ambisonics(3);
-            preview_target(&s, 32)
+            preview_target(&s, 32, 32)
         };
         assert_eq!(wide.width, 16);
         assert_eq!(wide.gains[..4], t.gains[..4], "the first order is the same at higher orders");

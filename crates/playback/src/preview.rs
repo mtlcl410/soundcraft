@@ -493,13 +493,16 @@ fn in_range(frame: &mut [f32], target: &PreviewTarget) {
     }
 }
 
-/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it.
+/// A decoded block as left and right, each speaker of `format` at the level a fold-down gives it. Ambisonics has no
+/// speakers: its first channel, which hears all around, plays on both sides.
 /// Samples that aren't numbers are silent.
 fn fold(block: &[Vec<f32>], format: ChannelFormat) -> [Vec<f32>; 2] {
     let frames = block.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = [vec![0.0; frames], vec![0.0; frames]];
-    for (channel, speaker) in block.iter().zip(format.speakers()) {
-        let (l, r) = itu_stereo_fold(*speaker);
+    let speakers = format.speakers();
+    let around = std::f32::consts::FRAC_1_SQRT_2;
+    let gains = speakers.iter().map(|speaker| itu_stereo_fold(*speaker)).chain(speakers.is_empty().then_some((around, around)));
+    for (channel, (l, r)) in block.iter().zip(gains) {
         for (side, gain) in out.iter_mut().zip([l, r]) {
             if gain != 0.0 {
                 for (o, x) in side.iter_mut().zip(channel) {
@@ -648,6 +651,32 @@ mod tests {
         assert!(ring.status().is_some());
         ring.finish(second, None);
         assert_eq!(ring.status(), None, "all of it was heard");
+    }
+
+    #[test]
+    fn the_preview_sounds_only_on_the_main_device_of_a_wider_frame() {
+        let ring = PreviewRing::with_frames(64);
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &[vec![0.8; 8], vec![0.2; 8]], 0);
+        // A mono main device with outputs added: the preview is the average of its sides there
+        // and stays off the other outputs. (The callback aims it by the session and the two widths.)
+        let aim = |main| Aim { target: soundcraft_mix::preview_target(&soundcraft_model::Session::default(), 4, main), main_gain: 1.0 };
+        let mut buf = vec![0.0f32; 16];
+        PreviewOut::default().mix(&ring, &mut buf, 4, aim(1));
+        for frame in buf.chunks(4) {
+            assert!((frame[0] - 0.5).abs() < 1e-6, "{frame:?}");
+            assert_eq!(frame[1..], [0.0; 3], "{frame:?}");
+        }
+        // A stereo main device in a four-channel frame: left and right, nothing beyond.
+        let ring = PreviewRing::with_frames(64);
+        let turn = ring.begin(48_000, 0.0);
+        ring.push(turn, &[vec![0.8; 8], vec![0.2; 8]], 0);
+        let mut buf = vec![0.0f32; 16];
+        PreviewOut::default().mix(&ring, &mut buf, 4, aim(2));
+        for frame in buf.chunks(4) {
+            assert_eq!(frame[2..], [0.0; 2], "{frame:?}");
+            assert!(frame[0] > frame[1] && frame[1] > 0.0, "{frame:?}");
+        }
     }
 
     #[test]
@@ -1094,6 +1123,15 @@ mod tests {
         out.mix(&ring, &mut buf, 2, Aim::FRONT);
         assert!(buf[0] > 0.45 && buf.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).all(|w| w[0] - w[1] < 0.01), "no jump");
         assert!(buf[8191] < 1e-3, "{}", buf[8191]);
+    }
+
+    #[test]
+    fn an_ambisonics_file_plays_its_first_channel_on_both_sides() {
+        let block: Vec<Vec<f32>> = (0..25).map(|c| vec![if c == 0 { 0.5 } else { -1.0 }; 4]).collect();
+        let format = ChannelFormat::Ambisonics(4);
+        let sides = fold(&block, format);
+        assert!(sides.iter().flatten().all(|x| *x > 0.0), "{sides:?}");
+        assert_eq!(sides.to_vec(), soundcraft_mix::fold_down_stereo(format, &block), "as loud as a bounce folded down to stereo");
     }
 
     #[test]
