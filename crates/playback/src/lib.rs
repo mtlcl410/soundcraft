@@ -2568,7 +2568,8 @@ fn try_output(session: &Arc<Session>, cfg: &AudioConfig, keep_device_rate: bool,
             // A device an input opened first on was switched before that input opened: it is at
             // the rate now, and nothing is waited for again.
             let read = std::cell::Cell::new(*switched_read);
-            // Left at another rate, the output opens anyway: its own stream switches the device.
+            // Left at another rate, the output opens anyway: its own stream switches the device. Where
+            // the input-first open found no throwaway would build, this tries both builds once more.
             let _ = settle_output_rate(device, picked, name, &read);
             // The device's own buffer by size (`devices::default_buffer`; Core Audio only), read
             // at the picked rate, which a settle that built a throwaway has switched it to.
@@ -2938,9 +2939,8 @@ mod input_first_tests {
         }
     }
 
-    /// The output that opens right after the input opened first (also one chosen by name, which
-    /// listens for the rate too) is not ended by a late report either: the switch and its report
-    /// came before both. And where no throwaway builds and the device is still at another rate,
+    /// The output that opens right after the input opened first is not ended by a late report
+    /// either: the switch and its report came before both. And where no throwaway builds and the device is still at another rate,
     /// the input is not opened first, as it would be the stream that switches the device.
     #[test]
     fn an_input_opened_first_and_the_output_after_it_outlive_the_rate_switch() {

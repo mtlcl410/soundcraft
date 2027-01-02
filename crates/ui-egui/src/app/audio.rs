@@ -3588,8 +3588,8 @@ mod signal_tests {
     }
 
     /// The silence of an input opened first is held back, not the status line's other news: what
-    /// it said stays. Once a track is armed the silence is said, as it is at once for an input
-    /// opened for a track.
+    /// it said stays. Once a track is armed the silence is said. An input not opened first says it
+    /// at once.
     #[test]
     fn silence_of_an_input_opened_with_the_output_is_said_once_a_track_is_armed() {
         for first in [true, false] {

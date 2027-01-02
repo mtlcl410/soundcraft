@@ -9385,9 +9385,10 @@ fn a_first_move_undone_while_the_device_is_gone_goes_back_on_the_next_one() {
     }
 }
 
-/// Apply, Reconnect and the reopen after a reset open the next player with the input first on the
-/// output's device: Undo of a knob's first move made before the reopen still gives the plugin its
-/// own value on the next player, which also hands over the input opened first.
+/// A player started in place of another (as Apply, Reconnect and the reopen after a reset start
+/// it), with or without `after_reset`, and opened with an input first: Undo of a knob's first move
+/// made before the reopen still gives the plugin its own value on it, and it hands over the input
+/// opened first.
 #[test]
 fn a_first_move_undone_after_a_reopen_with_the_input_first_goes_back_to_its_own_value() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
