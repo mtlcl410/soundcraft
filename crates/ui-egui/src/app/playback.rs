@@ -952,6 +952,9 @@ impl SoundApp {
                     let inputs = self.armed_audio_inputs();
                     // Cancel Take is about this pass from here, not about the take before it, in whose post-roll it was asked for.
                     self.post_roll_take = None;
+                    // A pass from stop keeps the range it was pressed with: its MIDI take began there
+                    // at the press, and a selection or insertion point moved during the wait doesn't move it.
+                    let asked = asked.or_else(|| from_stop.then(|| soundcraft_engine::playback_range(self.engine.session())));
                     self.record_arming = Some(crate::WaitingPass { takes, asked, from_stop, inputs });
                     return;
                 }
@@ -3113,6 +3116,8 @@ impl SoundApp {
     /// loop the pass would have kept. Returns `Some` when it ended a pass: whether the transport
     /// was going round a loop.
     fn locate(&mut self, at: Samples) -> Option<bool> {
+        // A pass still waiting for its input to be armed never starts, as a running one ends here.
+        self.cancel_arming();
         // As for Play from a place: a punch in its tail is finished before the jump.
         if self.is_playing() {
             self.settle_take_tail();
@@ -3213,8 +3218,13 @@ impl SoundApp {
 
     /// End a running record pass before the transport starts over from another place (Play Edit,
     /// Half-Speed, Play from a position), as at a locate: the takes run to this moment, and what
-    /// plays next is not recorded.
+    /// plays next is not recorded. A punch on the fly still waiting to be armed is given up.
     fn end_pass_before_starting_over(&mut self) {
+        // A punch on the fly still waiting for its input never starts: armed later, it would record
+        // at the new place or speed. A pass from stop waits on and starts from its own pre-roll.
+        if self.record_arming.as_ref().is_some_and(|w| !w.from_stop) {
+            self.cancel_arming();
+        }
         if !self.engine.transport.recording {
             return;
         }
@@ -5830,6 +5840,90 @@ mod tests {
         assert_eq!((app.record_start, app.punch), (240_000 - pre, Some(sel)), "from its pre-roll, into its punch range");
         assert_eq!(app.take_plan.as_ref().map(|p| (p.start, p.punch)), Some((240_000 - pre, Some(sel))));
         assert_eq!(app.engine.transport.position, 240_000 - pre, "the transport starts at the pre-roll");
+        app.stop_play();
+    }
+
+    /// An app with one record-enabled mono track whose input is held up by a callback of an earlier arming.
+    fn app_whose_input_is_held_up(dir: &std::path::Path) -> SoundApp {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.autosave_dir = Some(dir.to_path_buf());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        app.recorder = Some(recorder_held_up());
+        app
+    }
+
+    /// The Record button pressed again while a pass from stop waits for its input gives the pass up, as Record
+    /// pressed again does: Record Ready is not turned on under it, so the pass never starts by itself.
+    #[test]
+    fn the_record_button_pressed_while_a_pass_waits_gives_it_up_without_record_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_whose_input_is_held_up(dir.path());
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some() && !app.engine.transport.recording, "the pass waits: {}", app.ui.status);
+        app.engine.transport_requests.push(TransportRequest::RecordReady);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_none() && !app.record_ready(), "given up, and no Record Ready: {}", app.ui.status);
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(!app.engine.transport.recording && !app.is_playing(), "nothing starts: {}", app.ui.status);
+    }
+
+    /// A punch on the fly waiting for its input is given up by what moves playback elsewhere or changes its speed
+    /// (Locate, Play from a position, Play Edit, Half-Speed), as a running punch ends there: armed later, it would
+    /// record at the new place, over what is there, or at the wrong speed.
+    #[test]
+    fn a_punch_waiting_to_be_armed_is_given_up_when_playback_moves_or_changes_speed() {
+        let ways = [
+            ("Locate", TransportRequest::Locate(96_000)),
+            ("Play from a position", TransportRequest::PlayFrom(96_000)),
+            ("Play Edit", TransportRequest::PlaySelection),
+            ("Half-Speed", TransportRequest::HalfSpeed),
+        ];
+        for (way, request) in ways {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = app_whose_input_is_held_up(dir.path());
+            app.run("options.quickpunch", json!({"value": true})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::Play);
+            app.handle_transport(0.0);
+            assert!(app.is_playing(), "{way}");
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(0.0);
+            assert!(app.record_arming.as_ref().is_some_and(|w| !w.from_stop), "{way}: the punch waits: {}", app.ui.status);
+            app.engine.transport_requests.push(request);
+            app.handle_transport(0.0);
+            assert!(app.record_arming.is_none(), "{way}: the punch is given up");
+            if let Some(r) = &app.recorder {
+                r.input_callback_for_test();
+            }
+            app.handle_transport(0.0);
+            assert!(!app.engine.transport.recording, "{way}: nothing records: {}", app.ui.status);
+            app.stop_play();
+        }
+    }
+
+    /// A pass from stop records where Record was pressed: an insertion point moved while it waits for its input
+    /// doesn't move it (its MIDI take began at the press).
+    #[test]
+    fn a_pass_from_stop_waiting_to_be_armed_keeps_the_place_it_was_pressed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_whose_input_is_held_up(dir.path());
+        app.run("edit.select", json!({"start": 48_000, "end": 48_000})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
+        app.run("edit.select", json!({"start": 96_000, "end": 96_000})).unwrap();
+        if let Some(r) = &app.recorder {
+            r.input_callback_for_test();
+        }
+        app.handle_transport(0.0);
+        assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        assert_eq!(app.record_start, 48_000, "where Record was pressed");
+        assert_eq!(app.take_plan.as_ref().map(|p| p.start), Some(48_000));
         app.stop_play();
     }
 
