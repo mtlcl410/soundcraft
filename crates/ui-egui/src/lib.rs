@@ -1444,6 +1444,9 @@ pub struct SoundApp {
     /// then ([`soundcraft_engine::playback_range`]). The pass records into it while that stays as
     /// it was.
     record_ready_asked: Option<(Range, Range)>,
+    /// The choice over edit-locked clips of the Record that armed Record Ready, when it came with
+    /// one (`transport.record`'s `over_edit_locked`): the pass it starts, on Play or a note, has it.
+    record_ready_over: Option<soundcraft_engine::io::OverEditLocked>,
     /// Wait for Note: a pass that a MIDI event started, whose audio takes wait to be placed
     /// until the audio engine says how far past the start point it started the playhead.
     /// Holds the delay measured here, for a pass stopped before that.

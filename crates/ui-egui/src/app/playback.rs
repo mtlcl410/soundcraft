@@ -774,8 +774,15 @@ impl SoundApp {
     /// Play in Record Ready: start the pass (into `asked`, or as Record would from here).
     fn start_ready_pass(&mut self, asked: Option<Range>) {
         if !self.refuse_while_bouncing_or_opening() {
-            self.start_recording(asked);
+            self.start_armed_pass(asked);
         }
+    }
+
+    /// Start the pass that Record Ready armed, with the choice over edit-locked clips of the
+    /// Record that armed it, if it came with one.
+    pub(super) fn start_armed_pass(&mut self, asked: Option<Range>) {
+        let over = self.record_ready_over.unwrap_or(self.engine.over_edit_locked);
+        self.start_record_pass(over, asked);
     }
 
     /// Leave Record Ready without recording: nothing is recorded and no undo step is made. Its
@@ -784,6 +791,7 @@ impl SoundApp {
     #[track_caller]
     pub(crate) fn leave_record_ready(&mut self) {
         self.record_ready_asked = None;
+        self.record_ready_over = None;
         if !std::mem::take(&mut self.engine.transport.record_ready) {
             return;
         }
@@ -3495,6 +3503,8 @@ impl SoundApp {
                 self.enter_record_ready();
                 if self.record_ready() {
                     self.record_ready_asked = asked.map(|a| (a, soundcraft_engine::playback_range(self.engine.session())));
+                    // A Record's own choice over edit-locked clips waits with it for the pass.
+                    self.record_ready_over = (r != TransportRequest::RecordReady).then_some(over);
                 }
             }
         } else if self.engine.transport.recording {

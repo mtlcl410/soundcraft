@@ -554,3 +554,52 @@ fn a_note_while_a_bounce_renders_records_nothing_and_the_wait_goes_on() {
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
 }
+
+/// After a Pause with nothing selected, a pass that a note starts records from the paused
+/// playhead, as Record from stop does then. The wait leaves the playhead there.
+#[test]
+fn a_note_after_a_pause_starts_the_pass_at_the_paused_playhead() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    let paused_at = 2 * RATE;
+    let app = h.state_mut();
+    let sel = soundcraft_engine::playback_range(app.engine.session());
+    assert!(sel.is_empty(), "nothing selected");
+    app.engine.transport.paused = true;
+    app.engine.transport.paused_selection = Some(sel);
+    app.engine.transport.position = paused_at;
+    assert!(h.state().engine.is_paused());
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    assert_eq!(h.state_mut().run("transport.status", json!({})).unwrap()["position"], paused_at, "the wait leaves the paused playhead");
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
+    let at = h.state().engine.transport.position;
+    assert!((paused_at..paused_at + RATE).contains(&at), "the pass starts at the paused playhead, not at {at}");
+}
+
+/// A Record's own choice over edit-locked clips waits with it for the note, and the pass that
+/// the note starts has it: also a Record queued behind the Stop of a running pass, which keeps
+/// its own choice until it ends.
+#[test]
+fn a_records_choice_over_locked_clips_waits_with_it_for_the_note() {
+    use soundcraft_engine::io::OverEditLocked;
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    assert_eq!(h.state().engine.over_edit_locked, OverEditLocked::Keep);
+    h.state_mut().run("transport.record", json!({"over_edit_locked": "place"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
+    assert_eq!(h.state().engine.over_edit_locked, OverEditLocked::Place, "the pass has the Record's choice");
+    // Stop and a Record with another choice, in one frame: the Record waits for the next note.
+    h.state_mut().run("transport.stop", json!({})).unwrap();
+    h.state_mut().run("transport.record", json!({"over_edit_locked": "ask"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    play(&mut h, "Keys", &[0x90, 62, 100]);
+    assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
+    assert_eq!(h.state().engine.over_edit_locked, OverEditLocked::Ask, "the next pass has its Record's choice");
+}

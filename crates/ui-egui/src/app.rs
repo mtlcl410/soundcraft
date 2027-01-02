@@ -288,6 +288,7 @@ impl SoundApp {
             note_wait: false,
             note_start: None,
             record_ready_asked: None,
+            record_ready_over: None,
             note_lead: None,
             loop_lead: 0,
             quit_requested: false,

@@ -133,8 +133,14 @@ impl SoundApp {
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
-        // made without locating leaves the transport's own position elsewhere until then.
-        self.engine.transport.position = self.record_ready_start().unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session())).start;
+        // made without locating leaves the transport's own position elsewhere until then. After a
+        // Pause with no range selected the pass starts at the paused playhead (`pass_from_stop`),
+        // which stays.
+        let asked = self.record_ready_start();
+        let sel = asked.unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session()));
+        if asked.is_some() || !self.engine.is_paused() || !sel.is_empty() {
+            self.engine.transport.position = sel.start;
+        }
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
         // arm the transport again while the wait goes on.
         if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
@@ -202,7 +208,7 @@ impl SoundApp {
             return;
         }
         self.note_start = Some(at);
-        self.start_recording(None);
+        self.start_armed_pass(None);
         self.note_start = None;
         // The audio engine holds what came since `at` by the start of the pass from here on.
         feed.stop_waiting();
