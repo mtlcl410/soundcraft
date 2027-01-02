@@ -13,6 +13,7 @@
 //!
 //! Audio is planar `f32`: `io[channel][frame]`.
 
+mod analog_shape;
 pub mod biquad;
 pub mod follow;
 pub mod load_turn;
@@ -34,7 +35,7 @@ pub use midi_moved::MidiMoved;
 pub use offline::FadeShape;
 pub use osc::Waveform;
 pub use plugins::cleanq::{cleanq_band_response, cleanq_response};
-pub use plugins::dynamics::{compressed_level_db, de_essed_db, gated_level_db};
+pub use plugins::dynamics::{CLIP_COMP_INFO, Compressor, compressed_level_db, de_essed_db, gated_level_db};
 pub use plugins::eq::{eq1_response, eq7_response};
 pub use plugins::modulation::{linked_side_pairs, linked_sides, mod_delay_times};
 pub use sysex::{SysExQueue, SysExSpan};
@@ -267,6 +268,13 @@ pub struct PluginInfo {
 }
 
 impl PluginInfo {
+    /// What `param` is set to in a new insert, and by the factory default. A session's insert that lacks a parameter has
+    /// its default instead, which can differ where a newer sound must not reach older songs.
+    pub fn start(&self, param: &ParamInfo) -> f32 {
+        let own = if self.id == plugins::eq::EQ1_INFO.id { plugins::eq::EQ1_START } else { &[] };
+        own.iter().find(|(id, _)| *id == param.id).map_or(param.default, |(_, v)| *v)
+    }
+
     /// Looks up a parameter description by id.
     pub fn param(&self, id: &str) -> Option<&'static ParamInfo> {
         self.params.iter().find(|p| p.id == id)
@@ -400,6 +408,14 @@ pub trait Plugin: Send {
     }
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Lets a hosted plugin apply and report parameter changes it asked for (CLAP
+    /// `host.params.request_flush`: typically an edit in its own editor) when it is not being
+    /// processed: the transport is stopped, or the plugin is bypassed or inactive. The host does
+    /// not call it after `process` in the same audio callback. Audio thread only, at most once per
+    /// audio callback; must not allocate, block or produce audio. A hosted plugin that did not ask
+    /// for anything is not called. The default does nothing (built-ins have no editor edits to
+    /// flush).
+    fn flush(&mut self) {}
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0
@@ -431,6 +447,10 @@ pub trait Plugin: Send {
     /// Gain reduction in dB for metering (a non-negative amount); 0 for non-dynamics plugins.
     fn gain_reduction_db(&self) -> f32 {
         0.0
+    }
+    /// The least of it within the last block: a gate that opened for less than a block says so only here.
+    fn least_gain_reduction_db(&self) -> f32 {
+        self.gain_reduction_db()
     }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
@@ -464,7 +484,7 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
-    /// Effects that play an impulse response (the IR Reverb): the recorded response to
+    /// Effects that play an impulse response (the Convolution Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for
     /// steady-state audio processing. The response is copied: the caller's stays its own.

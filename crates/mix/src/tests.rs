@@ -2095,7 +2095,7 @@ fn a_moved_offset_ends_the_notes_before_the_controllers_live_input_let_go_of_com
         // The mod wheel moves in the second block, and the track stops listening in the third.
         s.tracks[0].mixer.input_monitor = pos < 2 * 512;
         if pos == 512 {
-            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
         }
         if pos == 3 * 512 {
             set_offset(s, -2048.0);
@@ -2233,7 +2233,7 @@ fn a_moved_offset_skips_note_killing_messages_when_live_controllers_are_restored
         let heard = heard_from(s, "clap:test.wire", 3 * 512, |pos, s, eng| {
             s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
             if pos == 512 {
-                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
             }
             eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
             if pos == 3 * 512 {
@@ -2258,7 +2258,7 @@ fn a_moved_offset_keeps_the_bank_of_a_program_change_that_a_restore_sent() {
         let heard = heard_from(s, "clap:test.wire", 0, |pos, s, eng| {
             s.tracks[0].mixer.input_monitor = lose_port || pos < 2 * 512;
             if pos == 512 {
-                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90 });
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xB0, data1: 1, data2: 90, echo: false });
             }
             eng.midi_lost = if lose_port && pos == 3 * 512 { midi_port_bit(0) } else { 0 };
             if pos == 3 * 512 {
@@ -2300,7 +2300,7 @@ fn a_moved_offset_sends_only_the_live_controllers_the_clips_have_not_replaced() 
                 s.tracks[0].mixer.input_monitor = true;
                 if pos == at / 512 * 512 {
                     let [status, data1, data2] = live;
-                    eng.midi.push(LiveMidi { offset: (at % 512) as u32, port: 0, status, data1, data2 });
+                    eng.midi.push(LiveMidi { offset: (at % 512) as u32, port: 0, status, data1, data2, echo: false });
                 }
                 if pos == 3 * 512 {
                     set_offset(s, offset);
@@ -2326,8 +2326,8 @@ fn a_moved_offset_keeps_the_live_controller_put_back_on_top_when_another_source_
     let heard = heard_from(s, "clap:test.wire", 2 * 512, |pos, s, eng| {
         s.tracks[0].mixer.input_monitor = true;
         if pos == 0 {
-            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 90 });
-            eng.midi.push(LiveMidi { offset: 0, port: 1, status: 0xB0, data1: 1, data2: 50 });
+            eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 90, echo: false });
+            eng.midi.push(LiveMidi { offset: 0, port: 1, status: 0xB0, data1: 1, data2: 50, echo: false });
         }
         eng.midi_lost = if pos == 2 * 512 { midi_port_bit(1) } else { 0 };
         if pos == 3 * 512 {
@@ -2399,13 +2399,13 @@ fn a_live_release_before_the_clips_strike_the_pitch_ends_the_live_note() {
         let mut heard = heard_from(s, "clap:test.wire", block, |pos, s, eng| {
             s.tracks[0].mixer.input_monitor = change != "input" || pos < block;
             if pos == 0 {
-                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 90 });
+                eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 90, echo: false });
             }
             if pos == block && change == "offset" {
                 set_offset(s, 800.0);
             }
             if pos == block && change != "input" {
-                eng.midi.push(LiveMidi { offset: 50, port: 0, status: 0x80, data1: 60, data2: 0 });
+                eng.midi.push(LiveMidi { offset: 50, port: 0, status: 0x80, data1: 60, data2: 0, echo: false });
             }
         });
         heard.sort_by_key(|(at, _)| *at);
@@ -2451,6 +2451,8 @@ fn render_block(eng: &mut MixEngine, s: &Session, pos: i64) -> f32 {
     out[0][500]
 }
 
+/// External instances are adopted into their slot, wrong-channel ones are retired, and removing an
+/// insert or leaving an instance unclaimed retires it instead of dropping it on the audio thread.
 #[test]
 fn external_instances_are_adopted_and_retired() {
     let (mut s, t) = session_with_dc(0.5, 48_000);
@@ -2498,6 +2500,169 @@ fn external_instances_are_adopted_and_retired() {
     render_block(&mut eng, &s, 21 * 512);
     assert_eq!(eng.take_retired().len(), 1);
     assert!(eng.drain_plugins().is_empty());
+}
+
+/// Call counts of a [`Flusher`] and whether it has an editor edit to flush.
+#[derive(Default)]
+struct FlushCounts {
+    flush: std::sync::atomic::AtomicUsize,
+    process: std::sync::atomic::AtomicUsize,
+    wants_flush: std::sync::atomic::AtomicBool,
+}
+
+impl FlushCounts {
+    /// Number of `flush` calls the plugin answered.
+    fn flushes(&self) -> usize {
+        self.flush.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Number of `process` calls.
+    fn processes(&self) -> usize {
+        self.process.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Gives the plugin an editor edit to flush (its next `flush` consumes it).
+    fn want(&self) {
+        self.wants_flush.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A hosted plugin that behaves like a CLAP one: it only counts a flush when it asked for one.
+struct Flusher {
+    inner: Box<dyn Plugin>,
+    counts: Arc<FlushCounts>,
+    /// Puts out NaN, which takes the slot out as failed.
+    nan: bool,
+}
+
+impl Plugin for Flusher {
+    /// Delegates to the wrapped plugin.
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    /// Delegates to the wrapped plugin.
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    /// Delegates to the wrapped plugin.
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    /// Delegates to the wrapped plugin.
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    /// Delegates to the wrapped plugin.
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    /// Counts the call and processes through the wrapped plugin; with `nan` the output is then
+    /// overwritten with NaN.
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.counts.process.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.process(io, frames);
+        if self.nan {
+            io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = f32::NAN));
+        }
+    }
+    /// Counts a flush only if an edit was wanted, and consumes the want.
+    fn flush(&mut self) {
+        if self.counts.wants_flush.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.counts.flush.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A [`Flusher`] around a `gain` plugin for `slot` of `track`, with its counters.
+fn flusher(track: TrackId, slot: usize, ch: usize) -> (PreparedInstance, Arc<FlushCounts>) {
+    flusher_with(track, slot, ch, false)
+}
+
+/// Like [`flusher`], with `nan` choosing whether the plugin puts out NaN (and so fails its slot).
+fn flusher_with(track: TrackId, slot: usize, ch: usize, nan: bool) -> (PreparedInstance, Arc<FlushCounts>) {
+    let counts = Arc::new(FlushCounts::default());
+    let mut inner = soundcraft_dsp::create("gain").unwrap();
+    inner.prepare(48_000.0, 512, ch);
+    let plugin = Box::new(Flusher { inner, counts: Arc::clone(&counts), nan });
+    (PreparedInstance { track, slot, id: "clap:test.flush".into(), ch, plugin, values: None }, counts)
+}
+
+/// `flush_requested` reaches exactly the plugins that asked (instrument, track, master and aux
+/// inserts), answers each request once, and never processes.
+#[test]
+fn flush_requested_reaches_the_plugins_that_asked_without_processing() {
+    // An instrument, a track insert, a master insert and an aux insert, with the transport
+    // stopped and the input monitored (`monitor_only`: the render skips an instrument strip that
+    // plays no live MIDI).
+    let mut s = synth_session(-6.0);
+    let synth = s.tracks[0].id;
+    s.track_mut(synth).unwrap().instrument = Some(Insert::new("clap:test.flush"));
+    let audio = add_dc_track(&mut s, 0.5, 48_000);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    let mut counts = Vec::new();
+    for (track, slot, ch) in [(synth, INSTRUMENT_SLOT, 2), (audio, 0, 1), (master, 0, 2), (aux, 0, 2)] {
+        let (inst, c) = flusher(track, slot, ch);
+        eng.adopt(vec![inst]);
+        counts.push(c);
+    }
+    // One block places the instances (and processes the inserts, which is not what we count).
+    render_block(&mut eng, &s, 0);
+    let processed: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    eng.flush_requested();
+    assert!(counts.iter().all(|c| c.flushes() == 0), "nobody asked");
+    for (i, who) in counts.iter().enumerate() {
+        who.want();
+        eng.flush_requested();
+        for (j, c) in counts.iter().enumerate() {
+            assert_eq!(c.flushes(), usize::from(j <= i), "flush {j} after the request of {i}");
+        }
+        eng.flush_requested();
+        assert_eq!(who.flushes(), 1, "a request is answered once");
+    }
+    let after: Vec<usize> = counts.iter().map(|c| c.processes()).collect();
+    assert_eq!(after, processed, "flushing never processes");
+}
+
+/// A plugin that was just processed is not flushed: `process` answers its request, and a request
+/// raised after it waits for the next call.
+#[test]
+fn a_processed_slot_is_left_alone_until_the_next_flush_call() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher(a, 0, 1);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "processed since the last call");
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "not processed since");
+}
+
+/// A slot that failed is skipped by `flush_requested` until `reset` brings it back.
+#[test]
+fn a_failed_slot_is_not_flushed() {
+    let (mut s, a) = session_with_dc(0.5, 48_000);
+    s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.flush"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let (inst, counts) = flusher_with(a, 0, 1, true);
+    eng.adopt(vec![inst]);
+    render_block(&mut eng, &s, 0);
+    assert_eq!(eng.meters[&a].plugin_failures.count, 1, "the slot failed");
+    counts.want();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 0, "a failed slot is left alone");
+    eng.reset();
+    eng.flush_requested();
+    assert_eq!(counts.flushes(), 1, "after the reset it answers again");
 }
 
 /// Counts the impulse responses its plugin is handed.
@@ -6810,6 +6975,23 @@ fn render_clips_full_span(s: &Session, track: TrackId, range: Range) -> Vec<Vec<
     out
 }
 
+/// A clip stores only the settings that were changed. The others are still what they were when songs were first made with
+/// them, whatever a new Compressor insert starts with.
+#[test]
+fn a_clips_compressor_keeps_the_settings_the_song_does_not_store() {
+    let render = |stored: &[(&str, f64)]| {
+        let (mut s, t) = session_with_dc(0.5, 24_000);
+        let clip = s.track(t).unwrap().clips()[0].id;
+        for (k, v) in stored {
+            s.edit.values.insert(format!("clip_fx.{}.{k}", clip.0), *v);
+        }
+        render_range(&s, Range::new(0, 24_000), 512)
+    };
+    let all = [("comp.attack", 40.0), ("comp.threshold", -20.0), ("comp.ratio", 4.0), ("comp.release", 100.0), ("comp.knee", 6.0)];
+    assert!(render(&all[..1]) == render(&all), "a setting the clip lacks is not what it was");
+    assert!(render(&all[..1]) != render(&[]), "the compressor is heard");
+}
+
 #[test]
 fn consolidate_clip_effects_cover_the_clip_and_its_tail() {
     let fx_sets: [&[(&str, f64)]; 3] =
@@ -7533,7 +7715,7 @@ fn live_peak(eng: &mut MixEngine, s: &Session, events: &[(u8, u8, u8)], blocks: 
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.monitor_only = true;
     eng.midi.clear();
-    eng.midi.extend(events.iter().map(|&(status, data1, data2)| LiveMidi { offset: 0, port: 0, status, data1, data2 }));
+    eng.midi.extend(events.iter().map(|&(status, data1, data2)| LiveMidi { offset: 0, port: 0, status, data1, data2, echo: false }));
     for _ in 0..blocks {
         eng.render(s, 0, 512, &mut out);
         eng.midi.clear();
@@ -7580,7 +7762,7 @@ fn audition_peak(eng: &mut MixEngine, s: &Session, auditions: &[Audition], block
 fn an_audition_sounds_on_a_track_that_is_neither_armed_nor_monitored() {
     let s = synth_session(-6.0);
     let t = s.tracks[0].id;
-    assert!(!midi_thru(&s.tracks[0]), "the track does not take live input");
+    assert!(!midi_thru(&s, &s.tracks[0]), "the track does not take live input");
     let on = |note| Audition { track: t, event: AuditionEvent::On { note, velocity: 100 } };
     let off = |note| Audition { track: t, event: AuditionEvent::Off { note } };
     let mut eng = MixEngine::new(48_000.0, 512);
@@ -7604,7 +7786,7 @@ fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset(
         s.track_mut(t).unwrap().mixer.record_arm = armed;
         // A ten-second release: still well heard when the three-second tail is over.
         s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("amp_release".into(), 10_000.0);
-        assert_eq!(midi_thru(&s.tracks[0]), armed);
+        assert_eq!(midi_thru(&s, &s.tracks[0]), armed);
         let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
         let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
         let mut eng = MixEngine::new(48_000.0, 512);
@@ -7926,7 +8108,7 @@ fn an_audition_started_in_the_block_of_a_device_release_outlasts_it() {
     eng.audition.clear();
     eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } });
     eng.midi.clear();
-    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0 });
+    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0, echo: false });
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.render(&s, 0, 512, &mut out);
     eng.audition.clear();
@@ -7977,6 +8159,20 @@ fn a_reverb_on_an_output_path_rings_out_after_an_audition() {
 }
 
 #[test]
+fn options_midi_thru_off_silences_live_input_and_releases_held_keys() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(live_peak(&mut eng, &s, &[(0x90, 60, 100)], 8) > 0.01, "a held key sounds with MIDI Thru on (the default)");
+    s.edit.set_flag(crate::NO_MIDI_THRU, true);
+    assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4, "switching MIDI Thru off releases it");
+    assert_eq!(live_peak(&mut eng, &s, &[(0x90, 62, 100)], 8), 0.0, "and the keyboard is not heard");
+    s.edit.set_flag(crate::NO_MIDI_THRU, false);
+    assert!(live_peak(&mut eng, &s, &[(0x90, 64, 100)], 8) > 0.01);
+}
+
+#[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;
@@ -8011,7 +8207,7 @@ fn live_midi_sounds_on_top_of_the_clips_during_playback() {
         }
         all
     };
-    let (dry, played) = (render(&[]), render(&[LiveMidi { offset: 100, port: 0, status: 0x90, data1: 72, data2: 110 }]));
+    let (dry, played) = (render(&[]), render(&[LiveMidi { offset: 100, port: 0, status: 0x90, data1: 72, data2: 110, echo: false }]));
     // The clip's note ends at 24 000 samples; block 60 starts at 30 720.
     assert_eq!(dry[..30_720 + 100], played[..30_720 + 100], "nothing changes before the key goes down");
     assert!(peak(&played[31_000..]) > peak(&dry[31_000..]) + 0.01);
@@ -8051,7 +8247,7 @@ fn ears_session() -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<(usi
 #[test]
 fn live_controllers_bend_aftertouch_and_program_reach_the_instrument_at_their_offsets() {
     let (mut s, t, mut eng, heard) = ears_session();
-    let ev = |offset, status, data1, data2| LiveMidi { offset, port: 0, status, data1, data2 };
+    let ev = |offset, status, data1, data2| LiveMidi { offset, port: 0, status, data1, data2, echo: false };
     eng.midi.extend([
         ev(10, 0xB3, 1, 90),       // mod wheel on channel 4: the channel is dropped
         ev(200, 0xE0, 0x7F, 0x7F), // pitch bend, full up
@@ -8092,7 +8288,7 @@ fn live_block(eng: &mut MixEngine, s: &Session, pos: i64, events: &[(u32, u8, u8
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.monitor_only = false;
     eng.midi.clear();
-    eng.midi.extend(events.iter().map(|&(offset, status, data1, data2)| LiveMidi { offset, port: 0, status, data1, data2 }));
+    eng.midi.extend(events.iter().map(|&(offset, status, data1, data2)| LiveMidi { offset, port: 0, status, data1, data2, echo: false }));
     eng.render(s, pos, 512, &mut out);
     eng.midi.clear();
     out.swap_remove(0)
@@ -8239,7 +8435,7 @@ fn clip_notes_end_when_playback_runs_out_while_the_track_is_still_monitored() {
     live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
     let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(held > 0.01, "{held}");
-    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0, echo: false }]);
     let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(released < 1e-4, "{released}");
 }
@@ -8272,7 +8468,7 @@ fn the_clips_sustain_pedal_goes_up_when_playback_runs_out_under_monitoring() {
     live_levels(&mut eng, &s, 0, 10, 5, &[(0, 0x90, 60, 100)]);
     let held = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(held > 0.01, "{held}");
-    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 }]);
+    stopped(&mut eng, &mut out, &[LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0, echo: false }]);
     let released = (0..200).map(|_| stopped(&mut eng, &mut out, &[])).last().unwrap();
     assert!(released < 1e-4, "{released}");
 }
@@ -8280,7 +8476,7 @@ fn the_clips_sustain_pedal_goes_up_when_playback_runs_out_under_monitoring() {
 #[test]
 fn a_lost_ports_controllers_are_reset_and_the_other_ports_kept() {
     let (s, _, mut eng, heard) = ears_session();
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // Port 0 bends the pitch; port 1 sets the volume.
     eng.midi.extend([ev(0, 0xE0, 0, 0x7F), ev(1, 0xB0, 7, 100)]);
     render_block(&mut eng, &s, 0);
@@ -8310,7 +8506,7 @@ fn a_clip_controller_at_the_start_of_the_block_a_port_is_lost_in_keeps_its_new_v
     let cid = s.new_clip_id();
     s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "c", 0, 24_000, seq));
     // A device bends the pitch in the block before the one that starts at sample 600.
-    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F });
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0xE0, data1: 0, data2: 0x7F, echo: false });
     render_block(&mut eng, &s, 88);
     eng.midi.clear();
     heard.lock().unwrap().clear();
@@ -8343,7 +8539,7 @@ fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_s
         eng.midi_lost = 0;
         peak(&out[0])
     };
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // Stopped, two devices play: one bends the pitch and is then unplugged. The controllers are
     // set again from the clips, whose pedal is down at this position and will never come up.
     stopped(&mut eng, 0, &[ev(0, 0xE0, 0, 0x7F)]);
@@ -8360,7 +8556,7 @@ fn the_clips_sustain_pedal_is_not_put_down_again_when_a_device_goes_away_while_s
 #[test]
 fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     let lost = |eng: &mut MixEngine, s: &Session, pos: i64, bits: u64| {
         eng.midi.clear();
         eng.midi_lost = bits;
@@ -8414,7 +8610,7 @@ fn a_volume_or_pan_left_by_a_device_that_went_away_goes_back_to_the_midi_default
 
 #[test]
 fn a_volume_the_full_controller_table_forgot_is_reset_only_when_its_own_device_goes() {
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     let (s, _, mut eng, heard) = ears_session();
     // Keys (port 0) sets the volume. A third device then sets so many controllers that the
     // table forgets that value, and Pad (port 1) bends the pitch.
@@ -8449,7 +8645,7 @@ fn a_volume_the_full_controller_table_forgot_is_reset_only_when_its_own_device_g
 #[test]
 fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_goes_away() {
     use soundcraft_midi::{CtrlEvent, CtrlKind, Sequence};
-    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2 };
+    let ev = |port, status, data1, data2| LiveMidi { offset: 0, port, status, data1, data2, echo: false };
     // The clip sets the volume at tick 960; the track's MIDI delay of -960 ticks plays it at 0.
     let (mut s, t, mut eng, heard) = ears_session();
     let mut seq = Sequence::default();
@@ -10874,6 +11070,35 @@ fn each_insert_shows_its_own_gain_reduction() {
         let (strip, each) = shown(&s);
         assert!(each[1] == 0.0 && each[3] > 1.0, "the first is bypassed: {each:?}");
         assert_eq!(strip, each[3]);
+    }
+}
+
+/// A gate that opens and shuts again within one block says both, also where automation has it play the block in steps.
+#[test]
+fn a_gate_that_opens_within_one_block_says_so() {
+    for automated in [false, true] {
+        let (mut s, t) = session_with_dc(0.5, 480);
+        let track = s.track_mut(t).unwrap();
+        track.playlist_mut().unwrap().clips[0].start = 33_500;
+        let mut gate = Insert::new("expander_gate");
+        gate.params.extend([("hold".to_owned(), 0.0), ("release".to_owned(), 20.0)]);
+        track.mixer.inserts[0] = Some(gate);
+        if automated {
+            let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Plugin { slot: 0, param: "threshold".into() });
+            lane.points = [(0, -40.0), (96_000, -30.0)].map(|(at, value)| soundcraft_model::AutomationPoint { at, value }).to_vec();
+            track.automation.push(lane);
+        }
+        let mut eng = MixEngine::new(48_000.0, 4096);
+        let mut out = vec![vec![0.0f32; 4096]; 2];
+        // The sound lies in the middle of the ninth block.
+        let said: Vec<_> = (0..9)
+            .map(|block| {
+                eng.render(&s, block * 4096, 4096, &mut out);
+                (eng.meters[&t].insert_gain_reduction_db[0], eng.meters[&t].insert_least_reduction_db.unwrap()[0])
+            })
+            .collect();
+        assert!(said[7].0 > 60.0 && said[7].1 > 60.0, "automated {automated}, shut: {:?}", said[7]);
+        assert!(said[8].0 > 60.0 && said[8].1 < 1.0, "automated {automated}, opened: {:?}", said[8]);
     }
 }
 

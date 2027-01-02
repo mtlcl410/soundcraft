@@ -1967,8 +1967,8 @@ fn a_midi_take_over_an_edit_locked_clip_replaces_its_notes_and_keeps_the_lock() 
     use soundcraft_time::Range;
     let note = |at, len| {
         [
-            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
-            MidiTakeEvent { at: at + len, device: 0, status: 0x80, data1: 60, data2: 0 },
+            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100, echo: false },
+            MidiTakeEvent { at: at + len, device: 0, status: 0x80, data1: 60, data2: 0, echo: false },
         ]
     };
     for over in [None, Some("place"), Some("ask")] {
@@ -2018,8 +2018,8 @@ fn midi_clip(range: soundcraft_time::Range) -> (Engine, TrackId, ClipId) {
     let t = TrackId(e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
     run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
     let note = [
-        MidiTakeEvent { at: range.start, device: 0, status: 0x90, data1: 48, data2: 100 },
-        MidiTakeEvent { at: range.start + 2_400, device: 0, status: 0x80, data1: 48, data2: 0 },
+        MidiTakeEvent { at: range.start, device: 0, status: 0x90, data1: 48, data2: 100, echo: false },
+        MidiTakeEvent { at: range.start + 2_400, device: 0, status: 0x80, data1: 48, data2: 0, echo: false },
     ];
     add_midi_recording(&mut e, range, &note, &[], false);
     let id = e.session().track(t).unwrap().clips()[0].id;
@@ -2054,8 +2054,8 @@ fn a_midi_note_held_across_an_edit_locked_clips_edge_keeps_sounding() {
     use soundcraft_time::Range;
     let note = |at, end| {
         [
-            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
-            MidiTakeEvent { at: end, device: 0, status: 0x80, data1: 60, data2: 0 },
+            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100, echo: false },
+            MidiTakeEvent { at: end, device: 0, status: 0x80, data1: 60, data2: 0, echo: false },
         ]
     };
     // (the take, its note, what the track holds after it): across the clip's end, then across its start.
@@ -2092,8 +2092,8 @@ fn a_midi_take_into_an_edit_locked_clip_also_clears_a_clip_laid_over_it() {
             .flat_map(|k| {
                 let at = 24_000 + 12_000 * k;
                 [
-                    MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
-                    MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+                    MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100, echo: false },
+                    MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0, echo: false },
                 ]
             })
             .collect();
@@ -2113,8 +2113,8 @@ fn a_midi_take_into_an_edit_locked_clip_also_clears_a_clip_laid_over_it() {
         run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
         // A take from 0.75 to 1.25 s with a note of pitch 61.
         let take = [
-            MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 61, data2: 100 },
-            MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 61, data2: 0 },
+            MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 61, data2: 100, echo: false },
+            MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 61, data2: 0, echo: false },
         ];
         add_midi_recording(&mut e, Range::new(36_000, 60_000), &take, &[], false);
         let case = format!("{lock:?}");
@@ -2140,8 +2140,8 @@ fn a_midi_take_is_recorded_into_a_clip_with_both_locks() {
     run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
     run(&mut e, "clip.time_lock", json!({"clips": [id.0]}));
     let take = [
-        MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 60, data2: 100 },
-        MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+        MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 60, data2: 100, echo: false },
+        MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 60, data2: 0, echo: false },
     ];
     add_midi_recording(&mut e, Range::new(36_000, 60_000), &take, &[], false);
     let clips = e.session().track(t).unwrap().clips().to_vec();
@@ -2779,8 +2779,8 @@ fn a_midi_take_over_a_muted_edit_locked_clip_leaves_it_whole() {
         let muted = e.session().find_clip(id).unwrap().1.clone();
         assert!(muted.muted);
         let note = [
-            MidiTakeEvent { at: 76_800, device: 0, status: 0x90, data1: 60, data2: 100 },
-            MidiTakeEvent { at: 79_200, device: 0, status: 0x80, data1: 60, data2: 0 },
+            MidiTakeEvent { at: 76_800, device: 0, status: 0x90, data1: 60, data2: 100, echo: false },
+            MidiTakeEvent { at: 79_200, device: 0, status: 0x80, data1: 60, data2: 0, echo: false },
         ];
         let take = add_midi_recording(&mut e, range, &note, &[], false);
         assert_eq!(take.clips.len(), 1, "{range:?}");
@@ -3351,8 +3351,9 @@ fn restore_performance_keeps_a_take_recorded_into_an_edit_locked_clip() {
     let mut e = Engine::default();
     let t = TrackId(e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
     e.execute("mix.record_arm", &json!({"tracks": [t.0], "value": true})).unwrap();
-    let note =
-        |at, pitch| [(at, 0x90, 100), (at + 2_400, 0x80, 0)].map(|(at, status, data2)| MidiTakeEvent { at, device: 0, status, data1: pitch, data2 });
+    let note = |at, pitch| {
+        [(at, 0x90, 100), (at + 2_400, 0x80, 0)].map(|(at, status, data2)| MidiTakeEvent { at, device: 0, status, data1: pitch, data2, echo: false })
+    };
     add_midi_recording(&mut e, Range::new(0, 96_000), &note(12_000, 48), &[], false);
     let host = e.session().track(t).unwrap().clips()[0].id.0;
     e.execute("event.flatten_performance", &json!({"clips": [host]})).unwrap();
@@ -3631,7 +3632,7 @@ fn a_midi_take_ends_a_note_held_in_a_time_locked_clip() {
         run(&mut e, "event.flatten_performance", json!({"clips": [clip]}));
         let c = e.session_mut().find_clip_mut(ClipId(clip)).unwrap();
         (c.time_locked, c.edit_locked) = (time, edit);
-        let note = |at, status, data2| MidiTakeEvent { at, device: 0, status, data1: 72, data2 };
+        let note = |at, status, data2| MidiTakeEvent { at, device: 0, status, data1: 72, data2, echo: false };
         add_midi_recording(&mut e, Range::new(48_000, 96_000), &[note(50_000, 0x90, 100), note(60_000, 0x80, 0)], &["Keys".into()], false);
         let held = |e: &Engine| {
             let s = e.session();
