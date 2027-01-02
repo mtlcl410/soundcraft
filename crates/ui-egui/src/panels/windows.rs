@@ -978,6 +978,7 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.record_offset = app.ui.record_offset;
     st.sends_default = app.ui.sends_default;
     st.link_record_play_faders = app.ui.link_record_play_faders;
+    st.f11_wait_for_note = app.ui.f11_wait_for_note;
     st.src_quality = app.ui.src_quality.clone();
     // The audio device choice is a per-machine preference, and the device open now stays open.
     st.audio = app.ui.audio.clone();

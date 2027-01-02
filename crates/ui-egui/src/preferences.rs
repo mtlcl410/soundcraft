@@ -2187,6 +2187,23 @@ mod tests {
         }
     }
 
+    /// Use F11 for Wait for Note is a preference: recalling a layout saved before it existed, or
+    /// saved with the other value, keeps the current one.
+    #[test]
+    fn configuration_recall_keeps_the_f11_wait_for_note_preference() {
+        for current in [true, false] {
+            let mut older = serde_json::to_value(crate::UiState::default()).unwrap();
+            older.as_object_mut().unwrap().remove("f11_wait_for_note").expect("the field is saved");
+            let saved = crate::UiState { f11_wait_for_note: !current, ..crate::UiState::default() };
+            for saved in [older, serde_json::to_value(saved).unwrap()] {
+                let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+                app.ui.f11_wait_for_note = current;
+                crate::windows::recall_configuration(&mut app, &saved).unwrap();
+                assert_eq!(app.ui.f11_wait_for_note, current);
+            }
+        }
+    }
+
     /// `ui.set` holds the record offset to the range Setup > Playback Engine allows: a punch
     /// waits a negative offset out, so an unbounded one would never finish.
     #[test]
