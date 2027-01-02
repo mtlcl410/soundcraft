@@ -684,6 +684,9 @@ pub struct Recorder {
     pub fell_back: bool,
     pub sample_rate: u32,
     pub channels: usize,
+    /// The names the device gives these channels, read when it opened (see
+    /// [`crate::input_layout`]).
+    pub channel_names: Vec<String>,
     /// How fast the timeline runs while the next take records (1.0 is normal speed).
     speed: f32,
     /// The buffer it was opened with (`None`: the device default), the range its driver reports
@@ -1063,7 +1066,7 @@ impl Recorder {
     /// that is there has no fallback. The error is the first device's.
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         let (candidates, is_default, expected) = crate::devices::candidates(audio, false);
-        let (i, device, ((stream, shared, monitor, config), buffer_range)) = crate::stream::first_open(
+        let (i, device, ((stream, shared, monitor, config), buffer_range, channel_names)) = crate::stream::first_open(
             candidates,
             |device| {
                 input_config(device, audio).inspect_err(|e| {
@@ -1071,8 +1074,11 @@ impl Recorder {
                 })
             },
             |device, cfg| {
+                // Read Core Audio names before starting capture, so the monitor ring does not
+                // build up a backlog while Core Audio reads each channel's name.
+                let names = crate::devices::channel_names(device, true, usize::from(cfg.channels()).max(1));
                 let opened = open_input(device, audio, cfg);
-                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()))).inspect_err(|e| {
+                opened.map(|opened| (opened, crate::devices::buffer_range(cfg.buffer_size()), names)).inspect_err(|e| {
                     log::warn!("cannot start audio input {}: {e}", crate::devices::device_name(device).unwrap_or_default());
                 })
             },
@@ -1110,6 +1116,7 @@ impl Recorder {
             fell_back,
             sample_rate: config.sample_rate,
             channels,
+            channel_names,
             writer: None,
             output: None,
             seen,
@@ -1137,6 +1144,7 @@ impl Recorder {
             fell_back: false,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             // The mix makes a bus on the timeline: half speed only slows what is heard down.
             speed: 1.0,
             output: None,
@@ -1214,6 +1222,7 @@ impl Recorder {
             cpal::SampleFormat::I16 => build_input::<i16>(device, config, &shared, &monitor),
             _ => build_input::<f32>(device, config, &shared, &monitor),
         };
+        let channel_names = crate::devices::channel_names(device, true, channels);
         let stream = start_capture(config, true, build, StreamTrait::play)?;
         crate::devices::keep_opened(device, false, false);
         let audio_system = crate::devices::system_of(device);
@@ -1235,6 +1244,7 @@ impl Recorder {
             fell_back: false,
             sample_rate: config.sample_rate,
             channels,
+            channel_names,
             writer: None,
             seen,
             silent_in_take: Vec::new(),
@@ -1506,6 +1516,7 @@ impl Recorder {
             buffer_running: None,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             writer: None,
             speed: 1.0,
             output: None,
@@ -1600,6 +1611,7 @@ impl Recorder {
             buffer_running: None,
             sample_rate,
             channels,
+            channel_names: Vec::new(),
             writer: None,
             output: None,
             silent_in_take: Vec::new(),
@@ -2469,6 +2481,7 @@ mod tests {
             fell_back: false,
             sample_rate: 48_000,
             channels: 1,
+            channel_names: Vec::new(),
             buffer: None,
             buffer_range: None,
             buffer_running: None,
