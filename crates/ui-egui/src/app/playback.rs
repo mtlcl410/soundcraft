@@ -1601,8 +1601,12 @@ impl SoundApp {
         let end = self.punch?.end.min(rendered);
         let take_rate = f64::from(self.recorder.as_ref()?.take_rate());
         let looped = self.take_plan.as_ref().filter(|p| p.pass.is_none()).and(self.play_loop);
-        let shift = self.placement_offset_logged(self.record_start, looped, self.take_record_offset(), false);
-        let session = end.saturating_sub(self.record_start).saturating_add(shift).max(0);
+        // Where the take is placed from: past the record start for a pass that a note started
+        // (`settle_note_lead`). The output clock measures from there, the device timing from
+        // whichever start it is given.
+        let start = self.take_plan.as_ref().map_or(self.record_start, |p| p.start);
+        let shift = self.placement_offset_logged(start, looped, self.take_record_offset(), false);
+        let session = end.saturating_sub(start).saturating_add(shift).max(0);
         let rate = self.engine.session().sample_rate.as_f64().max(1.0);
         Some((session as f64 * take_rate / rate).ceil() as u64)
     }
@@ -8743,6 +8747,40 @@ mod tests {
         app.engine.transport.position = 72_000;
         assert_eq!(app.punch_frames(), Some(24_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A punch that a note started (Wait for Note) has its take plan moved to where the playhead
+    /// started, past the record start, and the shared ASIO clock measures from there: the input
+    /// its tail waits for runs from the take's first sample as placed, not a lead more.
+    #[test]
+    fn a_punch_a_note_started_waits_for_no_more_input_on_the_output_clock() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let rate = app.engine.session().sample_rate.hz();
+        let mut recorder = Recorder::without_device(rate, 1);
+        recorder.share_output_clock_for_test();
+        // The first block played one 256-frame callback after the first captured one.
+        recorder.stamp_output_clock_for_test(10, 11, 256);
+        assert_eq!(recorder.placement_offset(), Some(256));
+        app.recorder = Some(recorder);
+        app.record_alignment_pending = true;
+        app.ui.record_offset = 0;
+        app.record_start = 48_000;
+        app.punch = Some(Range::new(48_000, 96_000));
+        app.engine.transport.position = 96_000;
+        for (lead, frames) in [(0, 48_256), (1_000, 47_256)] {
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 48_000 + lead,
+                pass: None,
+                punch: app.punch,
+                placement_offset: 0,
+                record_offset: 0,
+                rate,
+                takes: vec![],
+                new_playlists: false,
+                placed: Vec::new(),
+            });
+            assert_eq!(app.punch_frames(), Some(frames), "a lead of {lead}");
+        }
     }
 
     /// A take file of `frames` samples of silence, mono at 48 kHz, in a folder of its own.

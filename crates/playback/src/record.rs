@@ -1540,6 +1540,17 @@ impl Recorder {
         }
     }
 
+    /// Stamp the first captured and the first played block, in callbacks `input` and `output` of
+    /// `frames` frames with no latency, as the streams of a [`Self::share_output_clock_for_test`]
+    /// recorder would. For tests of how takes are placed by it.
+    #[doc(hidden)]
+    pub fn stamp_output_clock_for_test(&self, input: u64, output: u64, frames: usize) {
+        if let Some(clock) = &self.shared.clock {
+            self.shared.first_block.write(input, std::time::Duration::ZERO, frames);
+            clock.first_play.write(output, std::time::Duration::ZERO, frames);
+        }
+    }
+
     /// Frames captured since the take was armed, counted only on a shared ASIO clock.
     pub fn captured_frames(&self) -> u64 {
         self.shared.frames_captured.frames()
