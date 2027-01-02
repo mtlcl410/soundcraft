@@ -2755,6 +2755,39 @@ mod audio_input_tests {
         assert!(!app.default_input_unchecked);
     }
 
+    /// A record checked the input opened first, then New Session keeps that input open, and another
+    /// microphone is chosen in the system settings: the first arm in the new document checks again
+    /// and opens the default of that moment, as on two devices, where the input closes with the
+    /// document and opens anew.
+    #[test]
+    fn the_first_arm_after_new_session_finds_the_default_input_moved() {
+        let arm = |app: &mut crate::SoundApp, on: bool| {
+            let s = app.engine.session_mut();
+            let id = match s.tracks.first() {
+                Some(t) => t.id,
+                None => s.add_track(TrackKind::Audio, ChannelFormat::Mono, None),
+            };
+            s.track_mut(id).unwrap().mixer.record_arm = on;
+        };
+        let mut app = app();
+        let mut r = Recorder::detached("Interface", 48_000, 2);
+        r.opened_first = true;
+        app.adopt_input(Some(r));
+        arm(&mut app, true);
+        app.recheck_default_input_with(|_, _| false);
+        assert!(app.recorder.is_some() && !app.default_input_unchecked, "checked for a track");
+        arm(&mut app, false);
+        app.engine.transport_requests.push(soundcraft_engine::TransportRequest::ResetSession);
+        app.handle_transport(0.0);
+        assert!(app.recorder.is_some(), "the input opened first stays open in the new document");
+        assert!(app.default_input_unchecked, "the first record in the new document checks it again");
+        assert!(!app.input_wanted_now(), "nothing asks until a track does");
+        arm(&mut app, true);
+        app.recheck_default_input_with(|_, _| true);
+        assert!(app.recorder.is_none(), "the first take of the new document would record the previous default input");
+        assert!(!app.default_input_unchecked);
+    }
+
     /// An input taken up from the player replaces the one the tuner opened: closing the tuner then
     /// leaves it open.
     #[test]
@@ -3517,6 +3550,27 @@ mod signal_tests {
             other.engine.transport.recording = recording;
             other.watch_signal();
             assert_eq!(other.ui.status.contains("delivers only silence"), said, "opened first: {first}, recording: {recording}");
+        }
+    }
+
+    /// The silence of an input opened first is held back, not the status line's other news: what
+    /// it said stays. Once a track is armed the silence is said, as it is at once for an input
+    /// opened for a track.
+    #[test]
+    fn silence_of_an_input_opened_with_the_output_is_said_once_a_track_is_armed() {
+        for first in [true, false] {
+            let mut app = app();
+            let mut r = zeros(48_000, 1.0);
+            r.opened_first = first;
+            app.recorder = Some(r);
+            app.ui.status = "Opened mix".into();
+            app.watch_signal();
+            assert_eq!(app.ui.status == "Opened mix", first, "opened first: {first}: {}", app.ui.status);
+            let s = app.engine.session_mut();
+            let id = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+            s.track_mut(id).unwrap().mixer.record_arm = true;
+            app.watch_signal();
+            assert!(app.ui.status.contains("delivers only silence"), "opened first: {first}: {}", app.ui.status);
         }
     }
 

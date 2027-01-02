@@ -1,8 +1,9 @@
 //! Capture and playback positions in the shared ASIO callback sequence.
 //!
-//! CPAL's ASIO backend dispatches the already-open output before the input added to the same
-//! driver. Both see the same hardware cycle. Counting it avoids rounding short buffers to the
-//! driver's millisecond callback timestamps; endpoint timestamps still supply its latencies.
+//! CPAL's ASIO backend calls the streams on one driver in the order they were added, each with the
+//! same hardware cycle: an input added after the output runs after it, and one opened first with
+//! the output (`Recorder::open_first`) before it. Counting the cycle avoids rounding short buffers
+//! to the driver's millisecond callback timestamps; endpoint timestamps still supply its latencies.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -69,6 +70,7 @@ pub(crate) fn placement_offset(input: Block, output: Block, rate: u32) -> Option
 mod tests {
     use super::{Block, OutputClock, cycle_of_input, placement_offset};
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn uses_the_signed_callback_difference_and_driver_latency() {
@@ -118,5 +120,50 @@ mod tests {
         }
         // Without the count moved on, it is one buffer off.
         assert_ne!(cycle_of_input(5, false), cycle_of_input(5, true));
+    }
+
+    /// One driver as cpal's ASIO host calls it: each cycle, the streams in the order they were
+    /// added. The take is armed before cycle `armed` and playback starts in cycle `play`; the
+    /// input stamps its first block, the output the first block it plays.
+    fn offset_of_a_take(input_runs_first: bool, armed: u64, play: u64) -> (u64, u64, Option<i64>) {
+        let clock = OutputClock::default();
+        let first_block = super::Stamp::default();
+        let (frames, input_latency, output_latency) = (256, Duration::from_micros(6_333), Duration::from_micros(15_167));
+        let input = |cycle_of_driver: u64| {
+            if cycle_of_driver >= armed && first_block.read().is_none() {
+                first_block.write(cycle_of_input(clock.cycle.load(Ordering::Relaxed), input_runs_first), input_latency, frames);
+            }
+        };
+        let output = |cycle_of_driver: u64| {
+            let cycle = clock.cycle.fetch_add(1, Ordering::Relaxed) + 1;
+            assert_eq!(cycle, cycle_of_driver, "the output counts each cycle");
+            if cycle_of_driver >= play && clock.first_play.read().is_none() {
+                clock.first_play.write(cycle, output_latency, frames);
+            }
+        };
+        for cycle_of_driver in 1..=play + 2 {
+            if input_runs_first {
+                input(cycle_of_driver);
+                output(cycle_of_driver);
+            } else {
+                output(cycle_of_driver);
+                input(cycle_of_driver);
+            }
+        }
+        let (input, output) = (first_block.read().unwrap(), clock.first_play.read().unwrap());
+        (input.cycle, output.cycle, placement_offset(input, output, 48_000))
+    }
+
+    /// A take armed some cycles before playback starts: the input opened first stamps the cycle
+    /// it was captured in, and the take lands where one from an input opened after the output does.
+    #[test]
+    fn an_input_called_before_the_output_stamps_the_cycle_it_is_called_for() {
+        for (armed, play) in [(5, 7), (5, 5), (1, 3), (40, 41)] {
+            let after = offset_of_a_take(false, armed, play);
+            let first = offset_of_a_take(true, armed, play);
+            assert_eq!(first, after, "armed in cycle {armed}, played from cycle {play}");
+            assert_eq!(first.0, armed, "the input's first block is of the cycle it was captured in");
+            assert_eq!(first.2, Some(((play - armed) * 256) as i64 + 1032), "cycles apart plus 6.333 + 15.167 ms at 48 kHz");
+        }
     }
 }
