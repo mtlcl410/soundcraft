@@ -90,6 +90,7 @@ impl SoundApp {
         self.engine.transport.waiting_for_note = waiting;
         let feed = self.midi_inputs.as_ref().map(|m| Arc::clone(m.feed()));
         if !waiting {
+            self.note_refused = false;
             if was {
                 if let Some(feed) = &feed {
                     feed.stop_waiting();
@@ -133,17 +134,19 @@ impl SoundApp {
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
-        // made without locating leaves the transport's own position elsewhere until then. After a
-        // Pause with no range selected the pass starts at the paused playhead (`pass_from_stop`),
-        // which stays.
-        let asked = self.record_ready_start();
-        let sel = asked.unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session()));
-        if asked.is_some() || !self.engine.is_paused() || !sel.is_empty() {
-            self.engine.transport.position = sel.start;
+        // made without locating leaves the transport's own position elsewhere until then. Not
+        // after a Pause: the paused playhead stays, as in Record Ready without Wait for Note, so a
+        // wait that is cancelled leaves Play to go on from it. The pass starts where
+        // `pass_from_stop` says (the paused playhead when no range is selected).
+        if !self.engine.is_paused() {
+            self.engine.transport.position =
+                self.record_ready_start().unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session())).start;
         }
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
-        // arm the transport again while the wait goes on.
-        if !was || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
+        // arm the transport again while the wait goes on. And once what refused a note is over.
+        let refused_over = self.note_refused && !crate::bounce::under_way(self) && !self.opening.busy();
+        if !was || refused_over || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
+            self.note_refused = false;
             self.ui.status = crate::localization::text(WAITING).into();
         }
         match feed.waited_event() {
@@ -202,8 +205,13 @@ impl SoundApp {
     /// The event that arrived at `at` starts the pass, as Play would. The pre-roll is skipped:
     /// the player's note is the start, so there is nothing to count in.
     fn start_on_note(&mut self, feed: Arc<MidiFeed>, at: i64) {
-        // As Play in Record Ready: refused, and the wait goes on with the next event.
-        if self.refuse_while_bouncing_or_opening() {
+        // As Play in Record Ready: refused, and the wait goes on with the next event. Said once;
+        // the wait's own message comes back when the bounce is over.
+        if crate::bounce::under_way(self) || self.opening.busy() {
+            if !self.note_refused {
+                self.refuse_while_bouncing_or_opening();
+                self.note_refused = true;
+            }
             feed.stop_waiting();
             return;
         }

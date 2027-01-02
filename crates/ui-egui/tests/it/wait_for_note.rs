@@ -548,9 +548,13 @@ fn a_note_while_a_bounce_renders_records_nothing_and_the_wait_goes_on() {
     play(&mut h, "Keys", &[0x90, 60, 100]);
     assert!(h.state().bounce.is_some(), "the bounce still renders");
     assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    let refused = h.state().ui.status.clone();
+    play(&mut h, "Keys", &[0x90, 61, 100]);
+    assert_eq!(h.state().ui.status, refused, "said once");
     h.state_mut().bounce = None;
     h.run_steps(3);
     assert_eq!(state(&mut h), (true, true, false), "the note during the bounce starts nothing later");
+    assert!(h.state().ui.status.starts_with("Wait for Note:"), "the wait says so again: {}", h.state().ui.status);
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
 }
@@ -602,4 +606,27 @@ fn a_records_choice_over_locked_clips_waits_with_it_for_the_note() {
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
     assert_eq!(h.state().engine.over_edit_locked, OverEditLocked::Ask, "the next pass has its Record's choice");
+}
+
+/// A wait cancelled after a Pause inside a selected range leaves the paused playhead: Play goes
+/// on from it, as after Record Ready without Wait for Note.
+#[test]
+fn a_cancelled_wait_after_a_pause_in_a_range_keeps_the_paused_playhead() {
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    h.state_mut().run("edit.select", json!({"start": RATE, "end": 4 * RATE})).unwrap();
+    let paused_at = 2 * RATE;
+    let app = h.state_mut();
+    let sel = soundcraft_engine::playback_range(app.engine.session());
+    assert!(!sel.is_empty());
+    app.engine.transport.paused = true;
+    app.engine.transport.paused_selection = Some(sel);
+    app.engine.transport.position = paused_at;
+    h.state_mut().run("transport.record", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    click(&mut h, "transport.stop");
+    assert_eq!(state(&mut h), (false, false, false), "{}", h.state().ui.status);
+    assert!(h.state().engine.is_paused());
+    assert_eq!(h.state().engine.transport.position, paused_at, "the paused playhead stays");
 }
