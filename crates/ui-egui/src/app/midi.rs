@@ -2228,6 +2228,63 @@ mod tests {
             assert_eq!(velocities(other), [(0, 480, 90), (3200, 160, 100), (3360, 480, 90)], "another track: the echo struck it again");
         }
 
+        /// "Keys" plays to SYN on channel 1, which sends everything back, and "Other" takes every
+        /// input too. The player holds a key on another keyboard over the loop end; meanwhile the
+        /// clips strike the same key (their Note-Off, then their Note-On, back as their echo), and
+        /// the release that ends it, sent when the player lets go, comes back as their echo too.
+        /// "Keys" leaves its own playback out and keeps the player's key. "Other" keeps what each
+        /// device played: the player's key, and the clips' note from where they struck it to where
+        /// the player let go, each held over the loop end.
+        #[test]
+        fn a_key_the_clips_strike_while_another_keyboard_holds_it_is_two_notes_on_another_track() {
+            for elsewhere in [false, true] {
+                let (mut app, keys, other) = app();
+                app.run("mix.record_arm", json!({"tracks": [other.0], "value": true})).unwrap();
+                app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["KB".into(), "SYN".into()]));
+                let kb = app.midi_inputs.as_ref().unwrap().feed().ports().assign("KB");
+                let syn = app.midi_inputs.as_ref().unwrap().feed().ports().assign("SYN");
+                app.run("track.midi_output", json!({"tracks": [keys.0], "output": "MIDI:1:SYN"})).unwrap();
+                app.retro.begin(0, Some(super::super::Range::new(0, 96_000)));
+                app.engine.transport.playing = true;
+                let player = |at, status, data2| RetroMidi { port: kb, ..ev(at, status, 60, data2) };
+                let echo = |at, status, data2| RetroMidi { port: syn, echo: true, ..ev(at, status, 60, data2) };
+                app.retro.keep(&[
+                    player(80_000, 0x90, 77),
+                    echo(84_000, 0x80, 0),
+                    echo(84_005, 0x90, 90),
+                    player(12_000, 0x80, 0),
+                    echo(12_025, 0x80, 0),
+                ]);
+                let end = if elsewhere {
+                    app.engine.transport_requests.push(soundcraft_engine::TransportRequest::PlayFrom(192_000));
+                    app.handle_transport(0.0);
+                    240_000
+                } else {
+                    24_000
+                };
+                app.engine.transport.position = end;
+                app.stop_play();
+                app.run("event.retrospective_record", json!({})).unwrap();
+                let notes = |t: TrackId| -> Vec<(i64, i64, u8)> {
+                    let s = app.engine.session();
+                    let mut notes: Vec<(i64, i64, u8)> = s
+                        .track(t)
+                        .unwrap()
+                        .clips()
+                        .iter()
+                        .flat_map(|c| match &c.content {
+                            ClipContent::Midi { sequence } => sequence.notes.iter().map(|n| (n.start, n.length, n.velocity)).collect(),
+                            _ => Vec::new(),
+                        })
+                        .collect();
+                    notes.sort_unstable();
+                    notes
+                };
+                assert_eq!(notes(keys), [(0, 480, 77), (3200, 640, 77)], "the echo's own track, elsewhere: {elsewhere}");
+                assert_eq!(notes(other), [(0, 480, 77), (0, 481, 90), (3200, 640, 77), (3360, 480, 90)], "another track, elsewhere: {elsewhere}");
+            }
+        }
+
         /// Read round the loop, with and without the marks of its rounds: the press again at the
         /// loop start of a key the player holds while the track's echo strikes it is the
         /// player's, with the player's velocity, and a key held for a whole round ends where the

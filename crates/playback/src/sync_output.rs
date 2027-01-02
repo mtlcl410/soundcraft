@@ -455,6 +455,14 @@ struct Port<C> {
     /// The channels where MIDI Thru has the sustain pedal down, bit `c` for channel `c`. Shared
     /// with the clips as a key is: the pedal goes up when the last of them lets go of it.
     thru_pedal: u16,
+    /// The keys of [`Self::thru_keys`] the clips struck again while MIDI Thru held them (bit `k`
+    /// of entry `c`). The device heard the clips' Note-Off and Note-On for such a key and sounds
+    /// the clips' note until Thru lets go of it: that Note-Off goes out as the clips' own, so that
+    /// on a port that is also an input its echo ends the clips' note there, as their echo.
+    clips_struck: [u128; 16],
+    /// The channels of [`Self::thru_pedal`] where the clips put the pedal down while Thru held it
+    /// down (bit `c`): Thru's pedal up there goes out as the clips' own, as for [`Self::clips_struck`].
+    clips_pedal: u16,
 }
 /// The channel and key of a Note-Off (or Note-On at velocity 0).
 fn note_off(bytes: &[u8]) -> Option<(u8, u8)> {
@@ -665,7 +673,15 @@ impl<C: SyncPort> Port<C> {
             if thru_holds(&self.thru_keys, self.thru_pedal, bytes) {
                 continue;
             }
-            for m in let_go_first(&self.thru_keys, bytes).iter().map(|off| &off[..]).chain([bytes]) {
+            let let_go = let_go_first(&self.thru_keys, bytes);
+            if let Some([status, key, _]) = let_go {
+                self.clips_struck[usize::from(status & 0x0f)] |= 1u128 << key;
+            } else if let Some((channel, true)) = pedal(bytes)
+                && self.thru_pedal & (1 << channel) != 0
+            {
+                self.clips_pedal |= 1 << channel;
+            }
+            for m in let_go.iter().map(|off| &off[..]).chain([bytes]) {
                 if let Some(f) = &self.echo {
                     // Before it leaves: its echo may be back before the send returns.
                     f.sent(name, m, SentBy::Clips);
@@ -699,6 +715,8 @@ fn set_route<C: SyncPort>(map: &mut BTreeMap<String, Port<C>>, index: usize, nam
         echo: None,
         thru_keys: [0; 16],
         thru_pedal: 0,
+        clips_struck: [0; 16],
+        clips_pedal: 0,
     });
     port.routes[index] = Some(route);
 }
@@ -734,8 +752,15 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
         return;
     }
     let mut let_go = None;
+    // Thru's own, unless it ends what the clips struck or put down while Thru held it.
+    let mut sender = SentBy::Thru;
     if let Some((channel, key)) = note_off(msg) {
         p.thru_keys[usize::from(channel)] &= !(1u128 << key);
+        let struck = &mut p.clips_struck[usize::from(channel)];
+        if *struck & (1u128 << key) != 0 {
+            *struck &= !(1u128 << key);
+            sender = SentBy::Clips;
+        }
         // The clips still sound this key here: their own Note-Off ends it.
         if p.routes.iter().flatten().any(|r| r.encoder.holds(channel, key)) {
             return;
@@ -748,11 +773,17 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
         let clips = p.routes.iter().flatten().any(|r| r.encoder.holds(channel, key));
         let_go = let_go_first(&p.thru_keys, msg).or_else(|| clips.then_some([0x80 | channel, key, 0]));
         p.thru_keys[usize::from(channel)] |= 1u128 << key;
+        // The Note-Off just above ends the clips' note: the key is Thru's again.
+        p.clips_struck[usize::from(channel)] &= !(1u128 << key);
     } else if let Some((channel, down)) = pedal(msg) {
         if down {
             p.thru_pedal |= 1 << channel;
         } else {
             p.thru_pedal &= !(1 << channel);
+            if p.clips_pedal & (1 << channel) != 0 {
+                p.clips_pedal &= !(1 << channel);
+                sender = SentBy::Clips;
+            }
             // The clips still hold the pedal here: their own pedal up lifts it.
             if p.routes.iter().flatten().any(|r| r.encoder.holds_pedal(channel)) {
                 return;
@@ -767,7 +798,7 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
     };
     // The Note-Off goes out as the clips' do: the player's own release of the other key may follow
     // with the same bytes, and still ends what Thru holds.
-    match let_go.map_or(Ok(Instant::now()), |off| send(&off, SentBy::Clips)).and_then(|_| send(msg, SentBy::Thru)) {
+    match let_go.map_or(Ok(Instant::now()), |off| send(&off, SentBy::Clips)).and_then(|_| send(msg, sender)) {
         Ok(_) => {
             if let Some(at) = arrived {
                 stats.record_thru(u64::try_from(feed.clock().saturating_sub(at)).unwrap_or(0));
@@ -883,6 +914,8 @@ impl LiveThru {
     fn reopened<C: SyncPort>(&mut self, name: &str, p: &mut Port<C>, stats: &Stats) {
         p.thru_keys = [0; 16];
         p.thru_pedal = 0;
+        p.clips_struck = [0; 16];
+        p.clips_pedal = 0;
         let channels = self.thru.reopened(name);
         for channel in (0..16u8).filter(|c| channels & (1 << c) != 0) {
             send_now(name, p, &[0xb0 | channel, 64, 0], stats);

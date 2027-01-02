@@ -82,6 +82,8 @@ fn active_port(offset: i64, compensate: bool) -> Port<FakePort> {
         echo: None,
         thru_keys: [0; 16],
         thru_pedal: 0,
+        clips_struck: [0; 16],
+        clips_pedal: 0,
     }
 }
 fn routes(ports: &[(&str, i64)], compensate: bool) -> Update {
@@ -1255,6 +1257,8 @@ fn a_reopened_port_whose_quieting_fails_is_quieted_at_the_next_open() {
         echo: None,
         thru_keys: [0; 16],
         thru_pedal: 0,
+        clips_struck: [0; 16],
+        clips_pedal: 0,
     };
     live.reopened("SYN", &mut port, &stats);
     assert!(port.link.is_none(), "the second send failed and closed the port");
@@ -1398,6 +1402,93 @@ fn a_key_the_clips_strike_while_thru_holds_it_has_a_note_off_per_note_on() {
     assert_eq!(sent, [vec![0x90, 60, 90], off.clone(), clip.clone(), off.clone(), clip, off]);
 }
 
+/// The same on a port that is also an input and sends everything back (a virtual port, a synth
+/// with soft thru), and the player lets go after the clips' note ended: the device sounded the
+/// clips' note from their Note-On to that release. The clips' echoes come back marked as such,
+/// the echo of the player's press is dropped, and the echo of the release that ends the clips'
+/// note comes back as theirs, so that a track that takes that input ends the note there.
+#[test]
+fn the_release_that_ends_a_key_the_clips_struck_while_thru_held_it_echoes_as_the_clips() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    let base = Instant::now();
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let note = soundcraft_midi::Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: 480, length: 240 };
+    let seq = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "SYN", channel: 0 }));
+    let view = View::default();
+    view.lock().unwrap().push(block(base, 0., 480_000., Duration::ZERO));
+    let feed = Arc::new(MidiFeed::default());
+    let syn = feed.ports().assign("SYN");
+    feed.attach_thru(std::thread::current());
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("SYN");
+    port.echo = Some(feed.clone());
+    let stats = Stats::default();
+    // The player's key (from another keyboard) through Thru; the clips strike it and let go.
+    send_thru_on("SYN", &mut port, &[0x90, 60, 77], &feed, &stats, None);
+    for ms in 0..700 {
+        port.poll("SYN", base + Duration::from_millis(ms), &s, &view, &stats, &mut Vec::new());
+    }
+    // The player lets go after the clips' note ended.
+    send_thru_on("SYN", &mut port, &[0x80, 60, 0], &feed, &stats, None);
+    let sent: Vec<_> = port.link.take().unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(sent, [vec![0x90, 60, 77], vec![0x80, 60, 0], vec![0x90, 60, 90], vec![0x80, 60, 0]]);
+    // It all comes back, in order.
+    let back: Vec<_> = sent
+        .iter()
+        .map(|m| {
+            feed.receive(syn, m);
+            std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.status, e.data2, e.echo)).collect::<Vec<_>>()
+        })
+        .collect();
+    let (press, off, strike, release) = (&back[0], &back[1], &back[2], &back[3]);
+    assert!(press.is_empty(), "the echo of Thru is dropped: {back:?}");
+    assert_eq!((off.as_slice(), strike.as_slice()), (&[(0x80, 0, true)][..], &[(0x90, 90, true)][..]), "the clips' echoes");
+    assert_eq!(release.as_slice(), [(0x80, 0, true)], "it ends the clips' note there, as their echo: {back:?}");
+}
+
+/// The same with the sustain pedal: the clips put it down while Thru holds it down, and the
+/// player's pedal up, which lifts it at last, comes back as the clips' echo.
+#[test]
+fn the_pedal_up_that_lifts_a_pedal_the_clips_put_down_while_thru_held_it_echoes_as_the_clips() {
+    use soundcraft_model::{ChannelFormat, Clip, MidiOutput, TrackKind};
+    let base = Instant::now();
+    let mut s = Session::new("t", soundcraft_time::SampleRate::HZ_48000);
+    let t = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, None);
+    let pedal = |tick, value| soundcraft_midi::CtrlEvent { tick, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(64), value };
+    let seq = soundcraft_midi::Sequence { ctrls: vec![pedal(480, 127), pedal(720, 0)], ..Default::default() };
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(id, "m", 0, 480_000, seq));
+    MidiOutput::store(&mut s.edit, t, Some(MidiOutput { device: "SYN", channel: 0 }));
+    let view = View::default();
+    view.lock().unwrap().push(block(base, 0., 480_000., Duration::ZERO));
+    let feed = Arc::new(MidiFeed::default());
+    let syn = feed.ports().assign("SYN");
+    feed.attach_thru(std::thread::current());
+    let mut port = active_port(0, false);
+    port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("SYN");
+    port.echo = Some(feed.clone());
+    let stats = Stats::default();
+    send_thru_on("SYN", &mut port, &[0xB0, 64, 127], &feed, &stats, None);
+    for ms in 0..700 {
+        port.poll("SYN", base + Duration::from_millis(ms), &s, &view, &stats, &mut Vec::new());
+    }
+    send_thru_on("SYN", &mut port, &[0xB0, 64, 0], &feed, &stats, None);
+    let sent: Vec<_> = port.link.take().unwrap().messages.into_iter().map(|(_, m)| m).filter(|m| m.get(1) == Some(&64)).collect();
+    assert_eq!(sent, [vec![0xB0, 64, 127], vec![0xB0, 64, 127], vec![0xB0, 64, 0]]);
+    let back: Vec<_> = sent
+        .iter()
+        .map(|m| {
+            feed.receive(syn, m);
+            std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.data2, e.echo)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(back, [vec![], vec![(127, true)], vec![(0, true)]], "Thru's pedal down is dropped; the pedal up is the clips'");
+}
+
 /// Two keyboards hold one key on a port that is a keyboard too (one of the two). Its release may
 /// have the bytes of the Note-Off that went out before the second Note-On: it still ends its note.
 #[test]
@@ -1515,6 +1606,8 @@ fn a_port_closed_because_its_label_moved_gets_the_notes_released_first() {
         echo: None,
         thru_keys: [0; 16],
         thru_pedal: 0,
+        clips_struck: [0; 16],
+        clips_pedal: 0,
     };
     let mut open = |_: &str| Ok((Link(2, wire.clone()), None));
     // "DIN" is now bound to another port: the worker closes the link to port 1 and opens port 2.
@@ -1551,6 +1644,8 @@ fn the_encoders_hear_of_a_delivery_only_when_every_send_went_out() {
         echo: None,
         thru_keys: [0; 16],
         thru_pedal: 0,
+        clips_struck: [0; 16],
+        clips_pedal: 0,
     };
     failing.poll("DIN", now, &Session::default(), &view, &Stats::default(), &mut Vec::new());
     assert_eq!(delivered.load(Relaxed), 1, "a failed send confirms nothing");
