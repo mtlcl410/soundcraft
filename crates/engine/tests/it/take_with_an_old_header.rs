@@ -41,8 +41,10 @@ fn stop_in(name: &str, files: &[(Vec<u8>, usize)], pass: Option<i64>, punch: Opt
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
+        takes: vec![Take { track, path: first, channels: 1, bus: false, input_offset: 0 }],
+        new_playlists: false,
+        placed: Vec::new(),
         loop_end: None,
-        takes: vec![Take { track, path: first, channels: 1 }],
     };
     let roots = if read_only { AutomationRoots::new(&[&dir], &[]).unwrap() } else { None };
     let (placed, _) = confine(roots.as_ref(), || finish_recording_keeping(&mut e, &plan, paths.iter().map(|path| (track, path.clone())).collect()));
