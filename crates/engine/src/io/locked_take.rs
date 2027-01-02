@@ -688,3 +688,51 @@ pub fn place_held_takes(e: &mut Engine) -> PlacedHeldTakes {
     e.locked_takes.cut += out.cut;
     out
 }
+
+/// Takes back what a pass held over edit-locked clips, for a Cancel Take in its post-roll: held takes are in no step
+/// of the pass, so [`Engine::discard_take`] doesn't reach them. `files` are the pass's. Its takes are held no longer,
+/// and their files leave the document and those Undo and Redo hold. False, changing nothing, when one of them plays by
+/// now: placed on a track, as the room tone or in a plugin.
+pub fn discard_held_takes(e: &mut Engine, files: &[PathBuf]) -> bool {
+    let files: Vec<PathBuf> = files.iter().map(|path| super::record::take_file(path).0).collect();
+    let of_pass = |h: &HeldTake| h.file.as_deref().is_some_and(|file| files.iter().any(|f| super::same_path(f, Path::new(file))));
+    let locked = &e.locked_takes;
+    let own: Vec<(SourceId, String)> = locked
+        .held
+        .iter()
+        .chain(&locked.earlier)
+        .chain(&locked.cleared)
+        .filter(|h| of_pass(h))
+        .filter_map(|h| h.clip.source().zip(h.file.clone()))
+        .collect();
+    let in_doc = |s: &Session| -> Vec<SourceId> { own.iter().filter(|(id, file)| names_file(s, *id, file)).map(|(id, _)| *id).collect() };
+    let plays = |s: &Session| {
+        let here = in_doc(s);
+        let on_track = |t: &Track| {
+            let mut clips = t.playlists.iter().flat_map(|p| &p.clips).filter_map(Clip::source);
+            clips.any(|id| here.contains(&id)) || crate::plugin_sources(t).any(|id| here.contains(&id))
+        };
+        s.room_tone.is_some_and(|tone| here.contains(&tone.source)) || s.tracks.iter().any(on_track)
+    };
+    if std::iter::once(e.session()).chain(e.kept_docs()).any(plays) {
+        return false;
+    }
+    let history = e.undo.iter_mut().chain(&mut e.redo).map(|h| (&mut h.doc, &mut h.takes));
+    for (doc, takes) in history.chain(std::iter::once((&mut e.doc, &mut e.takes))) {
+        let gone = in_doc(doc);
+        if gone.is_empty() {
+            continue;
+        }
+        let s = Arc::make_mut(doc);
+        s.sources.retain(|src| !gone.contains(&src.id));
+        for id in &gone {
+            s.pool.remove(*id);
+        }
+        Arc::make_mut(takes).retain(|t| t.source.is_none_or(|id| !gone.contains(&id)));
+    }
+    e.locked_takes.held.retain(|h| !of_pass(h));
+    e.locked_takes.earlier.retain(|h| !of_pass(h));
+    e.locked_takes.cleared.retain(|h| !of_pass(h));
+    e.revision = e.revision.wrapping_add(1);
+    true
+}

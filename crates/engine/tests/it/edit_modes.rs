@@ -2685,6 +2685,37 @@ fn undo_of_a_clear_restores_the_care_for_an_earlier_takes_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cancel Take after a pass that only held its take: the take is held no longer, and neither the session nor an
+/// Undo or a Redo has its file. The take an earlier pass held keeps its file, and a take placed by then stays.
+#[test]
+fn a_cancelled_pass_leaves_no_held_take_in_the_session_or_its_history() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (first, second) = (dir.join("Take_01.wav"), dir.join("Take_02.wav"));
+    std::fs::write(&first, wav_24k()).unwrap();
+    std::fs::write(&second, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, first)], None).is_empty());
+    let s = e.session_arc();
+    e.locked_takes.next_pass(&s);
+    run(&mut e, "clip.rename", json!({"clip": ids[0].0, "name": "Renamed"}));
+    assert!(e.undo(), "the rename is on the Redo list");
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, second.clone())], None).is_empty());
+    assert!(soundcraft_engine::io::discard_held_takes(&mut e, std::slice::from_ref(&second)));
+    assert!(e.locked_takes.held.is_empty());
+    let files = |e: &Engine| (entries(e, "Take_01").len(), entries(e, "Take_02").len());
+    assert_eq!(files(&e), (1, 0), "only the cancelled take goes");
+    assert!(e.redo() && files(&e) == (1, 0), "not back with Redo: {:?}", files(&e));
+    assert!(e.undo() && e.undo() && files(&e) == (1, 0), "nor with Undo: {:?}", files(&e));
+    assert!(e.redo(), "the lock again");
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, second.clone())], None).is_empty());
+    run(&mut e, "transport.place_held_takes", json!({}));
+    assert!(!soundcraft_engine::io::discard_held_takes(&mut e, &[second]), "it plays on the track now");
+    assert_eq!(files(&e), (1, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Undo takes away the playlist a take is held on (Duplicate, New Playlist), and Redo brings it back: the take
 /// goes to it again. While it is away the take is left out, and it never goes to a playlist made instead of it.
 #[test]

@@ -2202,6 +2202,10 @@ impl SoundApp {
         if take.step.is_some_and(|step| !self.engine.discard_take(step)) {
             return None;
         }
+        // A take held over an edit-locked clip is in no step.
+        if !soundcraft_engine::io::discard_held_takes(&mut self.engine, &take.files) && take.step.is_none() {
+            return None;
+        }
         let files = self.post_roll_take.take()?.files;
         // A take waiting to be placed (its Media Folder couldn't be read) is cancelled with the rest.
         self.take_plan = None;
@@ -7921,6 +7925,53 @@ mod tests {
             }
             drop(app);
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Cancel Take in the post-roll also takes back a take that was held over an edit-locked clip, alone or beside one placed
+    /// on another track: it is held no longer and its file is gone. Placed by then, it stays, and the cancel is refused.
+    #[test]
+    fn cancel_take_in_post_roll_takes_back_a_held_take() {
+        let wav = |name: String| {
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 60_000]] };
+            let path = std::env::temp_dir().join(format!("soundcraft-cancel-held-{name}-{}.wav", std::process::id()));
+            std::fs::write(&path, craft_audio::encode(&audio, &opts).unwrap()).unwrap();
+            path
+        };
+        for (beside, placed) in [(false, false), (true, false), (false, true)] {
+            let (mut app, track, path) = app_punched_to_60_000(&format!("cancel-held-{beside}-{placed}"));
+            let (base, other) = (wav(format!("base-{beside}-{placed}")), wav(format!("other-{beside}-{placed}")));
+            let clip = soundcraft_engine::io::add_recording(&mut app.engine, 30_000, vec![(track, base.clone())], None)[0];
+            app.run("clip.edit_lock", json!({"clips": [clip.0]})).unwrap();
+            if beside {
+                app.engine.transport.recording = false;
+                app.engine.execute("track.new", &json!({"count": 1, "format": "mono"})).unwrap();
+                app.engine.transport.recording = true;
+                let second = app.engine.session().tracks.iter().map(|t| t.id).find(|id| *id != track).unwrap();
+                let take = soundcraft_engine::io::Take { track: second, path: other.clone(), channels: 1, bus: false };
+                app.take_plan.as_mut().unwrap().takes.push(take);
+            }
+            let sources = app.engine.session().sources.len();
+            app.play_end = Some(102_000);
+            app.sim = Some((96_000, app.play_end, None));
+            app.handle_transport(0.0);
+            assert_eq!(app.engine.locked_takes.held.len(), 1, "beside {beside}: {}", app.ui.status);
+            if placed {
+                app.run("transport.place_held_takes", json!({})).unwrap();
+            }
+            app.remote_request = true;
+            let reply = app.run("transport.cancel_take", json!({})).unwrap();
+            assert_eq!(reply["result"], if placed { "refused" } else { "cancelled" }, "{reply}");
+            assert!(app.engine.locked_takes.held.is_empty());
+            assert_eq!((path.exists(), other.exists()), (placed, !beside), "the files of the cancelled takes go");
+            let s = app.engine.session();
+            assert_eq!(s.sources.len(), sources + usize::from(placed), "and so do their entries in the Clip List");
+            assert!(s.all_clips().all(|c| c.source().is_some_and(|id| s.source(id).is_some())));
+            drop(app);
+            for file in [path, base, other] {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 
