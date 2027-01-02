@@ -7393,6 +7393,48 @@ fn a_pass_begun_while_the_queue_is_being_read_records_from_when_it_began() {
 }
 
 #[test]
+fn a_key_played_after_a_begun_pass_was_given_up_while_the_queue_is_being_read_is_not_recorded() {
+    // A pass from stop that waits for its input, and a punch on the fly behind a move.
+    for playing in [false, true] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        if playing {
+            tx.send(Cmd::Play { id: 0, from: 0, end: None, looped: None }).unwrap();
+        }
+        let mut out = vec![0.0f32; 2048];
+        st.fill(&mut out, 2);
+        feed.set_clock(1_000);
+        feed.begin_pass_from(48_000);
+        // The callback has seen the pass as begun. Before it takes the queue in, the pass is
+        // given up (a new document, a Stop) and a key goes down.
+        let f = Arc::clone(&feed);
+        let mut once = true;
+        st.before_capture = Some(Box::new(move || {
+            if std::mem::take(&mut once) {
+                f.set_clock(2_000);
+                f.cancel_pass();
+                f.set_clock(3_000);
+                f.receive(0, &[0x90, 60, 100]);
+            }
+        }));
+        st.fill(&mut out, 2);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        assert!(rec.is_empty(), "playing {playing}: {rec:?}");
+        // A pass begun again from stop records as before.
+        if !playing {
+            feed.set_clock(4_000);
+            feed.begin_pass_from(48_000);
+            feed.set_clock(5_000);
+            feed.receive(0, &[0x90, 62, 100]);
+            st.fill(&mut out, 2);
+            feed.take_recorded(&mut rec);
+            assert_eq!(rec.iter().map(|e| (e.status, e.data1, e.at)).collect::<Vec<_>>(), [(0x90, 62, 48_000)]);
+        }
+    }
+}
+
+#[test]
 fn an_overflow_before_stop_whose_mark_never_came_is_in_the_take_though_an_older_mark_shows_a_later_close() {
     let (mut st, tx, feed, ..) = keyboard_session();
     tx.send(Cmd::Recording(true, 0)).unwrap();

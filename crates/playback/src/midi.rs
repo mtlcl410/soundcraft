@@ -624,6 +624,9 @@ pub struct MidiFeed {
     pass_start: AtomicI64,
     /// A pass was begun whose start command the audio thread has not read yet.
     begin_pending: AtomicBool,
+    /// When a pass was last given up before the audio thread read its start
+    /// ([`Self::cancel_pass`]), on the clock of the stamps; `i64::MAX` once a pass is begun after it.
+    pass_given_up: AtomicI64,
     /// Where the player was hearing as a record pass was begun ([`Self::heard_at_begin`]), and
     /// the time that pass was begun at (`pass_begin`; `i64::MIN`: none yet). The audio thread
     /// writes the place first.
@@ -690,6 +693,7 @@ impl Default for MidiFeed {
             pass_begin: AtomicI64::new(i64::MIN),
             pass_start: AtomicI64::new(i64::MIN),
             begin_pending: AtomicBool::new(false),
+            pass_given_up: AtomicI64::new(i64::MAX),
             heard_at_begin: AtomicI64::new(0),
             heard_begin_of: AtomicI64::new(i64::MIN),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
@@ -1579,6 +1583,8 @@ impl MidiFeed {
             self.sysex_unrecorded.store(0, Ordering::Relaxed);
         }
         // Place and time first: whoever sees the pass as begun also sees where and when.
+        // The cut of a pass given up before goes first: whoever sees this pass's time sees it gone.
+        self.pass_given_up.store(i64::MAX, Ordering::Release);
         self.pass_start.store(start, Ordering::Release);
         self.pass_begin.store(self.now(), Ordering::Release);
         self.begin_pending.store(true, Ordering::Release);
@@ -1586,8 +1592,19 @@ impl MidiFeed {
 
     /// UI thread: the pass just begun does not start after all (its audio could not be made
     /// ready), and the audio thread was not told of it.
+    /// A callback that saw the pass as begun may be reading the queue right now: what was
+    /// played from here on is not the pass's either. The cut holds until the next pass is begun,
+    /// so it is for a pass whose start the audio thread has not read: called after that, it
+    /// would end a running pass's take here.
     pub fn cancel_pass(&self) {
+        self.pass_given_up.store(self.now(), Ordering::Release);
         self.begin_pending.store(false, Ordering::Release);
+    }
+
+    /// Audio thread: when a pass was last given up ([`Self::cancel_pass`]); `i64::MAX` once a
+    /// pass is begun after it. Events stamped from then on are not part of the pass.
+    pub(crate) fn given_up_at(&self) -> i64 {
+        self.pass_given_up.load(Ordering::Acquire)
     }
 
     /// Audio thread: since when arriving events belong to the pass that was last begun. It

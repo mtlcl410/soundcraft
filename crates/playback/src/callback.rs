@@ -2446,12 +2446,19 @@ impl TakeWriter<'_> {
     /// from after it was ended. The end is asked for every entry: a Stop may come while the
     /// queue is being read.
     fn within(&self, stamp: i64) -> bool {
-        // Whether a pass was begun first, then when: the time is stored before the pass counts
-        // as begun, so a pass seen as begun here has its own start time.
-        if self.waiting().is_some() {
-            return stamp >= self.feed.record_from() && stamp <= self.feed.record_until();
+        // Whether a pass was begun first, then when, then whether it was given up: the time and
+        // the lifted cut are stored before the pass counts as begun, so a pass seen as begun here
+        // has its own start time and no cut left from a pass given up before it.
+        let waiting = self.waiting().is_some();
+        let writing = waiting || self.writing();
+        let from = self.feed.record_from();
+        // A pass given up while the queue is read: what was played since is not in it, though
+        // this callback saw it as begun.
+        if !writing || stamp >= self.feed.given_up_at() {
+            return false;
         }
-        self.writing() && stamp >= self.feed.record_from() && stamp <= self.until.min(self.feed.record_until())
+        let until = if waiting { i64::MAX } else { self.until };
+        stamp >= from && stamp <= until.min(self.feed.record_until())
     }
 
     /// Whether a pass is being written: one runs, or the UI has begun one while playing.
