@@ -90,7 +90,7 @@ impl SoundApp {
         self.engine.transport.waiting_for_note = waiting;
         let feed = self.midi_inputs.as_ref().map(|m| Arc::clone(m.feed()));
         if !waiting {
-            self.note_refused = false;
+            self.note_refused = None;
             if was {
                 if let Some(feed) = &feed {
                     feed.stop_waiting();
@@ -134,19 +134,24 @@ impl SoundApp {
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
         // insertion point or the start of the selection, without a pre-roll. A selection
-        // made without locating leaves the transport's own position elsewhere until then. Not
-        // after a Pause: the paused playhead stays, as in Record Ready without Wait for Note, so a
-        // wait that is cancelled leaves Play to go on from it. The pass starts where
-        // `pass_from_stop` says (the paused playhead when no range is selected).
+        // made without locating leaves the transport's own position elsewhere until then. After a
+        // Pause the paused playhead stays instead, as in Record Ready without Wait for Note, so a
+        // wait that is cancelled leaves Play to go on from it: the counters show it while the
+        // pass starts where `pass_from_stop` says (the paused playhead only when no range is
+        // selected or asked for).
         if !self.engine.is_paused() {
             self.engine.transport.position =
                 self.record_ready_start().unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session())).start;
         }
         // Also when Record Ready's own message took its place: a Stop and a Record in one frame
-        // arm the transport again while the wait goes on. And once what refused a note is over.
-        let refused_over = self.note_refused && !crate::bounce::under_way(self) && !self.opening.busy();
+        // arm the transport again while the wait goes on. And once what refused a note is over,
+        // while the status line still says the refusal: what the bounce said since stays.
+        let refused_over =
+            !crate::bounce::under_way(self) && !self.opening.busy() && self.note_refused.take_if(|said| *said == self.ui.status).is_some();
+        if !crate::bounce::under_way(self) && !self.opening.busy() {
+            self.note_refused = None;
+        }
         if !was || refused_over || self.ui.status == crate::localization::text(super::playback::RECORD_READY) {
-            self.note_refused = false;
             self.ui.status = crate::localization::text(WAITING).into();
         }
         match feed.waited_event() {
@@ -208,9 +213,9 @@ impl SoundApp {
         // As Play in Record Ready: refused, and the wait goes on with the next event. Said once;
         // the wait's own message comes back when the bounce is over.
         if crate::bounce::under_way(self) || self.opening.busy() {
-            if !self.note_refused {
+            if self.note_refused.is_none() {
                 self.refuse_while_bouncing_or_opening();
-                self.note_refused = true;
+                self.note_refused = Some(self.ui.status.clone());
             }
             feed.stop_waiting();
             return;

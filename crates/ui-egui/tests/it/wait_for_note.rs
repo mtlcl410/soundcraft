@@ -555,6 +555,14 @@ fn a_note_while_a_bounce_renders_records_nothing_and_the_wait_goes_on() {
     h.run_steps(3);
     assert_eq!(state(&mut h), (true, true, false), "the note during the bounce starts nothing later");
     assert!(h.state().ui.status.starts_with("Wait for Note:"), "the wait says so again: {}", h.state().ui.status);
+    // What the bounce says when it ends stays: here a refused note, then the bounce's own result.
+    assert!(soundcraft_ui_egui::bounce::start(h.state_mut(), &mix));
+    play(&mut h, "Keys", &[0x90, 63, 100]);
+    h.state_mut().bounce = None;
+    h.state_mut().ui.say("Bounced Mix.wav".into());
+    h.run_steps(3);
+    assert_eq!(h.state().ui.status, "Bounced Mix.wav", "the bounce's result stays");
+    assert_eq!(state(&mut h), (true, true, false));
     play(&mut h, "Keys", &[0x90, 62, 100]);
     assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
 }
