@@ -171,20 +171,26 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   Note-On its own voice has none left sounding when the keys are up.
 - Channel mode messages from the keyboard (All Sound Off, All Notes Off, Reset All Controllers
   and the others from controller 120 up) are not sent on, as they would silence what other
-  keyboards and the clips play on that channel. All Sound Off and All Notes Off end the notes
-  and the pedal that keyboard and channel hold, and Reset All Controllers lifts its pedal.
+  keyboards and the clips play on that channel. Instead, All Sound Off ends the notes and lifts
+  the pedal that keyboard and channel hold. All Notes Off ends its notes and leaves its pedal
+  down, as a device that got the message would (the notes the pedal holds ring on until it goes
+  up). Reset All Controllers lifts its pedal and brings back to rest what that keyboard moved on
+  the device: pitch bend, aftertouch, modulation, expression and the pedals 65 to 69, unless
+  another keyboard still holds the same control there.
 - What you play is recorded as usual whether MIDI Thru is on or off. The MIDI Input Filter acts
   on the recording only.
 - **Window › MIDI Keyboard** (Shift+K) also plays through MIDI Thru. Record-enabled and
   input-monitored tracks that listen to All devices or MIDI Keyboard send what it plays
-  to their output ports and channels.
+  to their output ports and channels. The window plays on channel 1, so the track's input
+  channel has to be All or 1; its output channel can be any.
 - **Options › MIDI Thru** switches thru off for every track: the keyboard then plays neither the
   instruments nor the external outputs.
 - Notes you hold through thru are ended (Note-Off, then sustain pedal up) when the track is taken
   out of record or its monitor goes off, its output or input is changed, it is made inactive or
-  deleted, a MIDI track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
+  deleted, the track is muted (or soloed out), MIDI Thru is switched off, the keyboard is
   unplugged, the transport stops, you press Stop (also when the transport is stopped already, or
-  is started again at once; what you played before it is let go of with it), the output port is
+  is started again at once; what you played before it is let go of with it, and a key you strike
+  just after it keeps sounding), the output port is
   unplugged or its name is bound to another port, or with **Event › All MIDI Notes Off** (what
   you played before it is not played after it). Letting go of the key afterwards sends nothing
   more. A port that is unplugged gets none of these: a device that missed the Note-Off can keep
@@ -195,11 +201,15 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   of the last key and the pedal there, and is sent then unless the pedal is up already or other
   clips hold it. A clip's All Notes Off that comes late (the audio output is compensated, say)
   does not silence a key you press in the meantime either.
-- An instrument track's **mute** silences its audio and MIDI clip playback. Its MIDI output keeps
-  sending what you play live through MIDI Thru.
+- An instrument track's **mute** silences its audio and its MIDI output, the clips and what you
+  play through MIDI Thru alike, as on a MIDI track.
 - **MIDI loops**: when an output feeds back into an input of the same device (an IAC bus used
   as both, or a device that echoes what it receives), a message that comes back on that input
-  within 20 ms of being sent is taken as its echo, once per message sent. What MIDI Thru sent is
+  within 20 ms of being sent, or of the last echo from that device, is taken as its echo, once
+  per message sent: a slow line (DIN, about 1 ms a message) sends a burst back one message after
+  the other, so the wait goes on while the echoes keep coming, for half a second at most. A
+  device sends back in order, so a pitch wheel or controller you move back over values MIDI Thru
+  just sent there is not taken for their echo, and comes to rest where you leave it. What MIDI Thru sent is
   dropped when it comes back, so it is neither played again nor recorded twice. What the clips
   sent is not sent on through MIDI Thru, and the track that played it does not play or record it
   again; another track that takes that input records it as usual, so you can still record one
@@ -209,9 +219,12 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   moment a clip sent the same one) still ends the key or pedal that same input holds through
   MIDI Thru, and the note or pedal the take recorded from that input, so neither is left held.
   `ui.inspect` counts these echoes
-  (`midi_output_status.thru.echoes_dropped`). Every message sent in the last 20 ms is kept, up
-  to a few thousand; when a burst is bigger than that, what comes back from the device without a
-  record is not sent on either. A message the port refuses leaves no record. An input that has
+  (`midi_output_status.thru.echoes_dropped`). A few thousand messages are kept per output; when
+  more is on its way back than that, or the wait runs out while the echoes still come, what
+  comes back from the device without a record may be an echo. Until the device has caught up
+  (what was sent after that comes back, or it is quiet for 20 ms, half a second at most), MIDI
+  Thru then passes only releases from it, and controls back at rest to where that input moved
+  them; the input is still played and recorded. A message the port refuses leaves no record. An input that has
   no place in the audio thread's table of 255 port names (every port of a normal setup has
   one, and is told apart from a track's own output by its name there, in what a track plays and
   in what it records) is known by its own name for this; one whose name cannot be kept is
@@ -219,9 +232,13 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
 - Input from another device is never taken for an echo: a keyboard on the same channel as the
   synth it plays can repeat a key, a pad or a controller value as fast as it likes. SoundCraft
   tells devices apart by name: an input and an output with the same name (apart from a number
-  the list adds, such as `Keys (2)`) are one device. The names ALSA gives its own loopback port
-  (`Midi Through`, `Midi Through 0`, `Midi Through Port-0`) are one device; a name that only
-  starts like them (`Midi Through Keys`) is not.
+  the list adds, such as `Keys (2)`) are one device. The further ports of a Windows device keep
+  their number: `MIDIIN2 (Model 12)` is `MIDIOUT2 (Model 12)`, while the plain `Model 12` is its
+  first port and not `MIDIOUT2 (Model 12)`; a name Windows cut at 31 characters is compared as
+  the start of the other. ALSA's loopback ports keep their number too (`Midi Through 1` is
+  `Midi Through Port-1`, not `Midi Through Port-0`); the plain `Midi Through` the lists show
+  while there is one is that one. A name that only starts like them (`Midi Through Keys`) is its
+  own device.
 - After MIDI Thru ends a note or lifts the pedal itself (Stop, All MIDI Notes Off, a change of
   channel or device), the key's own release sends nothing more, but the pedal's own release
   still goes through when you let go of it: a second pedal-up is harmless.
@@ -248,7 +265,9 @@ you play it. This is MIDI Thru (Options › MIDI Thru, on by default), as in an 
   `midi_output_status.thru` has the messages sent through, the echoes dropped and the time from
   a message's arrival to the moment before its hand-off to the port (`latency_p50_us`,
   `latency_p95_us`, `latency_max_us`; the port's own time to take it is not in it). The messages
-  sent count every one the port took, the releases thru makes on its own included. The percentiles are estimated within the fixed buckets of
+  sent count every one the port took, once per destination port and channel (one message that two
+  tracks send to two channels of one port counts twice), the releases thru makes on its own
+  included. The percentiles are estimated within the fixed buckets of
   `latency_buckets` and never read above the maximum.
 
 ## Not there yet
