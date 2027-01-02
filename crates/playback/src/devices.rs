@@ -706,10 +706,12 @@ pub(crate) fn choose<D>(want: Option<&str>, found: Option<D>, exclusive: bool, d
 
 /// The named output (or input) device of `host` for exclusive mode, else the default when no name
 /// is given; a missing named device returns an error instead of falling back to the default.
+/// The default is the system's default device: on WASAPI it is one of the listed devices, so
+/// [`own_default`] (ALSA only) would leave Default with no device at all.
 #[cfg(windows)]
 pub(crate) fn exclusive_device(host: &cpal::Host, name: Option<&str>, output: bool) -> Result<Option<cpal::Device>, String> {
     let found = chosen_device(host, name, output);
-    choose(name, found, true, || own_default(host, output))
+    choose(name, found, true, || default_device(host, output))
 }
 
 /// The output (or input) device of `host` that the saved `name` means ([`find_saved`]), when it is there.
@@ -1356,6 +1358,24 @@ mod tests {
         assert!(missing.starts_with("“Model 12” is not available."), "{missing}");
         assert_eq!(choose(Some("Model 12"), Some("Model 12"), true, default), Ok(Some("Model 12")));
         assert_eq!(choose(None, None, true, default), Ok(Some("NVIDIA HDA")), "the default chosen");
+    }
+
+    /// Exclusive mode with the output (or input) left at Default opens the system's default device,
+    /// not none: the WASAPI default is not a device of its own, as ALSA's is. Only reads the
+    /// devices; nothing is opened.
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_mode_left_at_default_finds_the_system_default() {
+        let host = cpal::host_from_id(cpal::HostId::Wasapi).expect("WASAPI is there on Windows");
+        for output in [true, false] {
+            let Some(default) = default_device(&host, output).as_ref().and_then(device_name) else {
+                // Nothing to find on a machine without a default device of this kind.
+                eprintln!("no default {} device: nothing checked", if output { "output" } else { "input" });
+                continue;
+            };
+            let found = exclusive_device(&host, None, output).map(|d| d.as_ref().and_then(device_name));
+            assert_eq!(found, Ok(Some(default)), "output: {output}");
+        }
     }
 
     #[test]

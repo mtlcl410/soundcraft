@@ -475,7 +475,9 @@ fn the_audio_command_sets_the_wasapi_mode() {
     let err = app.run("ui.audio_device", json!({"wasapi_mode": "raw"})).unwrap_err();
     assert!(err.contains("wasapi_mode"), "{err}");
     assert_eq!(app.ui.audio.wasapi_mode, WasapiMode::Shared);
-    let r = app.run("ui.audio_device", json!({"wasapi_mode": "exclusive"})).unwrap();
+    // A device that is not there: on Windows the Exclusive open then fails at once instead of
+    // taking the real default output away from every other program while the tests run.
+    let r = app.run("ui.audio_device", json!({"wasapi_mode": "exclusive", "output": "SoundCraft test: no such device"})).unwrap();
     assert_eq!((app.ui.audio.wasapi_mode, &r["config"]["wasapi_mode"]), (WasapiMode::Exclusive, &json!("exclusive")));
     app.run("ui.audio_device", json!({"wasapi_mode": null})).unwrap();
     assert_eq!(app.ui.audio.wasapi_mode, WasapiMode::Shared);

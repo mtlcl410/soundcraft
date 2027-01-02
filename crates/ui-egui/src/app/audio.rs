@@ -3355,9 +3355,36 @@ mod open_tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    /// The player a WASAPI Exclusive open comes to, on a stand-in device that plays nothing:
+    /// opened (with a pace note, if any) for `Ok`, refused for that reason for `Err`. No real
+    /// device is asked, so the tests read the same on every OS and audio system.
+    fn exclusive_stand_in(session: Arc<soundcraft_model::Session>, answer: Result<Option<soundcraft_playback::PaceNote>, String>) -> Player {
+        let (tx, rx) = channel();
+        let _ = tx.send(answer);
+        let waiting = Player::waiting_for_exclusive_output(Arc::clone(&session), rx);
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(player) = waiting.late_output(Arc::clone(&session), &Default::default()) {
+                return player;
+            }
+            if Instant::now() > until {
+                return waiting;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Open the output as the app does, with a WASAPI Exclusive open on the stand-in of
+    /// [`exclusive_stand_in`] instead of the real device: on Windows the real one would be taken
+    /// away from every other program, and fail where it is missing or busy.
+    fn open_with_exclusive_stand_in(session: Arc<soundcraft_model::Session>, cfg: &AudioConfig, after_reset: bool) -> Player {
+        if cfg.wasapi_mode == WasapiMode::Exclusive { exclusive_stand_in(session, Ok(None)) } else { Player::open_device(session, cfg, after_reset) }
+    }
+
     /// An app whose output opens as a fake slow device: each open waits for a `()` on the
     /// returned sender (at most 3 s), as a WASAPI Exclusive output that does not keep up holds
-    /// its open for seconds (#1963), then gives a player and reports the open on the receiver.
+    /// its open for seconds (#1963), then gives a player (an exclusive one on a stand-in device)
+    /// and reports the open on the receiver.
     fn app_with_slow_device() -> (SoundApp, Sender<()>, Receiver<(Instant, WasapiMode)>) {
         let engine = soundcraft_engine::Engine::default();
         let mut app = SoundApp::new(engine, None, Services::default());
@@ -3369,7 +3396,7 @@ mod open_tests {
             open: Arc::new(move |session, cfg, after_reset| {
                 let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
                 let _ = done.lock().unwrap().send((Instant::now(), cfg.wasapi_mode));
-                Player::open_device(session, cfg, after_reset)
+                open_with_exclusive_stand_in(session, cfg, after_reset)
             }),
             off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
         };
@@ -3402,19 +3429,7 @@ mod open_tests {
             app.output_opener = OutputOpener {
                 open: Arc::new(move |session, _, _| {
                     let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
-                    let (tx, rx) = channel();
-                    let _ = tx.send(reply.lock().unwrap().take().unwrap_or(Ok(None)));
-                    let waiting = Player::waiting_for_exclusive_output(Arc::clone(&session), rx);
-                    let until = Instant::now() + Duration::from_secs(3);
-                    loop {
-                        if let Some(player) = waiting.late_output(Arc::clone(&session), &Default::default()) {
-                            return player;
-                        }
-                        if Instant::now() > until {
-                            return waiting;
-                        }
-                        std::thread::yield_now();
-                    }
+                    exclusive_stand_in(session, reply.lock().unwrap().take().unwrap_or(Ok(None)))
                 }),
                 off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
             };
@@ -3450,7 +3465,7 @@ mod open_tests {
         let reply = crate::windows::audio_device_command(&mut app, &serde_json::json!({})).unwrap();
         assert_eq!((reply["opening"].as_bool(), reply["device"].is_null()), (Some(true), true), "{reply}");
         wait_for_player(&mut app);
-        assert!(app.player.is_some(), "the player arrives once the open is done");
+        assert!(app.player.as_ref().is_some_and(|p| !p.output_pending()), "the player arrives once the open is done");
         assert_eq!(app.ui.status, "", "the opening status goes once it is open");
         let reply = crate::windows::audio_device_command(&mut app, &serde_json::json!({})).unwrap();
         assert_eq!((reply["opening"].as_bool(), reply["device"].is_null()), (Some(false), false), "{reply}");
@@ -3569,7 +3584,7 @@ mod open_tests {
         app.output_opener = OutputOpener {
             open: Arc::new(move |session, cfg, after_reset| {
                 let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(3));
-                Player::open_device(session, cfg, after_reset)
+                open_with_exclusive_stand_in(session, cfg, after_reset)
             }),
             off_thread: Arc::new(|cfg: &AudioConfig| cfg.wasapi_mode == WasapiMode::Exclusive),
         };
