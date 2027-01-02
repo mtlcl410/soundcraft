@@ -180,9 +180,10 @@ enum Update {
     /// Send these messages now on every connected port (All MIDI Notes Off). The live input
     /// queued before the request ([`MidiFeed::thru_mark`]) is let go of with the rest.
     Panic(fn(&mut dyn FnMut(&[u8])), Option<usize>),
-    /// A Stop was asked for, whatever the transport was doing: thru lets go of what it holds
-    /// ([`LiveThru::stop`]), and of the live input queued before the request.
-    Stop(Option<usize>),
+    /// A Stop was asked for, whatever the transport was doing: thru lets go of what arrived up
+    /// to it ([`LiveThru::stop`]), and of the live input queued before the request
+    /// ([`MidiFeed::thru_stop_mark`]).
+    Stop(Option<(usize, i64)>),
     /// The callback was sent a transport command: what it had published last before that, and
     /// whether the command is a Stop.
     Wake(Option<(u64, bool)>, bool),
@@ -429,7 +430,7 @@ impl Output {
             // thru holds: not only a Stop the worker sees take the transport from playing to
             // stopped, which an already stopped transport does not show, nor a Stop that a Play
             // right after it hides.
-            let _ = tx.send(Update::Stop(self.feed.as_ref().map(|f| f.thru_mark())));
+            let _ = tx.send(Update::Stop(self.feed.as_ref().map(|f| f.thru_stop_mark())));
         }
         // The callback may publish before the worker processes this message. Capture
         // its baseline before even enqueueing the corresponding audio command.
@@ -619,11 +620,14 @@ impl Wire {
         {
             let (c, bit) = (usize::from(status & 0x0f), 1u128 << (key & 0x7f));
             if self.sounding[c] & bit != 0 {
-                // When the clips' note is the one that is let go of, it is their release for the
-                // listeners, as the clips' own retrigger would have been.
-                let by = if self.heard[c] & bit != 0 { SentBy::Clips } else { sender };
+                // The Note-Off goes out as the clips' own release does, whoever let go: when the
+                // clips' note is the one that ends, it is their release for the listeners, as their
+                // own retrigger would have been; and when Thru's is, the player may let go of that
+                // key on this very device right after, with the same bytes. Taken for the echo of
+                // Thru's, that release would be dropped and the key left held; as the clips', it
+                // still ends what Thru holds from there.
                 self.heard[c] &= !bit;
-                before = Some(([0x80 | (status & 0x0f), key & 0x7f, 0], by));
+                before = Some(([0x80 | (status & 0x0f), key & 0x7f, 0], SentBy::Clips));
             }
             self.sounding[c] |= bit;
             if sender == SentBy::Clips {
@@ -1070,14 +1074,19 @@ impl LiveThru {
             self.thru.release_all(&mut |name, msg| send_thru(ports, name, msg, f, stats, None));
         }
     }
-    /// A Stop was asked for ([`Update::Stop`]): the live input queued before it (`mark`) is let
-    /// go of, as is everything thru holds, once, whatever the transport did with the Stop: it may
-    /// have been stopped already, or started again before the worker saw it stopped. A transport
-    /// that was playing and stops answers with a playing to stopped step, which this Stop has
-    /// served already ([`Self::service`]).
-    fn stop<C: SyncPort>(&mut self, mark: Option<usize>, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, view: &View) {
-        self.discard(mark);
-        self.release_all(ports, stats);
+    /// A Stop was asked for ([`Update::Stop`]): the live input queued before it (`mark`, with
+    /// when the Stop was on the feed's clock) is let go of, as is everything thru holds that
+    /// arrived up to it, once, whatever the transport did with the Stop: it may have been stopped
+    /// already, or started again before the worker saw it stopped. A key pressed after the Stop,
+    /// which the worker sent on before it got here, sounds on. A transport that was playing and
+    /// stops answers with a playing to stopped step, which this Stop has served already
+    /// ([`Self::service`]).
+    fn stop<C: SyncPort>(&mut self, mark: Option<(usize, i64)>, ports: &mut BTreeMap<String, Port<C>>, stats: &Stats, view: &View) {
+        self.discard(mark.map(|(queued, _)| queued));
+        match (&self.feed, mark) {
+            (Some(f), Some((_, at))) => self.thru.release_before(at, &mut |name, msg| send_thru(ports, name, msg, f, stats, None)),
+            _ => self.release_all(ports, stats),
+        }
         let state = view.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport_state();
         match state {
             // Still playing: the step to stopped is yet to come, and is this Stop's.

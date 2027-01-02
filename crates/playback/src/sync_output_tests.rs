@@ -2168,7 +2168,7 @@ fn a_stop_ends_what_thru_holds_while_the_transport_was_never_seen_playing() {
     let (feed, mut live, mut ports, s, stats, view) = live_rig();
     feed.receive(0, &[0x90, 60, 100]);
     live.service(&mut ports, &stats, &s, &view, Instant::now());
-    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    live.stop(Some(feed.thru_stop_mark()), &mut ports, &stats, &view);
     assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x83, 60, 0]]);
     feed.receive(0, &[0x80, 60, 0]);
     live.service(&mut ports, &stats, &s, &view, Instant::now());
@@ -2182,7 +2182,7 @@ fn a_stop_that_a_play_follows_before_the_next_presentation_still_ends_what_thru_
     view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
     feed.receive(0, &[0x90, 60, 100]);
     live.service(&mut ports, &stats, &s, &view, base);
-    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    live.stop(Some(feed.thru_stop_mark()), &mut ports, &stats, &view);
     // The worker next sees a new pass playing: the stopped one never showed.
     view.lock().unwrap().push(Presentation { pass: 2, ..block(base, 0., 480., Duration::ZERO) });
     feed.receive(0, &[0x90, 61, 100]);
@@ -2198,7 +2198,7 @@ fn a_stop_is_served_once_and_the_transport_ending_by_itself_still_ends_what_thru
     view.lock().unwrap().push(block(base, 0., 480., Duration::ZERO));
     feed.receive(0, &[0x90, 60, 100]);
     live.service(&mut ports, &stats, &s, &view, base);
-    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    live.stop(Some(feed.thru_stop_mark()), &mut ports, &stats, &view);
     feed.receive(0, &[0x90, 61, 100]);
     // The step to stopped the Stop brings is not another Stop: key 61 is not cut by it.
     view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
@@ -2221,7 +2221,7 @@ fn a_stop_the_callback_already_acknowledged_does_not_cut_off_the_next_key() {
     live.service(&mut ports, &stats, &s, &view, base);
     // The callback published the stopped state before the worker handled the Stop.
     view.lock().unwrap().push(Presentation { playing: false, ..block(base, 480., 480., Duration::ZERO) });
-    live.stop(Some(feed.thru_mark()), &mut ports, &stats, &view);
+    live.stop(Some(feed.thru_stop_mark()), &mut ports, &stats, &view);
     feed.receive(0, &[0x90, 61, 100]);
     live.service(&mut ports, &stats, &s, &view, base);
     live.service(&mut ports, &stats, &s, &view, base);
@@ -2996,4 +2996,40 @@ fn overlapping_holds_keep_the_ports_closed_until_the_last_is_dropped() {
     lock(workers).forget(handle.thread().id());
     drop(worker);
     handle.thread().unpark();
+}
+
+/// Two keyboards hold one key on a port that is a keyboard too (one of the two). Its release may
+/// have the bytes of the Note-Off that went out before the second Note-On: it still ends its note.
+#[test]
+fn the_note_off_before_a_second_note_on_is_not_taken_for_the_players_release() {
+    let feed = MidiFeed::default();
+    let keys = feed.ports().assign("DIN");
+    feed.attach_thru(std::thread::current());
+    let (mut port, stats) = (active_port(0, false), Stats::default());
+    send_thru_on("DIN", &mut port, &[0x90, 60, 90], &feed, &stats, None);
+    send_thru_on("DIN", &mut port, &[0x90, 60, 80], &feed, &stats, None);
+    let sent: Vec<_> = port.link.unwrap().messages.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(sent, [vec![0x90, 60, 90], vec![0x80, 60, 0], vec![0x90, 60, 80]]);
+    feed.receive(keys, &[0x80, 60, 0]);
+    let release = feed.next_thru().map(|(_, e)| (e.status, e.data1, e.echo));
+    assert_eq!(release, Some((0x80, 60, true)), "MIDI Thru gets it, to end what it holds from there");
+}
+
+/// The user presses Stop; the player strikes a key just after, and the worker sends it on before
+/// it gets to the Stop. The Stop ends what arrived before it: that key sounds on until its release.
+#[test]
+fn a_key_pressed_after_stop_that_the_worker_sent_on_before_it_sounds_on() {
+    let (feed, mut live, mut ports, s, stats, view) = live_rig();
+    feed.set_clock(1_000);
+    feed.receive(0, &[0x90, 60, 100]);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    let stop = feed.thru_stop_mark();
+    feed.set_clock(2_000);
+    feed.receive(0, &[0x90, 62, 100]);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    live.stop(Some(stop), &mut ports, &stats, &view);
+    assert_eq!(wire_of(&ports), [vec![0x93, 60, 100], vec![0x93, 62, 100], vec![0x83, 60, 0]], "key 62 sounds on");
+    feed.receive(0, &[0x80, 62, 0]);
+    live.service(&mut ports, &stats, &s, &view, Instant::now());
+    assert_eq!(wire_of(&ports).last(), Some(&vec![0x83, 62, 0]), "and ends with its release");
 }
