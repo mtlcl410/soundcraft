@@ -290,6 +290,43 @@ fn recovering_says_that_a_file_may_be_cut_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A movie that is away is called a movie, so nobody looks for an audio file that is fine (#4688).
+#[test]
+fn recovering_tells_missing_movies_from_audio_files() {
+    let _one = one_at_a_time();
+    let dir = folder("recovery-movie-away");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.engine = soundcraft_engine::demo::demo_engine();
+    let path = dir.join("Song").join("Song.scraft");
+    first.run("session.save_as", json!({"path": path})).unwrap();
+    let movie = dir.join("Away.mp4").to_string_lossy().into_owned();
+    first.engine.session_mut().videos.push(soundcraft_model::VideoSource {
+        id: soundcraft_model::SourceId(9_999),
+        name: "Away.mp4".into(),
+        path: movie,
+        width: 64,
+        height: 48,
+        frame_rate: 24.0,
+        duration: 2.0,
+        codec: "h264".into(),
+        offline: None,
+    });
+    first.run("track.new", json!({"name": "Vocal"})).unwrap();
+    first.close_autosave();
+    let status = || {
+        let mut next = launch(&root);
+        next.recover(&leftovers(&root)[0]);
+        next.ui.status.clone()
+    };
+    let only = status();
+    assert!(only.contains("1 movie(s)") && !only.contains("audio file"), "{only}");
+    std::fs::remove_file(dir.join("Song").join(&first.engine.session().sources[0].path)).unwrap();
+    let both = status();
+    assert!(both.contains("1 audio file(s)") && both.contains("1 movie(s)"), "{both}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn closing_the_session_or_quitting_drops_its_autosave() {
     let _one = one_at_a_time();
@@ -1585,7 +1622,7 @@ fn a_recording_note_that_can_not_be_read_is_kept_and_reported() {
         first.run("track.new", json!({"name": "Vocal", "format": "mono"})).unwrap();
         let path = root.join("Untitled").join("Audio Files").join("Vocal_01.wav");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1, bus: false };
+        let take = io::Take { track: first.engine.session().tracks[0].id, path: path.clone(), channels: 1, bus: false, input_offset: 0 };
         std::fs::write(&path, [io::take_header(&path, 48_000, 1, 480).unwrap(), vec![0; 1_920]].concat()).unwrap();
         let plan = io::Recording {
             start: 1_000,
@@ -1714,7 +1751,7 @@ fn recovering_with_an_offline_media_folder_keeps_the_take_across_save_as() {
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![Take { track, path: take, channels: 1, bus: false }],
+        takes: vec![Take { track, path: take, channels: 1, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
@@ -1830,7 +1867,7 @@ fn a_recovered_take_held_over_an_edit_locked_clip_is_asked_about() {
     };
     let clip = io::add_recording(&mut e, 0, vec![(track, wav("Base_01.wav", 9_600))], None)[0];
     e.execute("clip.edit_lock", &json!({"clips": [clip.0]})).unwrap();
-    let take = io::Take { track, path: wav("Vocal_01.wav", 2_400), channels: 1, bus: false };
+    let take = io::Take { track, path: wav("Vocal_01.wav", 2_400), channels: 1, bus: false, input_offset: 0 };
     let plan = io::Recording {
         start: 2_400,
         pass: None,
@@ -1904,7 +1941,7 @@ fn a_recovered_take_held_only_in_part_says_so() {
         placement_offset: 0,
         record_offset: 0,
         rate: 48_000,
-        takes: vec![io::Take { track, path: first.clone(), channels: 1, bus: false }],
+        takes: vec![io::Take { track, path: first.clone(), channels: 1, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: vec![placed],
         held: Vec::new(),

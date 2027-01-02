@@ -3017,7 +3017,9 @@ fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
         set_points(&mut e, t, &[500, 6200, 6800]);
         let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "to": 6000, "copy": true}))[..] else { panic!("{mode}: one copy") };
         let at = start(&e, copy);
-        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain([at + 500]).collect();
+        // The points at both edges hold the level in and around the copy.
+        let own = [at - 1, at, at + 500, at + 999, at + 1000];
+        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain(own).collect();
         want.sort_unstable();
         assert!([6200, 6800].iter().any(|p| (at..at + 1000).contains(p)), "{mode}: the copy lands over points ({at})");
         assert_eq!(points(&e, t), want, "{mode}: the clip's point is copied under the copy, replacing what was there");
@@ -3455,7 +3457,7 @@ fn a_held_take_is_not_blamed_on_the_record_offset() {
         placement_offset: 100,
         record_offset: 100,
         rate: 48_000,
-        takes: vec![Take { track: t, path: path.clone(), channels: 1, bus: false }],
+        takes: vec![Take { track: t, path: path.clone(), channels: 1, bus: false, input_offset: 0 }],
         new_playlists: false,
         placed: Vec::new(),
         held: Vec::new(),
@@ -3684,4 +3686,107 @@ fn a_midi_take_ends_a_note_held_in_a_time_locked_clip() {
         assert_eq!(held(&e), 0, "time lock {time}, edit lock {edit}: as played");
         assert!(ends(&e).iter().all(|end| *end <= 1_920), "time lock {time}, edit lock {edit}: as played: {:?}", ends(&e));
     }
+}
+
+/// Edit > Trim closes the gap in Shuffle as the Trim tool does: the later clips and their automation move up, on each
+/// selected track. Slip leaves the gap.
+#[test]
+fn the_trim_commands_close_the_gap_in_shuffle() {
+    let spans = [(0, 1000, 0), (1000, 1000, 10_000), (2000, 1000, 20_000)];
+    // (command, its range, the clips after it in Shuffle and in Slip, the file offset of the trimmed clip, the points)
+    let cases = [
+        ("edit.trim_start_to_insertion", (1400, 1400), [(1000, 600), (1600, 1000)], [(1400, 600), (2000, 1000)], 10_400, [1100, 2100]),
+        ("edit.trim_end_to_insertion", (1600, 1600), [(1000, 600), (1600, 1000)], [(1000, 600), (2000, 1000)], 10_000, [1500, 2100]),
+        ("edit.trim_to_selection", (1400, 1600), [(1000, 200), (1200, 1000)], [(1400, 200), (2000, 1000)], 10_400, [1100, 1700]),
+    ];
+    for (command, (from, to), shuffled, slipped, offset, moved) in cases {
+        for (mode, want) in [("shuffle", shuffled), ("slip", slipped)] {
+            let (mut e, t, ids) = long(mode, &spans);
+            let t2 = new_track(&mut e);
+            let s = e.session_mut();
+            let copies: Vec<Clip> = s
+                .track(t)
+                .unwrap()
+                .clips()
+                .to_vec()
+                .into_iter()
+                .map(|mut c| {
+                    c.id = s.new_clip_id();
+                    c
+                })
+                .collect();
+            s.track_mut(t2).and_then(|t| t.playlist_mut()).unwrap().clips = copies;
+            for t in [t, t2] {
+                set_points(&mut e, t, &[1500, 2500]);
+            }
+            let before = e.session().clone();
+            run(&mut e, "edit.select", json!({"tracks": [t.0, t2.0], "start": from, "end": to}));
+            let undo_len = e.undo_history().len();
+            assert_eq!(e.execute(command, &json!({})).unwrap()["trimmed"], 2, "{command} in {mode}");
+            for t in [t, t2] {
+                assert_eq!(clips(&e, t), [(0, 1000), want[0], want[1]], "{command} in {mode}");
+                // The level is the same all along, so only the points that were there are there.
+                assert_eq!(points(&e, t), if mode == "shuffle" { moved } else { [1500, 2500] }, "{command} in {mode}");
+            }
+            assert_eq!(e.session().find_clip(ids[1]).unwrap().1.source_offset(), offset, "{command} in {mode}");
+            assert_eq!(e.undo_history().len(), undo_len + 1, "{command} in {mode}");
+            assert!(e.undo());
+            assert_eq!(e.session().tracks, before.tracks, "{command} in {mode}");
+        }
+    }
+}
+
+/// A locked clip, and what comes after it, stays put when a Trim command closes a gap in Shuffle.
+#[test]
+fn the_trim_commands_stop_at_a_locked_clip_in_shuffle() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0), (3000, 1000, 0)]);
+    e.session_mut().find_clip_mut(ids[2]).unwrap().time_locked = true;
+    run(&mut e, "edit.trim_end_to_insertion", json!({"tracks": [t.0], "at": 600}));
+    assert_eq!(clips(&e, t), [(0, 600), (600, 1000), (2000, 1000), (3000, 1000)]);
+    // The locked clip itself isn't trimmed, and nothing moves.
+    run(&mut e, "edit.trim_start_to_insertion", json!({"tracks": [t.0], "at": 2500}));
+    assert_eq!(clips(&e, t), [(0, 600), (600, 1000), (2000, 1000), (3000, 1000)]);
+}
+
+/// Trimmed to one selection, a clip at each edge of it, and the clips between and after them close up.
+#[test]
+fn trim_to_selection_closes_the_gaps_of_both_edges_in_shuffle() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0), (3000, 1000, 0)]);
+    let out = e.execute("edit.trim_to_selection", &json!({"tracks": [t.0], "start": 300, "end": 2600})).unwrap();
+    assert_eq!(out["trimmed"], 2);
+    assert_eq!(clips(&e, t), [(0, 700), (700, 1000), (1700, 600), (2300, 1000)]);
+    assert_eq!(e.session().find_clip(ids[0]).unwrap().1.source_offset(), 300);
+}
+
+/// A trim inside a crossfade takes both clips to the insertion point and closes the gap once.
+#[test]
+fn a_trim_command_inside_a_crossfade_closes_the_gap_once_in_shuffle() {
+    let spans = [(0, 1100, 0), (900, 1100, 10_000), (2000, 1000, 20_000)];
+    for (command, want) in
+        [("edit.trim_start_to_insertion", [(0, 100), (0, 1000), (1000, 1000)]), ("edit.trim_end_to_insertion", [(0, 1000), (900, 100), (1000, 1000)])]
+    {
+        let (mut e, t, _) = long("shuffle", &spans);
+        assert_eq!(e.execute(command, &json!({"tracks": [t.0], "at": 1000})).unwrap()["trimmed"], 2, "{command}");
+        assert_eq!(clips(&e, t), want, "{command}");
+    }
+}
+
+/// An empty range trims nothing, in Shuffle as in Slip.
+#[test]
+fn trim_to_an_empty_selection_changes_nothing_in_shuffle() {
+    let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
+    let out = e.execute("edit.trim_to_selection", &json!({"tracks": [t.0], "start": 1400, "end": 1400})).unwrap();
+    assert_eq!(out["trimmed"], 0);
+    assert_eq!(clips(&e, t), [(0, 1000), (1000, 1000), (2000, 1000)]);
+}
+
+/// A selection shorter than the crossfade behind it: trimming the end moves the next clip under the start of the
+/// selection, but that clip was not in the selection and keeps all its audio.
+#[test]
+fn trim_to_selection_before_a_long_crossfade_keeps_the_next_clip_whole_in_shuffle() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1250, 0), (750, 1250, 10_000), (2000, 1000, 20_000)]);
+    let out = e.execute("edit.trim_to_selection", &json!({"tracks": [t.0], "start": 500, "end": 700})).unwrap();
+    assert_eq!(out["trimmed"], 1);
+    assert_eq!(clips(&e, t), [(0, 200), (0, 1250), (1250, 1000)]);
+    assert_eq!(e.session().find_clip(ids[1]).unwrap().1.source_offset(), 10_000);
 }
