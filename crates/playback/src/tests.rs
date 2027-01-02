@@ -643,6 +643,25 @@ fn recording_clock_arms_once_only_when_play_starts_with_recording_on() {
     assert!(!audio.started_now);
 }
 
+/// A pass that a note starts (Wait for Note) arms the recording clock as Play does: the callback
+/// that starts it is the one whose first played block an audio take on the shared ASIO clock is
+/// placed by. Its first block plays from past the start point, where the take plan is moved to.
+#[test]
+fn recording_clock_arms_once_when_a_note_starts_the_pass() {
+    let (_, mut audio, tx, _) = spike_session(0);
+    let mut out = [0.0; 64];
+    audio.fill(&mut out, 2);
+    assert!(!audio.started_now);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    audio.fill(&mut out, 2);
+    assert!(!audio.started_now, "armed and waiting: nothing played yet");
+    tx.send(Cmd::PlayFromEvent { id: 0, from: 0, end: None, looped: None, at: 0 }).unwrap();
+    audio.fill(&mut out, 2);
+    assert!(audio.started_now);
+    audio.fill(&mut out, 2);
+    assert!(!audio.started_now);
+}
+
 #[test]
 fn a_spike_in_one_block_among_quiet_ones_reaches_the_ui() {
     // Eight 512-frame blocks per callback, as between two UI polls; the spike is in the 3rd.

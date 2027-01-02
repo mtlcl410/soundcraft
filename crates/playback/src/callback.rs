@@ -955,6 +955,10 @@ impl AudioState {
                     let lag = self.heard_lag(self.session.sample_rate.as_f64(), self.speed());
                     let since = self.midi.as_ref().map_or(0, |f| self.frames_since(f.clock(), at)).saturating_add(lag).min(room);
                     self.break_heard();
+                    // As after a Play: an audio take on the shared ASIO clock is placed by this
+                    // callback's first played block, which plays from the playhead set here
+                    // (where the UI moves the take plan, `event_start`).
+                    self.started_now = self.recording;
                     self.pos = from.saturating_add(since);
                     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                     if let Some(clock) = &mut self.clock {
