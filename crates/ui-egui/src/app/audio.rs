@@ -3017,6 +3017,9 @@ mod audio_input_tests {
             takes: Vec::new(),
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.watch_input();
         assert!(app.engine.transport.recording, "the MIDI take goes on: {}", app.ui.status);

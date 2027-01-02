@@ -9,7 +9,7 @@ use crate::Player;
 use crate::latency::{self, Moment};
 use crate::record::{Recorder, TakeFiles, Trouble};
 use serde_json::{Value, json};
-use soundcraft_engine::io::{self, Recording, Take, TakePlan};
+use soundcraft_engine::io::{self, OverEditLocked, Recording, Take, TakePlan};
 use soundcraft_engine::{Engine, EngineError, file_access};
 use soundcraft_time::{Range, Samples};
 use std::path::{Path, PathBuf};
@@ -51,8 +51,10 @@ fn placed_by(player: &Player, input: &Recorder, start: Samples, rate: f64) -> Sa
 }
 
 /// Record the default audio input onto the record-enabled audio tracks for `seconds`, or to the end
-/// of the timeline selection when that comes first.
-pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) -> Result<Value, EngineError> {
+/// of the timeline selection when that comes first. A take that would change an edit-locked clip
+/// goes as `over` says, as in the window; nobody is asked, so [`OverEditLocked::Ask`] holds it as
+/// [`OverEditLocked::Keep`] does, and the reply lists the takes this pass held.
+pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64, over: OverEditLocked) -> Result<Value, EngineError> {
     let refused = |why: String| EngineError::Disabled(id.into(), why);
     let media_folder = check(e).map_err(refused)??;
     let session_rate = e.session().sample_rate;
@@ -84,7 +86,17 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
     await_output(&player, &devices.stop).map_err(refused)?;
     if devices.stop.asked() {
         let problems = ["stopped before the recording started: nothing was recorded"];
-        return Ok(json!({"clips": [], "from": start, "to": start, "audio_device": null, "audio_input": input.device_name, "problems": problems}));
+        return Ok(json!({
+            "clips": [],
+            "over_edit_locked": over.name(),
+            "held_takes": [],
+            "cut": 0,
+            "from": start,
+            "to": start,
+            "audio_device": null,
+            "audio_input": input.device_name,
+            "problems": problems
+        }));
     }
     let pass = Pass { from: start, end: Some(end), looped: None, punch: Some(Range::new(start, end)), seconds };
     // Before the input is armed: a slow read is no part of the take.
@@ -148,16 +160,39 @@ pub(super) fn record(devices: &Devices, e: &mut Engine, id: &str, seconds: f64) 
         takes,
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     };
+    // As at a Stop in the window: the takes an earlier pass held give way to this pass's, which go
+    // over edit-locked clips by this pass's choice.
+    let session = e.session_arc();
+    e.locked_takes.next_pass(&session);
+    drop(session);
+    e.over_edit_locked = over;
     let (placed, _) = if cut_off { io::finish_recording_cut_off(e, &plan, files) } else { io::finish_recording_keeping(e, &plan, files) };
     problems.extend(placed.load_errors);
     problems.extend(placed.write_errors);
-    if placed.clips.is_empty() {
+    let held = io::held_takes_listed(e.session(), &e.locked_takes.held);
+    let locked = io::edit_locked_names_under_held(e.session(), &e.locked_takes.held);
+    // Worded as the window's status line says it, with the clips named.
+    if !held.is_empty() {
+        let names = locked.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+        let clips = if names.is_empty() { "an edit-locked clip".to_string() } else { format!("the edit-locked clip(s) {names}") };
+        problems.push(format!(
+            "{} take(s) not placed: they would change {clips}. They are held off the timeline, their files in the Clip List (`transport.held_takes`; `transport.place_held_takes` places them while this session is open)",
+            held.len()
+        ));
+    }
+    if placed.clips.is_empty() && e.locked_takes.held.is_empty() {
         problems.push("nothing was recorded".into());
     }
     let clips: Vec<u64> = placed.clips.iter().map(|c| c.0).collect();
     Ok(json!({
         "clips": clips,
+        "over_edit_locked": over.name(),
+        "held_takes": held,
+        "cut": e.locked_takes.cut,
         "from": start,
         "to": end,
         "audio_device": device_name(&player),

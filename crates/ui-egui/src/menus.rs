@@ -901,8 +901,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(id, json!({"value": true}));
         return;
     }
-    if id == "transport.record" {
-        let _ = app.record_from_window();
+    if matches!(id, "transport.record" | "transport.record_ready") {
+        let _ = app.record_from_window(id);
         return;
     }
     // Setup › MIDI › MIDI Studio opens the system's MIDI setup, as Pro Tools does (p.196).
@@ -1069,8 +1069,8 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         return true;
     }
     // Record from the window asks about takes over edit-locked clips, by whichever key.
-    if id == "transport.record" {
-        let _ = app.record_from_window();
+    if matches!(id, "transport.record" | "transport.record_ready") {
+        let _ = app.record_from_window(id);
         return true;
     }
     // The command of an item that opens a window does so from the window command, as the menu item does.

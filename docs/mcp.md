@@ -275,7 +275,12 @@ to set or replace a key signature at a position. Both detail levels of `inspect_
 - Headless, `transport.play` plays and `transport.record` records MIDI for the `seconds` given, and
   the call returns when they are over ([midi-input.md](midi-input.md#5-without-the-window)). On a
   record-enabled audio track `transport.record` records the default audio input, once the session was
-  saved ([cli.md](cli.md#play-and-record-without-the-window)). With automation roots the take's folder
+  saved ([cli.md](cli.md#play-and-record-without-the-window)). An audio take that would change an
+  edit-locked clip goes as `over_edit_locked` says: `keep` (the default) holds it off the timeline,
+  `place` cuts the clip around it, and `ask` holds it as `keep` does, as nobody is there to ask. The
+  reply lists the takes that pass held (`held_takes`, as `transport.held_takes` gives them), and
+  `transport.place_held_takes` places them while the session stays open; after that their files
+  stay in the Clip List. With automation roots the take's folder
   must lie inside a write root and a read root, as the take is read back to be placed. Without
   `seconds` they fail and say they need the open window, as the other commands that start playback or
   recording do. `bounce_mix` renders without it.

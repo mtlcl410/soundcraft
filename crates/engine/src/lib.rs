@@ -247,8 +247,10 @@ pub enum TransportRequest {
     HalfSpeed,
     /// The Record button: from stop, arm the transport (Record Ready) or disarm it again; while
     /// the transport runs, the same as [`TransportRequest::Record`]. `Record` itself records now:
-    /// from stop it starts the pass at once (F12, Cmd+Space), while playing it punches in.
-    RecordReady,
+    /// from stop it starts the pass at once (F12, Cmd+Space), while playing it punches in. It carries
+    /// the choice over edit-locked clips that the pass it starts, or the pass Play starts from the
+    /// Record Ready it arms, is given ([`TransportRequest::Record`]).
+    RecordReady(io::OverEditLocked),
     Scrub(Samples),
     AllNotesOff,
     /// Sound (`velocity` 1..=127) or release (`velocity` 0) `note` on `track`'s instrument, whether
@@ -1074,8 +1076,11 @@ pub struct Engine {
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
     /// What a record pass does with a take that would change an edit-locked clip, as the last
-    /// `transport.record` said.
+    /// `transport.record` or `transport.record_ready` said.
     pub over_edit_locked: io::OverEditLocked,
+    /// The choice over edit-locked clips of the Record Ready that is on ([`TransportStatus::record_ready`]): the pass
+    /// Play starts from it is given this choice then, whatever a request queued in between set `over_edit_locked` to.
+    pub record_ready_choice: io::OverEditLocked,
     /// What placing the last record pass's takes did about locked clips, and the takes it held.
     pub locked_takes: io::LockedTakes,
     /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
@@ -1370,6 +1375,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             over_edit_locked: io::OverEditLocked::default(),
+            record_ready_choice: io::OverEditLocked::default(),
             locked_takes: io::LockedTakes::default(),
             link_record_play_faders: false,
             saved_copy: None,
@@ -1862,7 +1868,9 @@ impl Engine {
             // warning once too often than a take lost without it.
             None => *midi_back,
         };
-        self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
+        // Undo takes back the note of a held take, but not its file.
+        self.locked_takes.unsaved(&self.doc, &self.saved, self.file_replaced)
+            || self.takes.iter().any(|take| there(take) && (self.file_replaced || !self.saved_takes.contains(take) || back(take)))
     }
 
     /// Whether the document changed since `before`, by [`Engine::is_dirty`]'s measure: selecting,
@@ -2945,38 +2953,45 @@ impl Engine {
         self.after_requests().1
     }
 
-    /// (recording, Record Ready, playing) once the requests already waiting for the host have run.
-    fn after_requests(&self) -> (bool, bool, bool) {
-        let start = (self.transport.recording, self.transport.record_ready, self.transport.playing);
-        self.transport_requests.iter().fold(start, |state, r| self.after_request(state, r))
+    /// Whether a take runs once the requests already waiting for the host have run, whether the transport is then in
+    /// Record Ready, and the choice over edit-locked clips of that pass, or of the pass Play would start from that
+    /// Record Ready: a request that starts a pass or arms Record Ready brings its own, one that ends a pass keeps the
+    /// pass's.
+    pub fn pass_choice_after_requests(&self) -> (bool, bool, io::OverEditLocked) {
+        let (recording, ready, _, choice) = self.after_requests();
+        (recording, ready, choice)
     }
 
-    /// The state (recording, Record Ready, playing) once the host has run `r` from `state`.
-    pub(crate) fn after_request(&self, (recording, ready, playing): (bool, bool, bool), r: &TransportRequest) -> (bool, bool, bool) {
+    /// (recording, Record Ready, playing, the choice of that pass or Record Ready) once the requests already waiting
+    /// for the host have run.
+    fn after_requests(&self) -> (bool, bool, bool, io::OverEditLocked) {
         use TransportRequest as R;
-        match r {
-            R::Record(_) | R::RecordInto(..) => (!recording, false, playing || !recording),
+        let t = &self.transport;
+        let choice = if t.record_ready && !t.recording { self.record_ready_choice } else { self.over_edit_locked };
+        let start = (t.recording, t.record_ready, t.playing, choice);
+        self.transport_requests.iter().fold(start, |(recording, ready, playing, choice), r| match r {
+            R::Record(over) | R::RecordInto(_, over) => (!recording, false, playing || !recording, if recording { choice } else { *over }),
             // The Record buttons from stop arm or disarm; otherwise they record as Record does.
-            R::RecordReady if !recording && !playing => (false, !ready, false),
-            R::RecordReady => (!recording, false, true),
-            R::Play | R::PlayFrom(_) if ready => (true, false, true),
-            R::Play | R::PlayFrom(_) => (recording, ready, true),
-            R::TogglePlay if !playing && ready => (true, false, true),
-            R::TogglePlay if !playing => (false, false, true),
-            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => (false, false, false),
+            R::RecordReady(over) if !recording && !playing => (false, !ready, false, if ready { choice } else { *over }),
+            R::RecordReady(over) => (!recording, false, true, if recording { choice } else { *over }),
+            R::Play | R::PlayFrom(_) if ready => (true, false, true, choice),
+            R::Play | R::PlayFrom(_) => (recording, ready, true, choice),
+            R::TogglePlay if !playing && ready => (true, false, true, choice),
+            R::TogglePlay if !playing => (false, false, true, choice),
+            R::Stop | R::Pause | R::TogglePlay | R::ResetSession => (false, false, false, choice),
             // Refused in Record Ready, which stays on (the host refuses one queued after a Record button).
-            R::HalfSpeed if ready && !playing => (recording, ready, playing),
+            R::HalfSpeed if ready && !playing => (recording, ready, playing, choice),
             // These play without recording: they end Record Ready.
-            R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true),
+            R::PlaySelection | R::PlayRange(_) | R::HalfSpeed => (recording, false, true, choice),
             // Destructive Record refuses to cancel, so that take goes on.
             R::CancelTake => {
                 let keeps = recording && self.session().edit.record_mode == "destructive";
-                (keeps, ready, keeps)
+                (keeps, ready, keeps, choice)
             }
             // A jump ends the take. A cue leaves it running.
-            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing),
-            _ => (recording, ready, playing),
-        }
+            R::Locate(_) | R::Step(_) | R::GoToEnd(_) | R::ReturnToZero => (false, ready, playing, choice),
+            _ => (recording, ready, playing, choice),
+        })
     }
 
     /// Whether a take runs that a request already waiting for the host ends, such as a Stop. Until the host has run
@@ -3349,8 +3364,8 @@ impl Engine {
     }
 
     /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
-    /// does (the view, the Edit mode, the locators, live input states and the files of held takes stay as they are now,
-    /// see [`io::LockedTakes::keep_files`]), and the history
+    /// does (the view, the Edit mode, the locators, live input states and the files of held takes stay as
+    /// they are now, see [`io::LockedTakes::keep_files`]), and the history
     /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
     /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
     /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
@@ -3372,6 +3387,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_locators(&cur);
         // As Undo: a held take's file stays (a pass that only held takes makes no step of its own, so the gesture's
         // step can come before it), and so does the note that it is a recording, so closing without saving still
         // warns. No gesture command adds or deletes the playlists a take is held on, so the takes' places stay as
@@ -3386,7 +3402,6 @@ impl Engine {
         if !gone.is_empty() {
             Arc::make_mut(&mut self.takes).extend(gone);
         }
-        self.keep_locators(&cur);
         // As Undo: an insert the gesture changed is taken back.
         self.follow_auditions(&cur, false);
         self.retake_changed_inserts(&cur);

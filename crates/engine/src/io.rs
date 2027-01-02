@@ -516,9 +516,9 @@ pub(crate) use import::{ImportLimit, SessionAudioLimit, WHOLE_READS};
 #[cfg(any(unix, windows))]
 pub use import::{decode_into, decode_link};
 pub(crate) use in_memory::{InMemory, is_short, noted};
-pub(crate) use locked_take::edit_locked_names_per_clip;
 pub use locked_take::{
-    HeldTake, LockedTakes, OverEditLocked, PlacedHeldTakes, edit_locked_names_under_held, edit_locked_under_held, place_held_takes,
+    HeldTake, LockedTakes, OverEditLocked, PlacedHeldTakes, discard_held_takes, edit_locked_names_under_held, edit_locked_under_held,
+    held_takes_listed, place_held_takes,
 };
 pub(crate) use locked_take::{TakesOverLocked, place_take_clips};
 pub use midi::{export_midi, import_midi_bytes};

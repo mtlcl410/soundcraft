@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// What a record pass does with an audio take that would change an edit-locked clip: the
 /// `over_edit_locked` of `transport.record`. A MIDI take does not ask: it is recorded into the clip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OverEditLocked {
     /// Hold the take off the timeline ([`HeldTake`]): what a pass nobody can be asked about does.
@@ -95,6 +95,12 @@ struct History {
     /// The step of Clip List › Clear that Undo took back while the take was looked after again:
     /// Redo of that step clears it once more ([`LockedTakes::redo_clear`]).
     cleared_by: Option<u64>,
+    /// A take still held whose file Clip List › Clear took out of the session: Undo and Redo don't put it back
+    /// ([`LockedTakes::keep_files`]) until Undo of the Clear brings it back ([`LockedTakes::restore_cleared`]).
+    cleared: bool,
+    /// A held loop take and its numbered takes share this mark ([`LockedTakes::keep_loop_takes`]): the numbered
+    /// takes go when Undo or Redo lets the held take go.
+    group: Option<usize>,
 }
 
 impl History {
@@ -127,12 +133,19 @@ impl std::fmt::Debug for History {
 pub struct LockedTakes {
     pub cut: usize,
     pub held: Vec<HeldTake>,
+    /// Held takes recovered after a crash of which only the rest is held, while a part placed before
+    /// the crash (by Stop, or since) is still on the timeline: it can't be taken back as Stop placed it
+    /// (it was changed, moved to another playlist, placed over other clips, placed since, or the plan
+    /// is from before it named the clips), so it stays there.
+    pub split: usize,
     /// Takes held before that no longer are (a later pass ended, or they were placed): only their
     /// files are still looked after.
     earlier: Vec<HeldTake>,
     /// Takes of `earlier` whose file Clip List › Clear took out of the session: Undo of the Clear
     /// brings them back ([`Self::restore_cleared`]).
     cleared: Vec<HeldTake>,
+    /// The marks given so far to held loop takes and their numbered takes.
+    groups: usize,
 }
 
 impl LockedTakes {
@@ -140,8 +153,50 @@ impl LockedTakes {
     /// `s` stay in the Clip List through Undo and Redo.
     pub fn next_pass(&mut self, s: &Session) {
         let in_session = |h: &HeldTake| h.clip.source().zip(h.file.as_deref()).is_some_and(|(id, file)| names_file(s, id, file));
-        self.earlier.extend(std::mem::take(&mut self.held).into_iter().filter(in_session));
+        // A take whose file a Clear took out waits, as an earlier take's does, for Undo of the Clear.
+        let (cleared, held): (Vec<HeldTake>, Vec<HeldTake>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.history.cleared);
+        self.earlier.extend(held.into_iter().filter(in_session));
+        self.cleared.extend(cleared.into_iter().map(|mut h| {
+            h.history.cleared = false;
+            h
+        }));
         self.cut = 0;
+        self.split = 0;
+    }
+
+    /// A pass in `s` held the loop take at `held`: `sources`, the numbered takes and recorder files of its track, are in the Clip List
+    /// though no undo step of the pass may know them (it made none when it placed nothing, and Undo of its step
+    /// keeps the held take). Their files are looked after like that of the take held, and go when it is let go.
+    pub(crate) fn keep_loop_takes(&mut self, s: &Session, held: usize, sources: &[SourceId]) {
+        let known = self.sources();
+        let sources: Vec<&Source> = sources.iter().filter(|id| !known.contains(id)).filter_map(|id| s.source(*id)).collect();
+        let Some(take) = self.held.get_mut(held).filter(|_| !sources.is_empty()) else { return };
+        let group = *take.history.group.get_or_insert_with(|| {
+            self.groups += 1;
+            self.groups
+        });
+        let take = take.clone();
+        for src in sources {
+            let len = i64::try_from(src.frames).unwrap_or(i64::MAX);
+            self.earlier.push(HeldTake {
+                clip: Clip::audio(ClipId(0), src.name.as_str(), src.id, 0, 0, len),
+                file: Some(file_at(s, &src.path).to_string_lossy().into_owned()),
+                history: History { audios: s.pool.get(src.id).cloned().into_iter().collect(), group: Some(group), ..History::default() },
+                ..take.clone()
+            });
+        }
+    }
+
+    /// Whether `s` has the file of a take held now or before whose recording `saved`, the session as last saved, does
+    /// not have (by its audio: an id Undo past the Save freed can name another file there). `replaced`: the file
+    /// saved is another session's since, so it has none of them.
+    pub(crate) fn unsaved(&self, s: &Session, saved: &Session, replaced: bool) -> bool {
+        self.held.iter().chain(&self.earlier).any(|h| {
+            h.clip
+                .source()
+                .zip(h.file.as_deref())
+                .is_some_and(|(id, file)| names_file(s, id, file) && (replaced || same_recording(saved, id, &h.history).is_none()))
+        })
     }
 
     /// The sources of the takes held now or before, whose files [`Self::keep_files`] looks after.
@@ -151,8 +206,13 @@ impl LockedTakes {
 
     /// Clip List › Clear took `sources` out of the session: the files of takes no longer held are
     /// ordinary entries again, so Redo of the Clear takes them out. They are kept apart until Undo
-    /// of the Clear brings the files back ([`Self::restore_cleared`]).
+    /// of the Clear brings the files back ([`Self::restore_cleared`]). A take still held stays held, and
+    /// Undo and Redo leave its file out until Undo of the Clear brings it back.
     pub(crate) fn files_cleared(&mut self, sources: &BTreeSet<SourceId>) {
+        for h in self.held.iter_mut().filter(|h| h.clip.source().is_some_and(|id| sources.contains(&id))) {
+            h.history.cleared = true;
+            h.history.cleared_by = None;
+        }
         let (gone, kept): (Vec<HeldTake>, Vec<HeldTake>) =
             std::mem::take(&mut self.earlier).into_iter().partition(|h| h.clip.source().is_some_and(|id| sources.contains(&id)));
         self.earlier = kept;
@@ -166,9 +226,12 @@ impl LockedTakes {
     /// the takes whose files a Clear took out and `after` names again are looked after once more,
     /// so the next Undo keeps their files.
     pub(crate) fn restore_cleared(&mut self, after: &Session, step: Option<u64>) {
-        let (back, still): (Vec<HeldTake>, Vec<HeldTake>) = std::mem::take(&mut self.cleared)
-            .into_iter()
-            .partition(|h| h.clip.source().zip(h.file.as_deref()).is_some_and(|(id, file)| names_file(after, id, file)));
+        let names = |h: &HeldTake| h.clip.source().zip(h.file.as_deref()).is_some_and(|(id, file)| names_file(after, id, file));
+        for h in self.held.iter_mut().filter(|h| h.history.cleared && names(h)) {
+            h.history.cleared = false;
+            h.history.cleared_by = step;
+        }
+        let (back, still): (Vec<HeldTake>, Vec<HeldTake>) = std::mem::take(&mut self.cleared).into_iter().partition(names);
         self.cleared = still;
         for mut h in back {
             h.history.cleared_by = step;
@@ -179,6 +242,10 @@ impl LockedTakes {
     /// Redo of the step `step` is about to make the document: the takes that Undo of that step,
     /// a Clip List › Clear, brought back are cleared again, and their files go with it.
     pub(crate) fn redo_clear(&mut self, step: u64) {
+        for h in self.held.iter_mut().filter(|h| h.history.cleared_by == Some(step)) {
+            h.history.cleared = true;
+            h.history.cleared_by = None;
+        }
         let (again, kept): (Vec<HeldTake>, Vec<HeldTake>) =
             std::mem::take(&mut self.earlier).into_iter().partition(|h| h.history.cleared_by == Some(step));
         self.earlier = kept;
@@ -203,8 +270,14 @@ impl LockedTakes {
     /// undone before the take was held does a Delete Unused Playlists again when it leaves fewer
     /// playlists.
     pub(crate) fn follow_history(&mut self, before: &Session, after: &Session, undo: bool) {
-        // A track a command deleted before this step is not one the step takes away.
-        self.held.retain(|h| after.track(h.track).is_some() || before.track(h.track).is_none());
+        // A track a command deleted before this step is not one the step takes away. A loop take's numbered takes go
+        // with it.
+        let (kept, gone): (Vec<HeldTake>, Vec<HeldTake>) =
+            std::mem::take(&mut self.held).into_iter().partition(|h| after.track(h.track).is_some() || before.track(h.track).is_none());
+        self.held = kept;
+        let gone: Vec<usize> = gone.iter().filter_map(|h| h.history.group).collect();
+        self.earlier.retain(|h| h.history.group.is_none_or(|g| !gone.contains(&g)));
+        self.cleared.retain(|h| h.history.group.is_none_or(|g| !gone.contains(&g)));
         for h in &mut self.held {
             let (Some(b), Some(a)) = (before.track(h.track), after.track(h.track)) else { continue };
             let (was, now) = (b.playlists.len(), a.playlists.len());
@@ -249,7 +322,8 @@ impl LockedTakes {
     /// undone take whose file left the folder, so the held take was written under its name. When
     /// `after` has the take's own recording under another name (a step from before a Save), the
     /// take follows that entry instead of getting a second one. The held takes whose track went
-    /// are already let go.
+    /// are already let go. The file of a take still held that a Clear took out, and Redo of the Clear takes out again
+    /// ([`Self::redo_clear`]), is not put back.
     pub(crate) fn keep_files(&mut self, before: &Session, after: &mut Arc<Session>) {
         // (the id in `before`, the id in `after`, the name the take takes over there)
         let mut moved: Vec<(SourceId, SourceId, Option<String>)> = Vec::new();
@@ -265,6 +339,7 @@ impl LockedTakes {
                 None => {
                     let (to, file) = match same_recording(after, id, &h.history) {
                         Some(own) => (own.id, Some(file_at(after, &own.path).to_string_lossy().into_owned())),
+                        None if h.history.cleared => continue,
                         None => (put_back(before, after, src, path), None),
                     };
                     moved.push((id, to, file.clone()));
@@ -415,16 +490,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         let (playlist, playlist_name) =
             s.track(track).map_or((0, String::new()), |t| (t.active_playlist, t.playlist().map_or_else(String::new, |p| p.name.clone())));
         let take = locks.report.held.last().map_or(0, |h| h.take + 1);
-        let held = clips.into_iter().map(|clip| HeldTake {
-            file: clip.source().and_then(|id| s.source(id)).map(|src| file_at(s, &src.path).to_string_lossy().into_owned()),
-            track,
-            playlist: Some(playlist),
-            before_deletes: Vec::new(),
-            playlist_name: playlist_name.clone(),
-            take,
-            history: History { audios: clip.source().and_then(|id| s.pool.get(id)).cloned().into_iter().collect(), ..History::default() },
-            clip,
-        });
+        let held = clips.into_iter().map(|clip| held_take(s, track, playlist, &playlist_name, take, clip));
         locks.report.held.extend(held);
         return Vec::new();
     }
@@ -436,6 +502,38 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         }
     }
     ids
+}
+
+/// `clip` held as part of take `take` on `track`, recorded on the playlist at `playlist`, named `playlist_name`.
+fn held_take(s: &Session, track: TrackId, playlist: usize, playlist_name: &str, take: usize, clip: Clip) -> HeldTake {
+    HeldTake {
+        file: clip.source().and_then(|id| s.source(id)).map(|src| file_at(s, &src.path).to_string_lossy().into_owned()),
+        track,
+        playlist: Some(playlist),
+        before_deletes: Vec::new(),
+        playlist_name: playlist_name.to_string(),
+        take,
+        history: History { audios: clip.source().and_then(|id| s.pool.get(id)).cloned().into_iter().collect(), ..History::default() },
+        clip,
+    }
+}
+
+/// The take held at `at` is the rest of a take whose first part, `clips`, Stop placed before the crash: take
+/// those clips back off the playlist the take is held for and hold them before it, as one take, the way Stop
+/// holds a whole take. Only while each is on that playlist as Stop placed it (compared whole); otherwise
+/// nothing changes and `None` is returned. Returns the place of the playlist they were taken from.
+pub(crate) fn hold_placed_part(s: &mut Session, report: &mut LockedTakes, at: usize, clips: &[Clip]) -> Option<usize> {
+    let rest = report.held.get(at)?;
+    let (track, take, name) = (rest.track, rest.take, rest.playlist_name.clone());
+    let (playlist, _) = recorded_on(s, rest)?;
+    let p = s.track_mut(track).and_then(|t| t.playlists.get_mut(playlist))?;
+    if clips.is_empty() || !clips.iter().all(|c| p.clips.contains(c)) {
+        return None;
+    }
+    p.clips.retain(|c| !clips.contains(c));
+    let part: Vec<HeldTake> = clips.iter().map(|c| held_take(s, track, playlist, &name, take, c.clone())).collect();
+    report.held.splice(at..at, part);
+    Some(playlist)
 }
 
 /// The playlist held take `h` was recorded on, and its place among its track's playlists, as
@@ -480,6 +578,19 @@ pub fn edit_locked_names_under_held(s: &Session, held: &[HeldTake]) -> Vec<Strin
         }
     }
     names
+}
+
+/// The held takes as `transport.held_takes` lists them: each clip's track, start, end, kind and the
+/// edit-locked clips placing it would cut now (the names as they are now: a lock or an Undo since the
+/// pass changes what placing would cut).
+pub fn held_takes_listed(s: &Session, held: &[HeldTake]) -> Vec<serde_json::Value> {
+    held.iter()
+        .zip(edit_locked_names_per_clip(s, held))
+        .map(|(h, locked)| {
+            let kind = if h.clip.source().is_some() { "audio" } else { "midi" };
+            serde_json::json!({"track": h.track.0, "start": h.clip.start, "end": h.clip.end(), "kind": kind, "edit_locked": locked})
+        })
+        .collect()
 }
 
 /// For each held clip, the names of the edit-locked clips that placing its take would cut now. None
@@ -576,4 +687,52 @@ pub fn place_held_takes(e: &mut Engine) -> PlacedHeldTakes {
     }
     e.locked_takes.cut += out.cut;
     out
+}
+
+/// Takes back what a pass held over edit-locked clips, for a Cancel Take in its post-roll: held takes are in no step
+/// of the pass, so [`Engine::discard_take`] doesn't reach them. `files` are the pass's. Its takes are held no longer,
+/// and their files leave the document and those Undo and Redo hold. False, changing nothing, when one of them plays by
+/// now: placed on a track, as the room tone or in a plugin.
+pub fn discard_held_takes(e: &mut Engine, files: &[PathBuf]) -> bool {
+    let files: Vec<PathBuf> = files.iter().map(|path| super::record::take_file(path).0).collect();
+    let of_pass = |h: &HeldTake| h.file.as_deref().is_some_and(|file| files.iter().any(|f| super::same_path(f, Path::new(file))));
+    let locked = &e.locked_takes;
+    let own: Vec<(SourceId, String)> = locked
+        .held
+        .iter()
+        .chain(&locked.earlier)
+        .chain(&locked.cleared)
+        .filter(|h| of_pass(h))
+        .filter_map(|h| h.clip.source().zip(h.file.clone()))
+        .collect();
+    let in_doc = |s: &Session| -> Vec<SourceId> { own.iter().filter(|(id, file)| names_file(s, *id, file)).map(|(id, _)| *id).collect() };
+    let plays = |s: &Session| {
+        let here = in_doc(s);
+        let on_track = |t: &Track| {
+            let mut clips = t.playlists.iter().flat_map(|p| &p.clips).filter_map(Clip::source);
+            clips.any(|id| here.contains(&id)) || crate::plugin_sources(t).any(|id| here.contains(&id))
+        };
+        s.room_tone.is_some_and(|tone| here.contains(&tone.source)) || s.tracks.iter().any(on_track)
+    };
+    if std::iter::once(e.session()).chain(e.kept_docs()).any(plays) {
+        return false;
+    }
+    let history = e.undo.iter_mut().chain(&mut e.redo).map(|h| (&mut h.doc, &mut h.takes));
+    for (doc, takes) in history.chain(std::iter::once((&mut e.doc, &mut e.takes))) {
+        let gone = in_doc(doc);
+        if gone.is_empty() {
+            continue;
+        }
+        let s = Arc::make_mut(doc);
+        s.sources.retain(|src| !gone.contains(&src.id));
+        for id in &gone {
+            s.pool.remove(*id);
+        }
+        Arc::make_mut(takes).retain(|t| t.source.is_none_or(|id| !gone.contains(&id)));
+    }
+    e.locked_takes.held.retain(|h| !of_pass(h));
+    e.locked_takes.earlier.retain(|h| !of_pass(h));
+    e.locked_takes.cleared.retain(|h| !of_pass(h));
+    e.revision = e.revision.wrapping_add(1);
+    true
 }

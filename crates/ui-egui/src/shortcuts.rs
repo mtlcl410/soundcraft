@@ -1041,7 +1041,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         && let Some(id) = space_command(m, mac)
     {
         // Record from the window asks about takes over edit-locked clips.
-        let _ = if id == "transport.record" { app.record_from_window() } else { app.run(id, json!({})) };
+        let _ = if matches!(id, "transport.record" | "transport.record_ready") { app.record_from_window(id) } else { app.run(id, json!({})) };
         return true;
     }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
@@ -1093,7 +1093,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         Key::F12 if plain && keeps_default("transport.record") => {
-            let _ = app.record_from_window();
+            let _ = app.record_from_window("transport.record");
             true
         }
         Key::F1 | Key::F2 | Key::F3 | Key::F4 if plain => {

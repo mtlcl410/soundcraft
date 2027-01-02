@@ -3476,6 +3476,9 @@ fn a_file_drop_never_covers_a_take_that_is_still_being_finished() {
         takes: vec![Take { track: audio, path: take, channels: 2, bus: false }],
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     });
     app.engine.transport.recording = true;
     app.stop_play();
@@ -6398,6 +6401,9 @@ fn recover_keeps_a_plugin_change_beside_an_unplaced_take() {
         takes: Vec::new(),
         new_playlists: false,
         placed: Vec::new(),
+        held: Vec::new(),
+        over_edit_locked: None,
+        placed_clips: Vec::new(),
     });
     // Busy once more, then it gives its settings.
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;

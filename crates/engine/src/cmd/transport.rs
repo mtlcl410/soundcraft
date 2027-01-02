@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number, over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. `over_edit_locked` is what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on. Returns the choice in effect for the pass the call starts or ends", always, record),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{seconds?: number, over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — without the window (`soundcraft-cli`, headless MCP) `seconds` is required: MIDI from the connected devices is recorded that long, or to the end of the timeline selection (the edit selection while linked), onto the record-enabled MIDI and instrument tracks. The default audio input is recorded onto record-enabled audio tracks the same way, in a saved session, without Loop Record or pre- and post-roll. `over_edit_locked` is what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass, once no other dialog is open. Without the window ask holds it as keep does, and the reply lists the takes this pass held (`held_takes`, as transport.held_takes gives them) with a problem that names the edit-locked clips, and counts the parts of takes that cut a locked clip (`cut`); a MIDI pass's reply has `over_edit_locked` and `cut` too. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way, as does any other clip over that range (one laid over the locked clip), which is cut around the take. A muted edit-locked MIDI clip does not play, so it is left whole and the take goes over it. A clip with both locks counts as edit-locked; a time-locked clip that is not edit-locked is always cut around the take. Returns the choice in effect for the pass the call starts or ends. The reply's `warnings` name the armed audio tracks that can't be recorded, and say when a Record during playback leaves the audio tracks out because no punch mode is on", always, record),
         cmd!(noundo "transport.cancel_take", "Cancel Record Take", [], Some("Cmd+."), "{} — while recording or in the post-roll after a punch-out, stops and discards the take (Loop Record: every pass); while only playing, stops; stopped, does nothing. Only the person may send it", always, |e, _| cancel_take(e)),
         cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio: a MIDI take is never held) and the edit-locked clips placing them would cut now (none for a take that would be left out). A take is held until it is placed, the next record pass ends or the session is replaced; once held, its file stays in the Clip List through Undo and Redo until the session is replaced (Clip List › Clear ends that for a take no longer held); Undo or Redo that takes a held take's track away lets that take and its file go", always, held_takes),
         cmd!(
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         // The Record buttons: from stop they arm (Record Ready); `transport.record` records now.
-        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{} — from stop, arms or disarms the transport (Play starts the pass); while playing or recording, as transport.record", always, |e, _| record_ready(e)),
+        cmd!(noundo "transport.record_ready", "Record Ready", [], None, "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — from stop, arms or disarms the transport (Play starts the pass, with this choice over edit-locked clips as transport.record gives it); while playing or recording, as transport.record. Returns the choice for the pass that would run, or the Record Ready that would be on, once the waiting requests have run (the window can still refuse to arm): `over_edit_locked`, with `warnings` as transport.record; disarming or ending a pass returns {}", always, record_ready),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{} — refused in Record Ready (half-speed recording is not available yet)", always, |e, _| {
             // Armed, it would be a half-speed pass: refused, so scripts see it too.
             if e.record_ready_on() {
@@ -63,15 +63,6 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(status)
         }),
     ]
-}
-
-/// `seconds` of Play and Record is for a caller without the window, which runs the devices itself
-/// and never comes here with it. The window goes on until Stop, and says so.
-fn only_without_window(id: &str, p: &Value) -> Result<()> {
-    if p.get("seconds").is_some() {
-        return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
-    }
-    Ok(())
 }
 
 fn audition(e: &mut Engine, params: &Value) -> Result<Value> {
@@ -100,24 +91,26 @@ fn audition(e: &mut Engine, params: &Value) -> Result<Value> {
     Ok(json!({"from": from, "to": to}))
 }
 
-/// Queue a Record. Its reply warns of the record-enabled audio tracks that can't be recorded, and of a
-/// punch-in during playback that leaves the audio tracks out: only the punch modes punch audio in on the fly.
-/// Judged by where the transport will be once the requests already waiting have run.
+/// `seconds` of Play and Record is for a caller without the window, which runs the devices itself
+/// and never comes here with it. The window goes on until Stop, and says so.
+fn only_without_window(id: &str, p: &Value) -> Result<()> {
+    if p.get("seconds").is_some() {
+        return Err(bad(id, "`seconds` is for playing or recording without the window; here `transport.stop` ends it"));
+    }
+    Ok(())
+}
+
+/// Queue a Record with its choice over edit-locked clips. Its reply warns of the record-enabled audio tracks that
+/// can't be recorded, and of a punch-in during playback that leaves the audio tracks out.
 fn record(e: &mut Engine, p: &Value) -> Result<Value> {
     only_without_window("transport.record", p)?;
-    let over = match p.get("over_edit_locked") {
-        None => OverEditLocked::default(),
-        Some(v) => v
-            .as_str()
-            .and_then(OverEditLocked::parse)
-            .ok_or_else(|| bad("transport.record", "`over_edit_locked` must be \"keep\", \"place\" or \"ask\""))?,
-    };
+    let over = over_edit_locked("transport.record", p)?;
     let skips_audio =
         super::midi::plays_on(e) && !e.records_on() && crate::io::records_audio(e) && !super::options::punches_audio_on_the_fly(&e.session().edit);
     // The call that starts the pass chooses; one that ends it (a punch-out) keeps that choice. The
     // request carries the choice, and the host gives it to the pass when the request starts one: a
     // Stop queued before it ends the running pass first, with that pass's choice.
-    let (running, choice) = pass_after_queue(e);
+    let (running, _, choice) = e.pass_choice_after_requests();
     if !running && !e.transport.recording {
         e.over_edit_locked = over;
     }
@@ -135,39 +128,16 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// Whether a record pass runs once the host has taken the requests queued so far, and the choice
-/// over edit-locked clips it then has. It follows [`Engine::records_on`]: a Stop, a Pause, Play/Stop, a session
-/// reset, a jump and a cancel that is not refused end a pass; a Record, a Record button that records, or a Play in
-/// Record Ready ends one or starts one. A Record starts it with its own choice, a Play in Record Ready with the
-/// choice in force when it was armed.
-fn pass_after_queue(e: &Engine) -> (bool, OverEditLocked) {
-    let mut state = (e.transport.recording, e.transport.record_ready, e.transport.playing);
-    let mut choice = e.over_edit_locked;
-    for r in &e.transport_requests {
-        let next = e.after_request(state, r);
-        if !state.0
-            && next.0
-            && let TransportRequest::Record(over) | TransportRequest::RecordInto(_, over) = r
-        {
-            choice = *over;
-        }
-        state = next;
+/// The choice over edit-locked clips that `transport.record` or `transport.record_ready` (`id`) asks for in `p`.
+fn over_edit_locked(id: &str, p: &Value) -> Result<OverEditLocked> {
+    match p.get("over_edit_locked") {
+        None => Ok(OverEditLocked::default()),
+        Some(v) => v.as_str().and_then(OverEditLocked::parse).ok_or_else(|| bad(id, "`over_edit_locked` must be \"keep\", \"place\" or \"ask\"")),
     }
-    (state.0, choice)
 }
 
 fn held_takes(e: &mut Engine, _: &Value) -> Result<Value> {
-    // The names as they are now: a lock or an Undo since the pass changes what placing would cut.
-    let held = &e.locked_takes.held;
-    let takes: Vec<Value> = held
-        .iter()
-        .zip(crate::io::edit_locked_names_per_clip(e.session(), held))
-        .map(|(h, locked)| {
-            let kind = if h.clip.source().is_some() { "audio" } else { "midi" };
-            json!({"track": h.track.0, "start": h.clip.start, "end": h.clip.end(), "kind": kind, "edit_locked": locked})
-        })
-        .collect();
-    Ok(json!({"takes": takes}))
+    Ok(json!({"takes": crate::io::held_takes_listed(e.session(), &e.locked_takes.held)}))
 }
 
 fn has_held_takes(e: &Engine) -> std::result::Result<(), String> {
@@ -183,19 +153,18 @@ fn place_held(e: &mut Engine, _: &Value) -> Result<Value> {
 }
 
 /// The Record buttons: they name the tracks that can't be recorded, as Record does, unless they only disarm.
-fn record_ready(e: &mut Engine) -> Result<Value> {
-    // A pass that Play then starts (or a Record button that records now) has the default choice over edit-locked clips,
-    // as a `transport.record` without one; a running pass keeps its own.
-    let (running, choice) = pass_after_queue(e);
+fn record_ready(e: &mut Engine, p: &Value) -> Result<Value> {
+    let over = over_edit_locked("transport.record_ready", p)?;
+    // As for `transport.record`: the call that starts a pass, or arms the Record Ready that Play starts one from,
+    // chooses; one that ends a pass keeps its choice.
+    let (running, _, _) = e.pass_choice_after_requests();
     if !running && !e.transport.recording {
-        e.over_edit_locked = OverEditLocked::default();
+        e.over_edit_locked = over;
     }
-    e.transport_requests.push(TransportRequest::RecordReady);
-    if e.records_on() || e.record_ready_on() {
-        let chosen = if running { choice } else { OverEditLocked::default() };
-        Ok(super::mix::with_refused_takes(e, json!({"over_edit_locked": chosen.name()})))
-    } else {
-        Ok(json!({}))
+    e.transport_requests.push(TransportRequest::RecordReady(over));
+    match e.pass_choice_after_requests() {
+        (records, ready, choice) if records || ready => Ok(super::mix::with_refused_takes(e, json!({"over_edit_locked": choice.name()}))),
+        _ => Ok(json!({})),
     }
 }
 

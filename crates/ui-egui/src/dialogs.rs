@@ -1820,19 +1820,6 @@ fn place_takes_question_is_stale(app: &SoundApp, d: &Dialog) -> bool {
         || *under != soundcraft_engine::io::edit_locked_under_held(app.engine.session(), &app.engine.locked_takes.held)
 }
 
-/// Closes the Place Take question `d` when it is stale ([`place_takes_question_is_stale`]). True when it did.
-fn close_stale_place_takes(app: &mut SoundApp, ctx: &egui::Context, d: &Dialog) -> bool {
-    if !place_takes_question_is_stale(app, d) {
-        return false;
-    }
-    no_dialog_open(app, ctx);
-    // A later pass may have asked for its own question.
-    if app.dialogs.place_takes_due {
-        ctx.request_repaint();
-    }
-    true
-}
-
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -1856,7 +1843,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         no_dialog_open(app, ctx);
         return;
     };
-    if close_stale_place_takes(app, ctx, &d) {
+    if place_takes_question_is_stale(app, &d) {
+        no_dialog_open(app, ctx);
+        // A later pass may have asked for its own question.
+        wake_due_place_takes(app, ctx);
         return;
     }
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
@@ -4871,6 +4861,67 @@ mod tests {
         assert_eq!(app.engine.locked_takes.held, held, "the take is still held");
     }
 
+    /// A later pass whose long take is still being finished takes the place of the held takes: the question about them
+    /// closes instead of letting Place put the later take on the timeline, and Held Takes answers with the later take.
+    #[test]
+    fn place_take_question_closes_while_a_later_long_take_is_finished() {
+        for ask in ["place", "held_takes"] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx, true);
+            let dir = std::env::temp_dir().join(format!("soundcraft-place-finishing-{ask}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let media = dir.join("Stage");
+            std::fs::create_dir_all(&media).unwrap();
+            let (e, _) = held_audio_take(&dir, &[(0, 96_000)], 1, (48_000, 24_000));
+            let track = e.session().tracks[0].id;
+            let mut app = SoundApp::new(e, None, crate::Services::default());
+            app.autosave_dir = Some(dir.join("Autosave"));
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            assert!(app.dialogs.open_place_takes(&app.engine));
+            dialog_frame(&ctx, &mut app, vec![]);
+            tab_to_place(&ctx, &mut app);
+            let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+            let before = clips(&app);
+            // The control port starts and ends a pass under the question.
+            let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Long_01.wav"));
+            let frames = crate::app::playback::FINISH_IN_BACKGROUND / 4;
+            let header = soundcraft_engine::io::take_header(&take, 48_000, 1, frames).unwrap();
+            let len = header.len() as u64 + frames * 4;
+            std::fs::write(&take, header).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&take).unwrap().set_len(len).unwrap();
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 24_000,
+                pass: None,
+                punch: None,
+                placement_offset: 0,
+                record_offset: 0,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take, channels: 1, bus: false }],
+                new_playlists: false,
+                placed: Vec::new(),
+                held: Vec::new(),
+                over_edit_locked: None,
+                placed_clips: Vec::new(),
+            });
+            app.engine.transport.recording = true;
+            app.stop_play();
+            assert!(app.finishing.is_some(), "the long take is still being finished");
+            if ask == "place" {
+                dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+                assert!(app.dialogs.open.is_none(), "the question closes");
+            } else {
+                let held = app.run("transport.held_takes", json!({})).unwrap();
+                assert_eq!(held["takes"][0]["start"], 24_000, "{held}");
+            }
+            app.finish_waiting_pass();
+            assert_eq!(clips(&app), before, "{ask}: nothing was placed");
+            assert_eq!(app.engine.locked_takes.held[0].clip.start, 24_000, "{ask}: the later take is held");
+            app.close_autosave();
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// After Place, the status line says how many clips were placed and how many takes were left out (their track,
     /// playlist or file is gone), and claims a cut only when a placed take cut an edit-locked clip.
     #[test]
@@ -4985,6 +5036,9 @@ mod tests {
             takes: vec![soundcraft_engine::io::Take { track, path: later, channels: 1, bus: false }],
             new_playlists: false,
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         });
         app.engine.transport.recording = true;
         app.stop_play();

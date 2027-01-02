@@ -166,6 +166,9 @@ impl Loopback {
             takes: vec![io::Take { track: target, path, channels: 1, bus: false }],
             new_playlists: looped.is_some(),
             placed: Vec::new(),
+            held: Vec::new(),
+            over_edit_locked: None,
+            placed_clips: Vec::new(),
         };
         let placed = io::place_recording(&mut engine, &plan, done);
         assert!(placed.load_errors.is_empty() && placed.write_errors.is_empty(), "{placed:?}");
