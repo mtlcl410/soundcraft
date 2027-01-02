@@ -283,6 +283,7 @@ impl SoundApp {
             note_start: None,
             record_ready_asked: None,
             note_lead: None,
+            loop_lead: 0,
             quit_requested: false,
             take_at_quit: false,
             quit_keeps_work: false,

@@ -1424,6 +1424,9 @@ pub struct SoundApp {
     /// until the audio engine says how far past the start point it started the playhead.
     /// Holds the delay measured here, for a pass stopped before that.
     note_lead: Option<i64>,
+    /// Wait for Note: how much silence the takes of a loop pass that a MIDI event started open
+    /// with, in session samples. 0 for any other pass.
+    loop_lead: i64,
     pub quit_requested: bool,
     /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
     /// autosave also when its tail ends, and the take is placed, before the window closes.

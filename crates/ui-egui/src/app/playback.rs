@@ -724,7 +724,7 @@ impl SoundApp {
     /// `transport.record` is refused while a bounce renders or a session is being read, before it gets here. The
     /// Record buttons (from stop or while playing), and Play in Record Ready, are refused here: the same words, and
     /// Record Ready stays as it is.
-    fn refuse_while_bouncing_or_opening(&mut self) -> bool {
+    pub(super) fn refuse_while_bouncing_or_opening(&mut self) -> bool {
         let why = if crate::bounce::under_way(self) {
             crate::bounce::before_recording()
         } else if self.opening.busy() {
@@ -1112,6 +1112,7 @@ impl SoundApp {
         let new_playlists = self.ui.loop_record_new_playlists;
         let record_offset = self.take_record_offset();
         let placement_offset = Samples::default().saturating_sub(record_offset);
+        self.loop_lead = 0;
         self.pass_moved = false;
         self.pass_ended = false;
         self.record_alignment_pending = false;
@@ -1314,9 +1315,10 @@ impl SoundApp {
     /// playback the sample at `start` is heard once a round: the round the take began in counts.
     /// Only when nothing was latched (no output stamp yet) is it projected from the latest output,
     /// in a loop to the round nearest the capture, which is right while the take's offset is
-    /// under half a round.
+    /// under half a round. The silence a loop take opens with (`loop_lead`) was not captured, so
+    /// the take is timed from where that ends.
     fn placement_offset(&self, start: Samples, looped: Option<Range>, record_offset: Samples) -> Samples {
-        self.placement_offset_logged(start, looped, record_offset, true)
+        self.placement_offset_logged(start.saturating_add(self.loop_lead), looped, record_offset, true)
     }
 
     /// Whether a take started from stop can be placed by the ASIO output's callback clock it shares

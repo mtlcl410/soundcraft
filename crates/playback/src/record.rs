@@ -823,6 +823,15 @@ impl TestInput {
         self.shared.deliver(block, self.channels);
     }
 
+    /// [`Self::send`] of a block whose first frame was captured `at`, from a device that reports
+    /// this latency: a take that begins with it is placed by both.
+    pub fn send_captured(&self, block: &[f32], at: Instant, latency: Duration) {
+        if self.shared.armed.load(Ordering::Acquire) {
+            self.shared.latch_first_capture(at, None, Some(latency));
+        }
+        self.send(block);
+    }
+
     /// The input stream's own callback, come at `called` with this block, once the take writer is
     /// less than half a second behind.
     #[cfg(test)]

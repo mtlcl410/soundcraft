@@ -196,6 +196,11 @@ impl SoundApp {
     /// The event that arrived at `at` starts the pass, as Play would. The pre-roll is skipped:
     /// the player's note is the start, so there is nothing to count in.
     fn start_on_note(&mut self, feed: Arc<MidiFeed>, at: i64) {
+        // As Play in Record Ready: refused, and the wait goes on with the next event.
+        if self.refuse_while_bouncing_or_opening() {
+            feed.stop_waiting();
+            return;
+        }
         self.note_start = Some(at);
         self.start_recording(None);
         self.note_start = None;
@@ -265,6 +270,7 @@ impl SoundApp {
             }
             return;
         }
+        self.loop_lead = lead;
         // At the rate the takes are recorded at.
         let Some(r) = &self.recorder else { return };
         let hz = i128::from(self.engine.session().sample_rate.hz());
@@ -420,6 +426,57 @@ mod tests {
             if let Some(dir) = &app.fallback_take_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
+        }
+    }
+
+    /// The silence the take of such a loop pass opens with counts once: the devices' timing places
+    /// the take from where the captured sound begins, so a sound is where it was played.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn the_devices_timing_places_a_loop_take_after_the_silence_it_opens_with() {
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::latent_for_tests(engine.session_arc(), ms(20));
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        app.run("track.new", json!({"name": "Vox", "kind": "audio", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap();
+        let tracks: Vec<u64> = app.engine.session().tracks.iter().map(|t| t.id.0).collect();
+        app.run("mix.record_arm", json!({"tracks": tracks, "value": true})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.attach_midi(app.player.as_ref().unwrap());
+        let edit = &mut app.engine.session_mut().edit;
+        edit.loop_record = true;
+        edit.selection = Range::new(48_000, 96_000);
+        edit.timeline_selection = edit.selection;
+        app.recorder = Some(Recorder::without_device(48_000, 1));
+        let input = app.recorder.as_ref().unwrap().test_input();
+        app.run("options.wait_for_note", json!({"value": true})).unwrap();
+        app.run("transport.record_ready", json!({})).unwrap();
+        let ctx = egui::Context::default();
+        app.handle_transport(0.0);
+        app.service_wait_for_note(&ctx);
+        assert!(app.waiting_for_note(), "{}", app.ui.status);
+        // The key, seen 100 ms later, and a sound a quarter of a second after it.
+        let key = Instant::now();
+        let feed = std::sync::Arc::clone(app.midi_inputs.as_ref().unwrap().feed());
+        feed.receive(feed.ports().assign("Keys"), &[0x90, 60, 100]);
+        std::thread::sleep(ms(100));
+        for block in 0u32..60 {
+            app.handle_transport(0.01);
+            app.service_wait_for_note(&ctx);
+            let at = key + ms(100) + ms(10) * block;
+            std::thread::sleep((at + ms(10)).saturating_duration_since(Instant::now()));
+            let sound = if block == 15 { 1.0 } else { 0.0 };
+            input.send_captured(&std::array::from_fn::<f32, 480, _>(|n| if n == 0 { sound } else { 0.0 }), at, ms(10));
+        }
+        assert!(app.engine.transport.recording, "{}", app.ui.status);
+        let take = app.take_plan.as_ref().unwrap().takes[0].path.clone();
+        app.stop_play();
+        let got = pulses(&app, &take);
+        assert!(matches!(got.as_slice(), [(0, at)] if (at - 60_000).abs() < 960), "{got:?}");
+        if let Some(dir) = &app.fallback_take_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

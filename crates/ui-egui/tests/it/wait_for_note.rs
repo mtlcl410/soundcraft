@@ -534,3 +534,23 @@ fn plain_record_ready_stays_through_a_setup_dialog() {
     h.run_steps(3);
     assert_eq!(state(&mut h), (false, false, false), "{}", h.state().ui.status);
 }
+
+/// A note starts no pass while a bounce renders, as Play in Record Ready doesn't. The wait goes on,
+/// and a note after the bounce starts the pass.
+#[test]
+fn a_note_while_a_bounce_renders_records_nothing_and_the_wait_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, _) = armed();
+    h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
+    click(&mut h, "transport.record_ready");
+    let mix = json!({"path": dir.path().join("Mix.wav"), "start": 0, "end": RATE * 3600});
+    assert!(soundcraft_ui_egui::bounce::start(h.state_mut(), &mix));
+    play(&mut h, "Keys", &[0x90, 60, 100]);
+    assert!(h.state().bounce.is_some(), "the bounce still renders");
+    assert_eq!(state(&mut h), (true, true, false), "{}", h.state().ui.status);
+    h.state_mut().bounce = None;
+    h.run_steps(3);
+    assert_eq!(state(&mut h), (true, true, false), "the note during the bounce starts nothing later");
+    play(&mut h, "Keys", &[0x90, 62, 100]);
+    assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
+}

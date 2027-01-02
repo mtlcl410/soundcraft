@@ -1288,6 +1288,9 @@ impl Player {
                 last = now;
                 let n = (frames * 2).min(buf.len());
                 if let Some(b) = buf.get_mut(..n) {
+                    // Timed as a device's callback when it stands in for one with a known latency
+                    // ([`Player::latent_for_tests`]).
+                    state.callback_at = state.shared.output_latency.get().map(|_| now);
                     let shared = Arc::clone(&state.shared);
                     guarded_block(&failed, &shared, b, |b| state.fill(b, 2));
                 }
