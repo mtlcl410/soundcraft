@@ -710,7 +710,7 @@ impl SoundApp {
             return;
         }
         self.engine.transport.record_ready = true;
-        self.engine.over_edit_locked = over;
+        self.engine.record_ready_choice = over;
         log::info!("Record Ready on");
         self.ui.status = crate::localization::text(RECORD_READY).into();
     }
@@ -730,10 +730,11 @@ impl SoundApp {
         true
     }
 
-    /// Play in Record Ready: start the pass (into `asked`, or as Record would from here).
+    /// Play in Record Ready: start the pass (into `asked`, or as Record would from here), with the choice over
+    /// edit-locked clips the Record Ready was armed with.
     fn start_ready_pass(&mut self, asked: Option<Range>) {
         if !self.refuse_while_bouncing_or_opening() {
-            self.start_recording(asked);
+            self.start_record_pass(self.engine.record_ready_choice, asked);
         }
     }
 

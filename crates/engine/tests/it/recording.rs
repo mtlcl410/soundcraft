@@ -271,9 +271,15 @@ fn record_ready_carries_the_choice_over_edit_locked_clips() {
     assert_eq!(out["over_edit_locked"], "ask", "a punch-out keeps the pass's choice: {out}");
     // The host armed Record Ready with `place`: Play starts that pass with it.
     e.transport_requests.clear();
-    (e.transport.record_ready, e.over_edit_locked) = (true, OverEditLocked::Place);
+    (e.transport.record_ready, e.record_ready_choice) = (true, OverEditLocked::Place);
     e.execute("transport.play", &json!({})).unwrap();
     assert_eq!(e.pass_choice_after_requests(), (true, false, OverEditLocked::Place));
+    // A Record queued behind a Stop sets the next pass's choice at once; Play in that Record Ready keeps its own.
+    e.transport_requests.clear();
+    for (id, p) in [("transport.play", json!({})), ("transport.stop", json!({})), ("transport.record", json!({"over_edit_locked": "keep"}))] {
+        e.execute(id, &p).unwrap();
+    }
+    assert_eq!((e.over_edit_locked, e.record_ready_choice), (OverEditLocked::Keep, OverEditLocked::Place));
     e.transport_requests.clear();
     // Pressed again from stop it only disarms; a choice it doesn't know is refused, queuing nothing.
     assert_eq!(e.execute("transport.record_ready", &json!({"over_edit_locked": "keep"})).unwrap(), json!({}));

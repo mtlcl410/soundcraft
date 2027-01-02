@@ -259,13 +259,17 @@ fn no_pass_starts_from_record_ready_while_a_bounce_renders() {
 }
 
 /// The Record buttons ask about a take over an edit-locked clip, as the Record keys do: the pass that Play starts
-/// from the Record Ready they arm has that choice, and so does one they punch in while playing.
+/// from the Record Ready they arm has that choice (whatever a request queued meanwhile set), and so does one they punch
+/// in while playing.
 #[test]
 fn the_record_buttons_ask_about_takes_over_edit_locked_clips() {
     use soundcraft_engine::io::OverEditLocked;
     let mut h = armed();
     click(&mut h, "transport.record_ready");
     assert_eq!(state(&mut h), (true, false, false));
+    // A control client's Record queued behind a Stop sets the next pass's choice at once: Play in this Record
+    // Ready still starts the pass with the buttons' choice.
+    h.state_mut().engine.over_edit_locked = OverEditLocked::Place;
     click(&mut h, "transport.play");
     assert_eq!(state(&mut h), (false, true, true), "{}", h.state().ui.status);
     assert_eq!(h.state().engine.over_edit_locked, OverEditLocked::Ask, "from Record Ready");

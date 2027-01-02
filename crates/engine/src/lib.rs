@@ -1067,6 +1067,9 @@ pub struct Engine {
     /// What a record pass does with a take that would change an edit-locked clip, as the last
     /// `transport.record` or `transport.record_ready` said.
     pub over_edit_locked: io::OverEditLocked,
+    /// The choice over edit-locked clips of the Record Ready that is on ([`TransportStatus::record_ready`]): the pass
+    /// Play starts from it is given this choice then, whatever a request queued in between set `over_edit_locked` to.
+    pub record_ready_choice: io::OverEditLocked,
     /// What placing the last record pass's takes did about locked clips, and the takes it held.
     pub locked_takes: io::LockedTakes,
     /// Preferences › Operation › Link Record and Play Faders (see [`record_level`]).
@@ -1361,6 +1364,7 @@ impl Engine {
             last_selection: None,
             imports: Vec::new(),
             over_edit_locked: io::OverEditLocked::default(),
+            record_ready_choice: io::OverEditLocked::default(),
             locked_takes: io::LockedTakes::default(),
             link_record_play_faders: false,
             saved_copy: None,
@@ -2939,7 +2943,9 @@ impl Engine {
     /// for the host have run.
     fn after_requests(&self) -> (bool, bool, bool, io::OverEditLocked) {
         use TransportRequest as R;
-        let start = (self.transport.recording, self.transport.record_ready, self.transport.playing, self.over_edit_locked);
+        let t = &self.transport;
+        let choice = if t.record_ready && !t.recording { self.record_ready_choice } else { self.over_edit_locked };
+        let start = (t.recording, t.record_ready, t.playing, choice);
         self.transport_requests.iter().fold(start, |(recording, ready, playing, choice), r| match r {
             R::Record(over) | R::RecordInto(_, over) => (!recording, false, playing || !recording, if recording { choice } else { *over }),
             // The Record buttons from stop arm or disarm; otherwise they record as Record does.
