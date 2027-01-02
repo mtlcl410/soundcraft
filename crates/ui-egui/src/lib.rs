@@ -968,6 +968,10 @@ pub struct SoundApp {
     record_heard_lag: Option<Samples>,
     /// A record pass whose input waits to be armed (`SoundApp::poll_arming`).
     record_arming: Option<WaitingPass>,
+    /// The playback range when Record was pressed for the pass waiting to be armed (`record_arming`), also through a
+    /// pass planned again: the one the pass started with, so a selection moved or cued during the wait is kept at
+    /// Stop, as one moved during the pass is (`record_selection`).
+    arming_selection: Option<Range>,
     /// Whether a Stop the user asked for kept `take_plan` (a take Stop couldn't read), so recovery
     /// places it by the Stop's rule; false for a plan a stop nobody asked for kept.
     take_plan_stopped: bool,

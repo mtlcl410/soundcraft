@@ -71,6 +71,7 @@ impl SoundApp {
             drawing_separate_mix: false,
             record_heard_lag: None,
             record_arming: None,
+            arming_selection: None,
             take_plan_stopped: false,
             last_take_kept: false,
             punch: None,

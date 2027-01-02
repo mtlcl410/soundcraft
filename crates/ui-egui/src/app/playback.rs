@@ -849,6 +849,8 @@ impl SoundApp {
         if self.record_arming.is_some() {
             return;
         }
+        // A new press: no pass planned again carries its selection.
+        self.arming_selection = None;
         // Whether this is a pass from stop is decided now, at the press: a pass that waits to be
         // armed stays one when Play is pressed meanwhile.
         self.request_pass(asked, !self.is_playing());
@@ -955,6 +957,8 @@ impl SoundApp {
                     // A pass from stop keeps the range it was pressed with: its MIDI take began there
                     // at the press, and a selection or insertion point moved during the wait doesn't move it.
                     let asked = asked.or_else(|| from_stop.then(|| soundcraft_engine::playback_range(self.engine.session())));
+                    // Kept through a pass planned again (`poll_arming`).
+                    self.arming_selection.get_or_insert_with(|| soundcraft_engine::playback_range(self.engine.session()));
                     self.record_arming = Some(crate::WaitingPass { takes, asked, from_stop, inputs });
                     return;
                 }
@@ -1088,7 +1092,9 @@ impl SoundApp {
         if midi_owed || waiting.inputs != self.armed_audio_inputs() {
             let (asked, from_stop) = (waiting.asked, waiting.from_stop);
             self.record_arming = Some(waiting);
+            let pressed = self.arming_selection;
             self.cancel_arming();
+            self.arming_selection = pressed;
             self.request_pass(asked, from_stop);
             return;
         }
@@ -1111,11 +1117,6 @@ impl SoundApp {
                     self.stop_for_pass_from_stop(waiting.asked);
                 }
                 self.begin_recording(waiting.takes, Some(at), waiting.asked, waiting.from_stop);
-                // A pass from stop records where it was pressed: a selection made during the wait is one made during
-                // the pass, which Stop keeps.
-                if waiting.from_stop && waiting.asked.is_some() {
-                    self.record_selection = waiting.asked;
-                }
             }
             Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(waiting),
             Err(err) => {
@@ -1152,6 +1153,7 @@ impl SoundApp {
     /// and so does the MIDI take a pass from stop began at the press.
     pub(crate) fn cancel_arming(&mut self) -> bool {
         let waiting = self.record_arming.take();
+        self.arming_selection = None;
         if let Some(r) = &mut self.recorder {
             r.cancel_arm();
         }
@@ -1204,7 +1206,8 @@ impl SoundApp {
         self.audio_problem = None;
         // Nor does the message of an earlier stopped take hold the line while a new pass records.
         self.stopped_take = None;
-        self.record_selection = Some(soundcraft_engine::playback_range(self.engine.session()));
+        // A selection moved or cued while the pass waited to be armed was moved during the pass: Stop keeps it.
+        self.record_selection = Some(self.arming_selection.take().unwrap_or_else(|| soundcraft_engine::playback_range(self.engine.session())));
         // A selection kept from an earlier pass that was punched out on the fly is not this one's.
         self.selection_cued = false;
         self.record_heard_lag = None;
@@ -5938,6 +5941,38 @@ mod tests {
         app.engine.session_mut().edit.insertion_follows_playback = true;
         app.stop_play();
         assert_eq!(app.engine.session().edit.selection.start, 96_000, "the insertion point moved during the wait stays");
+    }
+
+    /// A Cue while a punch on the fly waits for its input moves the selection, as during the running punch: Stop keeps
+    /// it, also when the pass is planned again during the wait (its record-enabled tracks changed) and arms at once.
+    #[test]
+    fn a_cue_while_a_punch_waits_is_kept_at_stop() {
+        for planned_again in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut app = app_whose_input_is_held_up(dir.path());
+            app.engine.session_mut().edit.insertion_follows_playback = true;
+            app.run("options.quickpunch", json!({"value": true})).unwrap();
+            app.run("edit.select", json!({"start": 48_000, "end": 48_000})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::Play);
+            app.handle_transport(0.0);
+            app.engine.transport_requests.push(TransportRequest::Record);
+            app.handle_transport(0.0);
+            assert!(app.record_arming.is_some(), "the punch waits: {}", app.ui.status);
+            app.run("edit.select", json!({"start": 480_000, "end": 480_000})).unwrap();
+            app.engine.transport_requests.push(TransportRequest::Cue(480_000));
+            if let Some(r) = &app.recorder {
+                r.input_callback_for_test();
+            }
+            if planned_again {
+                app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+                let second = app.engine.session().tracks[1].id;
+                app.run("mix.record_arm", json!({"tracks": [second], "value": true})).unwrap();
+            }
+            app.handle_transport(0.0);
+            assert!(app.engine.transport.recording, "planned again {planned_again}: the punch starts: {}", app.ui.status);
+            app.stop_play();
+            assert_eq!(app.engine.session().edit.selection.start, 480_000, "planned again {planned_again}: the cue stays");
+        }
     }
 
     /// Play Edit, Play Timeline and Half-Speed wait for a take being recorded, and so they do for a punch waiting for
