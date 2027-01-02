@@ -667,6 +667,10 @@ pub struct MidiFeed {
     /// sends while the audio thread reads the queue.
     #[cfg(test)]
     on_next: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Whether a test set [`Self::on_next`]. Without one, [`Self::next`] does not lock it: the
+    /// first lock of a mutex may take memory, which the audio thread must not.
+    #[cfg(test)]
+    on_next_set: AtomicBool,
 }
 
 impl Default for MidiFeed {
@@ -719,6 +723,8 @@ impl Default for MidiFeed {
             test_clock: AtomicI64::new(i64::MIN),
             #[cfg(test)]
             on_next: Mutex::new(None),
+            #[cfg(test)]
+            on_next_set: AtomicBool::new(false),
         }
     }
 }
@@ -789,6 +795,7 @@ impl MidiFeed {
     /// tests: it stands for a device thread sending while the queue is read.
     #[cfg(test)]
     pub(crate) fn while_read(&self, sent: Option<Box<dyn FnMut() + Send>>) {
+        self.on_next_set.store(sent.is_some(), Ordering::Release);
         *self.on_next.lock().unwrap_or_else(PoisonError::into_inner) = sent;
     }
 
@@ -1513,7 +1520,9 @@ impl MidiFeed {
     /// is stamped with ([`Self::lost_at`] as it was when the mark was written).
     pub(crate) fn next(&self) -> Option<(i64, LiveMidi)> {
         #[cfg(test)]
-        if let Some(sent) = self.on_next.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+        if self.on_next_set.load(Ordering::Acquire)
+            && let Some(sent) = self.on_next.lock().unwrap_or_else(PoisonError::into_inner).as_mut()
+        {
             sent();
         }
         self.incoming.pop().map(|(stamp, e)| (stamp, unpack(e)))
