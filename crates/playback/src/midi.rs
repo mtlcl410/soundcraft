@@ -74,7 +74,12 @@
 //! device* as that output ([`same_midi_device`]: an IAC bus, a virtual port, a device with soft
 //! thru) are its echo, once per message sent. Input from any other device is never one, however
 //! fast it repeats what was just sent: a keyboard striking one key quickly on the synth's channel
-//! plays and records every strike.
+//! plays and records every strike. While a device sends back a burst (a slow line, about 1 ms a
+//! message over DIN), each echo keeps the wait open for the window from it, up to
+//! [`ECHO_BURST_US`]. A line sends back in order, so a control value (a controller, the pitch
+//! wheel, pressure) is not the echo of its record while an older value of that control sent there
+//! within the window is still waiting: a wheel moved back over what Thru just sent to a device
+//! that does not echo comes to rest where the player leaves it.
 //!
 //! - The echo of thru is dropped before it is played, sent on or recorded.
 //! - The echo of the clips is never sent on by thru, except that a release in it (Note-Off,
@@ -90,10 +95,15 @@
 //! from a track's own output by it, in what the track plays and in what it records): an input
 //! that got no slot is known by its own name
 //! ([`MidiFeed::input_device`]), so its echo is told as any other's. One that has no name at all
-//! is played and recorded as before but not thru'd. Each record of a send is kept for the
-//! window, up to `SENT_KEPT` of them; past that the oldest goes and what comes back from its
-//! device within the window without a record is treated as an echo of the clips (not thru'd).
-//! A send the port refuses is taken back ([`MidiFeed::unsent`]).
+//! is played and recorded as before but not thru'd. Each output keeps up to `SENT_KEPT` records.
+//! When more waits on a line than the check keeps (a record dropped for room, or for its age while
+//! its echo may still come), the echo of a message whose record is gone would look like input.
+//! From that device's inputs Thru then takes only releases, All Sound Off and All Notes Off (which
+//! end only what that input holds), and controls back at rest to where it moved them from that
+//! input, until the line has caught up: the echo of something sent after the
+//! drop comes back, or the device stays quiet for [`ECHO_WINDOW_US`], and [`ECHO_BURST_US`] after
+//! the last drop at most. The input still plays and is recorded. A send the port refuses is taken
+//! back ([`MidiFeed::unsent`]).
 //!
 //! On other systems (FreeBSD, the web) there is no MIDI input: the port list stays empty.
 
@@ -123,12 +133,16 @@ const THRU: usize = 1024;
 /// that device count as its echo, in microseconds. A loop through the system (IAC) takes well
 /// under a millisecond, one through DIN and a USB interface a few.
 pub(crate) const ECHO_WINDOW_US: i64 = 20_000;
-/// Messages sent lately, kept for the echo check. Clip output can send a few hundred messages
-/// within the window (a dense passage on several channels), so there is room for several times
-/// that. Past it, the oldest record goes and its device is marked as unaccounted for
-/// ([`Sent::saturated`]): what comes back from it is not sent on.
+/// Messages sent lately to one output, kept for the echo check. Clip output can send a few hundred
+/// messages within the window (a dense passage on several channels), so there is room for several
+/// times that. Past it, the oldest record of that output goes and its line is behind the check
+/// ([`Sent::overrun`]).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const SENT_KEPT: usize = 4096;
+/// Longest a message's echo is waited for while the echoes of its output keep coming
+/// ([`ECHO_WINDOW_US`] from the echo before it): the controllers a start chases on many tracks,
+/// 512 messages on a DIN line at about 1 ms each, and the window.
+const ECHO_BURST_US: i64 = 532_000;
 /// Most input device names kept for the echo check ([`Sent::inputs`]). An input past it has no
 /// identity there, and what it sends is not played through to external gear.
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -439,14 +453,19 @@ struct Sent {
     recent: std::collections::VecDeque<(i64, u32, u16, SentBy, u64)>,
     /// Output port labels seen, kept (a session routes to a few).
     outputs: Vec<String>,
+    /// Per output, when its last echo came back. While they keep coming, the echo of a message
+    /// may still be on its way however long ago it was sent: a slow line (DIN, about 1 ms per
+    /// message) sends a burst, such as the controllers chased at a start, one after the other.
+    echoed: Vec<i64>,
+    /// Per output, when a record was last dropped while its echo could still come (`i64::MIN`:
+    /// none since the line caught up): Thru passes only releases from that device meanwhile.
+    overrun: Vec<i64>,
+    /// Per output, when an input of its device last delivered during an overrun.
+    heard: Vec<i64>,
     /// Names of the input devices opened, kept apart from the audio thread's port table
     /// ([`MidiPorts`]), which has room for [`MAX_MIDI_PORTS`] names for good: an input that did
     /// not get a slot is still known here by its name ([`MidiFeed::input_device`]).
     inputs: Vec<String>,
-    /// Per output (an index into `outputs`): when a record of a message sent to it was last dropped
-    /// to make room. A message that comes back from that device within the window and matches no
-    /// record may be the echo of the one dropped, and is not sent on.
-    saturated: Vec<(u16, i64)>,
     /// The number the next [`Reserved`] gets.
     next: u64,
 }
@@ -457,6 +476,78 @@ fn echo_key(bytes: &[u8]) -> Option<u32> {
     let len = if matches!(status & 0xF0, 0xC0 | 0xD0) { 2 } else { 3 };
     let data = |i: usize| if i < len { bytes.get(i).map_or(0, |b| b & 0x7F) } else { 0 };
     (bytes.len() >= len).then(|| u32::from_be_bytes([0, status, data(1), data(2)]))
+}
+
+/// Whether two messages ([`echo_key`]) set the same control: a controller, the pitch wheel or the
+/// pressure on a channel, or the pressure on a key.
+fn same_control(a: u32, b: u32) -> bool {
+    let ([_, status, one, _], [_, other, two, _]) = (a.to_be_bytes(), b.to_be_bytes());
+    status == other && (matches!(status & 0xF0, 0xD0 | 0xE0) || (matches!(status & 0xF0, 0xA0 | 0xB0) && one == two))
+}
+
+/// Whether a channel message puts a continuous control back at rest: pitch bend at its centre,
+/// channel or key pressure at 0, the modulation wheel at 0, expression at full, or a pedal (64
+/// to 69) up.
+pub(crate) fn at_rest(status: u8, data1: u8, data2: u8) -> bool {
+    matches!(
+        (status & 0xF0, data1 & 0x7F, data2 & 0x7F),
+        (0xE0, 0, 64) | (0xD0, 0, _) | (0xA0, _, 0) | (0xB0, 1, 0) | (0xB0, 11, 127) | (0xB0, 64..=69, 0..=63)
+    )
+}
+
+/// Whether the echo of a message sent `at` may still come at `now`, the output's last echo having
+/// come at `echoed`: `(within ECHO_WINDOW_US of the send or of that echo, not past ECHO_BURST_US)`;
+/// it may when both hold. What was sent there before the last echo, longer than the window before
+/// it, is gone ([`MidiFeed::echo_of`]), so a chain of echoes extends only what is still on the line.
+fn expected(at: i64, echoed: i64, now: i64) -> (bool, bool) {
+    let waiting = (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at.max(echoed)));
+    (waiting, now.saturating_sub(at) <= ECHO_BURST_US)
+}
+
+/// What [`MidiFeed::echo_of`] takes an arriving message for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Echo {
+    /// The echo of a message sent lately, and who sent it.
+    Of(SentBy),
+    /// Not known: its device's line is behind what the check keeps ([`Sent::overrun`]), so it may
+    /// be the echo of a message whose record is gone. It is played and recorded as input; Thru
+    /// takes only a release or a control back at rest from it.
+    Unsure,
+}
+
+impl Sent {
+    /// Forgets what is no longer expected at `now`. A record dropped for its age while its
+    /// output's echoes still come may have its echo on the line yet: that output is overrun.
+    fn prune(&mut self, now: i64) {
+        let Self { recent, echoed, overrun, .. } = self;
+        recent.retain(|&(at, _, out, ..)| {
+            let (waiting, young) = expected(at, echoed.get(usize::from(out)).copied().unwrap_or(i64::MIN), now);
+            if waiting
+                && !young
+                && let Some(o) = overrun.get_mut(usize::from(out))
+            {
+                *o = now;
+            }
+            waiting && young
+        });
+    }
+
+    /// Whether Thru waits for the output `out` to catch up, as an input of its device delivers at
+    /// `now`: it was overrun within [`ECHO_BURST_US`], and that device has not been quiet for
+    /// [`ECHO_WINDOW_US`] since. The bound is the check's own: an echo is never waited for longer,
+    /// and a keyboard that echoes nothing but streams a controller is not kept waiting for good.
+    fn behind(&mut self, out: usize, now: i64) -> bool {
+        let (Some(overrun), Some(heard)) = (self.overrun.get_mut(out), self.heard.get_mut(out)) else { return false };
+        if *overrun == i64::MIN {
+            return false;
+        }
+        if now.saturating_sub((*overrun).max(*heard)) > ECHO_WINDOW_US || now.saturating_sub(*overrun) > ECHO_BURST_US {
+            *overrun = i64::MIN;
+            return false;
+        }
+        *heard = now;
+        true
+    }
 }
 
 /// The SysEx messages of a record pass, collected by the UI thread
@@ -827,23 +918,33 @@ impl MidiFeed {
             // The table's name for the port, or the connection's own when the table was full.
             let identity = self.ports.name(port).or(device);
             let echo = self.echo_of(identity, bytes);
-            if echo == Some(SentBy::Thru) {
+            if echo == Some(Echo::Of(SentBy::Thru)) {
                 return;
             }
-            let clip_echo = echo == Some(SentBy::Clips);
+            let clip_echo = echo == Some(Echo::Of(SentBy::Clips));
             let e = pack(&LiveMidi { offset: 0, port, status, data1: data(1), data2: data(2), echo: clip_echo });
             let now = self.now();
             self.enqueue(&mut owed, port, e, now, None);
-            // The clips' echo is never sent on by Thru, where it could loop. Only a release
-            // (Note-Off, Note-On with velocity 0, pedal up) of it is queued, marked as the clips':
-            // it may be the player's own release, taken for the echo, and the worker lets go of
-            // what that input holds with it, and never plays it. Nor does input of a port with no
-            // index and no name go through Thru: what it gets sent on could come back as itself,
-            // with nothing to tell it from a keyboard. It is still played and recorded.
+            // Neither the clips' echo nor one that may be an echo (its line is behind the check) is
+            // sent on by Thru, where it could loop. Only a release (Note-Off, Note-On with velocity
+            // 0, pedal up) of it is queued, marked as the clips': it may be the player's own
+            // release, taken for the echo, and the worker lets go of what that input holds with
+            // it, and never plays it. While the line is behind, a control back at rest goes to the
+            // worker marked too: it only brings back to rest what Thru moved from that input, so
+            // the synth does not stay bent or modulated until the control moves again, and a late
+            // echo of the clips' own value changes nothing. Nor does input of a port with no index
+            // and no name go through Thru: what it gets sent on could come back as itself, with
+            // nothing to tell it from a keyboard. It is still played and recorded.
+            let release = ends_hold(status, data(1), data(2));
+            let unsure = echo == Some(Echo::Unsure);
+            // All Sound Off and All Notes Off go too: they only end what that input holds there.
+            let ends_own = status & 0xF0 == 0xB0 && matches!(data(1), 120 | 123);
+            let unsure_rest = unsure && !release && (at_rest(status, data(1), data(2)) || ends_own);
+            let to_thru = if unsure && (release || unsure_rest) { pack(&LiveMidi { echo: true, ..unpack(e) }) } else { e };
             let unidentified = identity.is_none() && port == u8::MAX;
             let mut wake = false;
-            if (!clip_echo || ends_hold(status, data(1), data(2))) && !unidentified && self.thru.attached.load(Ordering::Acquire) {
-                wake = self.thru.events.push(now, e);
+            if (echo.is_none() || release || unsure_rest) && !unidentified && self.thru.attached.load(Ordering::Acquire) {
+                wake = self.thru.events.push(now, to_thru);
                 if !wake {
                     self.thru.port_lost(port, now);
                 }
@@ -1279,6 +1380,15 @@ impl MidiFeed {
         self.thru.events.write.load(Ordering::Acquire)
     }
 
+    /// The user's Stop: where the queue to the worker stands ([`Self::thru_mark`]), then when it
+    /// was on the feed's clock. What arrives after the mark is not dropped with the Stop, and
+    /// what arrived after the time is not ended by it
+    /// ([`crate::thru::Thru::release_before`]).
+    pub(crate) fn thru_stop_mark(&self) -> (usize, i64) {
+        let mark = self.thru_mark();
+        (mark, self.now())
+    }
+
     /// Worker: drop the events queued before `mark` ([`Self::thru_mark`]) that it has not taken
     /// yet, as a Stop or All MIDI Notes Off that came after them lets go of what they would
     /// start. Those queued after stay.
@@ -1294,45 +1404,53 @@ impl MidiFeed {
     }
 
     /// Worker: `bytes` is about to go out on the output port `output`, from `sender`. The same
-    /// message arriving within [`ECHO_WINDOW_US`] on an input that is the same device
-    /// ([`same_midi_device`]) is its echo, once. An input of another device is never taken for
-    /// an echo, whatever it sends. Nothing is kept for an output that is no input's device.
+    /// message arriving on an input that is the same device ([`same_midi_device`]) is its echo,
+    /// once, while it may still be on the line ([`expected`]): within [`ECHO_WINDOW_US`] of the
+    /// send or of the last echo of that output, and not past [`ECHO_BURST_US`]. An input of
+    /// another device is never taken for an echo, whatever it sends. Nothing is kept for an
+    /// output that is no input's device.
     ///
     /// The record is made before the message leaves, as its echo may be back before the send
     /// returns. The number it returns goes to [`Self::unsent`] when the port refuses the message.
     /// None when nothing was kept.
     ///
-    /// Every send within the window keeps its record, up to [`SENT_KEPT`]. Past that the oldest
-    /// goes, and its device is marked: what comes back from it within the window and matches no
-    /// record is taken for the echo of that one ([`Self::echo_of`]), so a burst bigger than the
-    /// record cannot be sent on in a loop.
+    /// Each output keeps up to [`SENT_KEPT`] records: what another device gets never pushes this
+    /// one's out. Past that the oldest goes while its echo may still come, and the output is
+    /// behind the check ([`Sent::overrun`]): until the line has caught up, what its device sends
+    /// that matches no record may be the echo of the one dropped ([`Echo::Unsure`]), so a burst
+    /// bigger than the record cannot be sent on in a loop.
     pub(crate) fn sent(&self, output: &str, bytes: &[u8], sender: SentBy) -> Option<Reserved> {
         let key = echo_key(bytes)?;
         let ports = &self.ports;
         let named = (0..MAX_MIDI_PORTS).filter_map(|i| ports.name(u8::try_from(i).ok()?)).any(|input| same_midi_device(input, output));
-        let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
         if !named && !sent.inputs.iter().any(|input| same_midi_device(input, output)) {
             return None;
         }
+        // Read under the lock: an echo noted by another thread is never later than this.
+        let now = self.now();
         let out = match sent.outputs.iter().position(|o| o == output) {
             Some(i) => i,
             None => {
                 sent.outputs.push(output.to_owned());
+                sent.echoed.push(i64::MIN);
+                sent.overrun.push(i64::MIN);
+                sent.heard.push(i64::MIN);
                 sent.outputs.len() - 1
             }
         };
         let out = u16::try_from(out).unwrap_or(u16::MAX);
-        while sent.recent.front().is_some_and(|&(at, ..)| now.saturating_sub(at) > ECHO_WINDOW_US) {
-            sent.recent.pop_front();
-        }
-        if sent.recent.len() >= SENT_KEPT
-            && let Some((at, _, dropped, ..)) = sent.recent.pop_front()
-        {
-            match sent.saturated.iter_mut().find(|(o, _)| *o == dropped) {
-                Some((_, last)) => *last = (*last).max(at),
-                None => sent.saturated.push((dropped, at)),
+        sent.prune(now);
+        // Still expected, the output's oldest record goes for the newest: its echo may yet come.
+        let mut kept = sent.recent.iter().filter(|r| r.2 == out).count();
+        while kept >= SENT_KEPT {
+            if let Some(i) = sent.recent.iter().position(|r| r.2 == out) {
+                sent.recent.remove(i);
             }
+            if let Some(o) = sent.overrun.get_mut(usize::from(out)) {
+                *o = now;
+            }
+            kept -= 1;
         }
         let number = sent.next;
         sent.next = number.wrapping_add(1);
@@ -1370,32 +1488,59 @@ impl MidiFeed {
 
     /// Whether `bytes`, just arrived from the input `input` (its name), is the echo of a message
     /// sent lately to an output of the same device, and who sent that. An echo found is used up:
-    /// a second copy is not one.
-    fn echo_of(&self, input: Option<&str>, bytes: &[u8]) -> Option<SentBy> {
+    /// a second copy is not one. [`Echo::Unsure`] when none is found while an output of the
+    /// device is behind the check.
+    fn echo_of(&self, input: Option<&str>, bytes: &[u8]) -> Option<Echo> {
         let key = echo_key(bytes)?;
         let input = input?;
-        let now = self.now();
         let mut sent = self.thru.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let Sent { recent, outputs, saturated, .. } = &mut *sent;
-        let found = recent.iter().position(|&(at, k, out, ..)| {
-            k == key
-                && (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at))
-                && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
-        });
-        let sender = match found {
-            Some(i) => recent.remove(i).map(|(.., sender, _)| sender)?,
-            // A record of this device was dropped lately: this may be what it was for. Not sent
-            // on, as that could loop; still played and recorded.
-            None if saturated.iter().any(|&(out, at)| {
-                (0..=ECHO_WINDOW_US).contains(&now.saturating_sub(at)) && outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o))
-            }) =>
-            {
-                SentBy::Clips
-            }
-            None => return None,
+        // Read under the lock, as in `sent`: the output's last echo is never later than this.
+        let now = self.now();
+        sent.prune(now);
+        // A line sends in the order it was given, so a control's echoes come back in that order
+        // too. A record with an older value of the same control to that output still waiting,
+        // sent less than the window ago, is not the one this echoes: this can be the player's,
+        // who moved the wheel back over what Thru sent to a device that does not echo, or moved
+        // it while the echoes are on their way. An older value waiting longer is taken for lost.
+        let recent = &sent.recent;
+        let waiting_before = |i: usize, out: u16| {
+            recent.iter().take(i).any(|&(at, k, o, ..)| o == out && same_control(k, key) && now.saturating_sub(at) <= ECHO_WINDOW_US)
         };
+        let found = recent.iter().enumerate().position(|(i, &(_, k, out, ..))| {
+            k == key && sent.outputs.get(usize::from(out)).is_some_and(|o| same_midi_device(input, o)) && !waiting_before(i, out)
+        });
+        let Some(i) = found else {
+            // Every output of the device is looked at: each one's wait ends on its own.
+            let mut behind = false;
+            for o in 0..sent.outputs.len() {
+                if sent.overrun.get(o).is_some_and(|&t| t != i64::MIN) && same_midi_device(input, &sent.outputs[o]) {
+                    behind |= sent.behind(o, now);
+                }
+            }
+            return behind.then_some(Echo::Unsure);
+        };
+        let (at, _, out, sender, _) = sent.recent.remove(i)?;
+        // The line has caught up once what was sent after the drop comes back.
+        let o = usize::from(out);
+        if sent.overrun.get(o).is_some_and(|&overrun| at > overrun) {
+            sent.overrun[o] = i64::MIN;
+        } else {
+            sent.behind(o, now);
+        }
+        // A line sends in the order it was given: what went out there before this one and longer
+        // ago than the window is not still coming, and is not kept alive by the echoes after it.
+        // What went out within it may be: this can have been the player's own message on that
+        // device, with the same bytes. The next echo found drops it once it is older. Of a
+        // control only the newest value counts, so its older ones go at once: a wheel that
+        // springs back over them comes to rest where it is.
+        let mut before = 0..i;
+        sent.recent
+            .retain(|&(at, k, o, ..)| before.next().is_none() || o != out || (now.saturating_sub(at) <= ECHO_WINDOW_US && !same_control(k, key)));
+        if let Some(echoed) = sent.echoed.get_mut(o) {
+            *echoed = now;
+        }
         self.thru.echoes.fetch_add(1, Ordering::Relaxed);
-        Some(sender)
+        Some(Echo::Of(sender))
     }
 
     /// Echoes of SoundCraft's own output that thru did not send on so far (a MIDI loop).
@@ -5696,5 +5841,222 @@ mod tests {
         assert!(feed.next().is_none());
         // Nothing is kept for an output no input is the device of.
         assert!(feed.sent("Midi Through Other", &[0x92, 64, 90], SentBy::Thru).is_none());
+    }
+
+    /// The echoes that come back on `port` of `device`, one every `gap` µs from `from`: what Thru
+    /// sends on of them (port, status, key), and how many the audio thread gets.
+    fn echoes_back(feed: &MidiFeed, port: u8, from: i64, gap: i64, sent: &[[u8; 3]]) -> (Vec<(u8, u8, u8)>, usize) {
+        let (mut thru, mut played) = (Vec::new(), 0);
+        for (n, m) in (1i64..).zip(sent) {
+            feed.set_clock(from + n * gap);
+            feed.receive(port, m);
+            thru.extend(std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| (e.port, e.status, e.data1)));
+            played += std::iter::from_fn(|| feed.next()).count();
+        }
+        (thru, played)
+    }
+
+    /// A start chases the controllers of many tracks at once. Over DIN they take about 1 ms each, so
+    /// the last echo of the burst comes back long after it was handed over: it is still an echo.
+    #[test]
+    fn the_echo_of_a_burst_on_a_slow_line_is_known_to_its_end() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for n in 0..100u8 {
+            feed.sent("SYN", &[0x90, n, 100], SentBy::Clips);
+        }
+        for n in 0..100u8 {
+            feed.set_clock(1_000_000 + (i64::from(n) + 1) * 960);
+            feed.receive(syn, &[0x90, n, 100]);
+        }
+        assert_eq!(feed.thru_echoes(), 100);
+        assert!(feed.next_thru().is_none(), "none is sent on");
+    }
+
+    /// More on a line than the check keeps, coming back one after the other: the echoes of the
+    /// oldest come back after their records went for the newest. Not one is sent on as input (it
+    /// would come back again and again), while a release still ends what Thru holds; once the
+    /// device is quiet, Thru goes on.
+    #[test]
+    fn echoes_past_the_records_kept_are_not_sent_on() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let (total, gap) = (SENT_KEPT + 100, 100);
+        let half = total / 2;
+        let at = |n: usize| 1_000_000 + i64::try_from(n).unwrap() * gap;
+        let burst: Vec<[u8; 3]> = (0..total)
+            .map(|n| [0xB0 | u8::try_from(n / 120 % 16).unwrap(), u8::try_from(n % 120).unwrap(), 100 + u8::try_from(n / 1920).unwrap()])
+            .collect();
+        for m in &burst {
+            feed.sent("SYN", m, SentBy::Clips);
+        }
+        let (thru, played) = echoes_back(&feed, syn, 1_000_000, gap, &burst[..half]);
+        assert!(thru.is_empty(), "none sent on: {}", thru.len());
+        assert_eq!(played, half, "played and recorded as input all the same");
+        // The player lets go of a key Thru holds while the line is behind: it is sent on.
+        feed.set_clock(at(half) + 10);
+        feed.receive(syn, &[0x80, 60, 0]);
+        assert_eq!(feed.next_thru().map(|(_, e)| (e.status, e.data1)), Some((0x80, 60)));
+        let (thru, _) = echoes_back(&feed, syn, at(half), gap, &burst[half..]);
+        assert!(thru.is_empty(), "none sent on: {}", thru.len());
+        // The line has caught up and the device is quiet: a key is sent on again.
+        feed.set_clock(at(total) + ECHO_WINDOW_US + 1);
+        feed.receive(syn, &[0x90, 60, 100]);
+        assert!(feed.next_thru().is_some());
+    }
+
+    /// A line that takes longer than the echo is waited for: the last echoes of the burst come
+    /// back after their records went for their age. They are not sent on either.
+    #[test]
+    fn echoes_that_outlast_the_wait_are_not_sent_on() {
+        let feed = MidiFeed::default();
+        let syn = feed.ports().assign("SYN");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        let burst: Vec<[u8; 3]> = (0..500u16).map(|n| [0xB0 | u8::try_from(n / 100).unwrap(), u8::try_from(n % 100).unwrap(), 100]).collect();
+        for m in &burst {
+            feed.sent("SYN", m, SentBy::Thru);
+        }
+        let (thru, played) = echoes_back(&feed, syn, 1_000_000, 1_200, &burst);
+        assert!(thru.is_empty(), "none sent on: {thru:?}");
+        let waited = usize::try_from(ECHO_BURST_US / 1_200).unwrap();
+        assert_eq!(feed.thru_echoes(), u64::try_from(waited).unwrap(), "those that came back in time are echoes");
+        assert_eq!(played, 500 - waited, "the later ones are played as input");
+        // What is sent after the drop and comes back ends the wait at once.
+        feed.set_clock(1_000_000 + 501 * 1_200);
+        feed.sent("SYN", &[0xC0, 5], SentBy::Clips);
+        feed.set_clock(1_000_000 + 502 * 1_200);
+        feed.receive(syn, &[0xC0, 5]);
+        feed.receive(syn, &[0x90, 60, 100]);
+        assert!(feed.next_thru().is_some(), "the line has caught up");
+    }
+
+    /// While a line is behind, a pitch bend, pressure, modulation wheel, expression or pedal back
+    /// at rest is sent on, and so is All Notes Off: the synth does not stay bent until the wheel
+    /// moves again, and a keyboard's All Notes Off still ends what it holds.
+    #[test]
+    fn a_control_back_at_rest_is_sent_on_while_the_line_is_behind() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.receive(keys, &[0xE0, 0, 0x60]);
+        assert!(feed.next_thru().is_some(), "the bend up");
+        for n in 0..SENT_KEPT + 100 {
+            feed.sent("Keys", &[0xB1, u8::try_from(n % 120).unwrap(), u8::try_from(n / 120).unwrap()], SentBy::Clips);
+        }
+        let mut thru = Vec::new();
+        let sent = [
+            [0xE0, 0, 0x50],
+            [0xE0, 0, 0x40],
+            [0xD0, 10, 0],
+            [0xD0, 0, 0],
+            [0xB0, 1, 5],
+            [0xB0, 1, 0],
+            [0xB0, 66, 0],
+            [0xB0, 11, 40],
+            [0xB0, 11, 127],
+            [0xB0, 123, 0],
+        ];
+        for (i, m) in sent.iter().enumerate() {
+            feed.set_clock(1_001_000 + i64::try_from(i).unwrap() * 5_000);
+            feed.receive(keys, m);
+            thru.extend(std::iter::from_fn(|| feed.next_thru()).map(|(_, e)| [e.status, e.data1, e.data2]));
+        }
+        assert_eq!(thru, [[0xE0, 0, 0x40], [0xD0, 0, 0], [0xB0, 1, 0], [0xB0, 66, 0], [0xB0, 11, 127], [0xB0, 123, 0]]);
+    }
+
+    /// A keyboard that is input and output, with no echo of its own: its pitch wheel springs back past the centre and
+    /// settles there. The values Thru sent there on the way down don't leave it off the centre.
+    #[test]
+    fn a_wheel_that_springs_back_over_what_thru_sent_ends_at_the_centre() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        for status in [0xB0, 0xE0] {
+            let mut last = None;
+            for (i, v) in (0i64..).zip([66u8, 65, 64, 63, 62, 63, 64]) {
+                feed.set_clock(1_000_000 * i64::from(status) + i * 2_000);
+                feed.receive(keys, &[status, 1, v]);
+                while let Some((_, e)) = feed.next_thru() {
+                    feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+                    last = Some(e.data2);
+                }
+            }
+            assert_eq!(last, Some(64), "{status:x}");
+        }
+    }
+
+    /// The same keyboard, moved back to a value Thru sent there a moment before after another value of the same control:
+    /// each move goes on, and the last one is where the control rests. (A move back to the oldest value Thru sent there
+    /// and not back yet is still taken for its echo, and then the next oldest: from the input alone that cannot be told
+    /// apart from a device that echoes.)
+    #[test]
+    fn a_control_moved_back_to_a_value_thru_just_sent_goes_on() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Keys");
+        feed.attach_thru(std::thread::current());
+        let runs: [&[u8]; 4] = [&[66, 65, 64, 63, 64], &[63, 64, 65, 64], &[62, 64, 66, 65, 64], &[60, 62, 64, 66, 64]];
+        for (run, (status, values)) in (0i64..).zip([0xB0u8, 0xE0].into_iter().flat_map(|s| runs.map(|v| (s, v)))) {
+            let mut through = Vec::new();
+            for (i, &v) in (0i64..).zip(values) {
+                feed.set_clock(1_000_000 * (run + 1) + i * 2_000);
+                feed.receive(keys, &[status, 1, v]);
+                while let Some((_, e)) = feed.next_thru() {
+                    feed.sent("Keys", &[e.status, e.data1, e.data2], SentBy::Thru);
+                    through.push(e.data2);
+                }
+            }
+            assert_eq!(through, values, "{status:x}");
+        }
+        assert_eq!(feed.thru_echoes(), 0);
+    }
+
+    /// Two ALSA loopback ports: what goes out on one and comes back on it is its echo; the same
+    /// message arriving on the other at once is played, not taken for that echo.
+    #[test]
+    fn an_echo_on_one_alsa_loopback_port_is_not_taken_from_the_other() {
+        let raw = ["Midi Through:Midi Through Port-0 14:0", "Midi Through:Midi Through Port-1 14:1"];
+        let inputs = unique_names(raw.map(String::from));
+        let outputs = port_base_names(raw);
+        assert_eq!(inputs, ["Midi Through 0", "Midi Through 1"]);
+        let feed = MidiFeed::default();
+        let ports: Vec<u8> = inputs.iter().map(|name| feed.ports().assign(name)).collect();
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        feed.sent(&outputs[0], &[0x92, 60, 100], SentBy::Thru);
+        feed.receive(ports[1], &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 0, "port 1 is not port 0");
+        assert_eq!(std::iter::from_fn(|| feed.next()).map(|(_, e)| e.port).collect::<Vec<_>>(), [ports[1]]);
+        feed.receive(ports[0], &[0x92, 60, 100]);
+        assert_eq!(feed.thru_echoes(), 1, "port 0's echo is still known");
+        assert!(feed.next().is_none());
+    }
+
+    /// A WinMM interface with two ports: a keyboard on the first (`Model 12`) plays a synth on the
+    /// second (`MIDIOUT2 (Model 12)`). What the keyboard sends again right after Thru sent it on is
+    /// played, not taken for an echo; what comes back on the second port's input still is one.
+    #[test]
+    fn the_ports_of_one_winmm_interface_are_told_apart_by_their_number() {
+        let feed = MidiFeed::default();
+        let keys = feed.ports().assign("Model 12");
+        let second = feed.ports().assign("MIDIIN2 (Model 12)");
+        feed.attach_thru(std::thread::current());
+        feed.set_clock(1_000_000);
+        for _ in 0..10 {
+            feed.receive(keys, &[0xB0, 64, 0]);
+            while let Some((_, e)) = feed.next_thru() {
+                feed.sent("MIDIOUT2 (Model 12)", &[e.status, e.data1, e.data2], SentBy::Thru);
+            }
+        }
+        assert_eq!(feed.thru_echoes(), 0, "the first port is not the second");
+        assert_eq!(std::iter::from_fn(|| feed.next()).count(), 10, "all ten are recorded");
+        feed.receive(second, &[0xB0, 64, 0]);
+        assert_eq!(feed.thru_echoes(), 1, "the second port's echo is still known");
+        assert!(feed.next().is_none());
     }
 }
