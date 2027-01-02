@@ -469,6 +469,9 @@ pub(crate) struct LiveNotes {
     audition_rung: usize,
     /// Frames rendered silent in a row while ringing, against [`AUDITION_QUIET_SECS`].
     audition_quiet: usize,
+    /// Live input was let go of ([`Self::release`]): its notes ring out as an audition's do, from
+    /// the next block ([`Self::audition`]).
+    release_owed: bool,
     /// The loudest sample of the last block after the instrument: out of the track's inserts and
     /// at the main output ([`Self::hear`]).
     audition_heard: f32,
@@ -498,6 +501,7 @@ impl Default for LiveNotes {
             audition_ringing: false,
             audition_rung: 0,
             audition_quiet: 0,
+            release_owed: false,
             audition_heard: 0.0,
         }
     }
@@ -742,7 +746,7 @@ impl LiveNotes {
     /// so after `events` every auditioned note is released. `tail` is how many frames the
     /// instrument goes on rendering while stopped after the last audition ([`Self::auditioning`]).
     pub(crate) fn audition(&mut self, inst: &mut dyn Plugin, events: impl Iterator<Item = AuditionEvent>, lost: bool, frames: usize, tail: usize) {
-        let mut any = false;
+        let mut any = std::mem::take(&mut self.release_owed);
         for e in events {
             any = true;
             match e {
@@ -828,7 +832,7 @@ impl LiveNotes {
     /// was reset, which cleared its controllers too: they are to be set again when it next plays.
     pub(crate) fn drop_auditions(&mut self, inst: Option<&mut dyn Plugin>) -> bool {
         let freed = std::mem::take(&mut self.audition);
-        let rang = self.audition_tail > 0 || self.audition_ringing;
+        let rang = self.audition_tail > 0 || self.audition_ringing || std::mem::take(&mut self.release_owed);
         self.audition_tail = 0;
         self.end_ringing();
         if let Some(inst) = inst {
@@ -856,7 +860,7 @@ impl LiveNotes {
     /// Whether an auditioned note is held, or one was released so recently that its tail may
     /// still ring: a stopped engine keeps rendering the instrument meanwhile.
     pub(crate) fn auditioning(&self) -> bool {
-        !self.audition.is_empty() || self.audition_tail > 0 || self.audition_ringing
+        !self.audition.is_empty() || self.audition_tail > 0 || self.audition_ringing || self.release_owed
     }
 
     /// The pitches the track's clips hold on the instrument's first channel (the one live input
@@ -1036,6 +1040,10 @@ impl LiveNotes {
     /// Release what live input started, leaving notes from clips alone. True when live input
     /// also moved the instrument's controllers: the caller chases them back to the clips' values.
     pub(crate) fn release(&mut self, inst: &mut dyn Plugin) -> bool {
+        // Stopped, the host renders the instrument only while something needs it: the released
+        // notes ring out, then the instrument is reset, as after an audition, so no voice is left
+        // frozen in it to sound again when it next plays.
+        self.release_owed |= self.active();
         self.drop_owners(inst, 0, |_| true);
         self.settle_clip_offs(inst);
         self.defaults_owed = self.kept_set();

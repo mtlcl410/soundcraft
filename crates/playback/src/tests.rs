@@ -11702,3 +11702,24 @@ fn a_new_hosted_instrument_keeps_an_edit_made_before_its_first_block() {
     st.fill(&mut out, 2);
     assert_eq!(f32::from_bits(ran_at.load(Ordering::Relaxed)), -24.0);
 }
+
+/// Options › MIDI Thru switched off while stopped, with a key held and nothing else to render:
+/// the instrument is rendered until it let go of the note and the release rang out. Switching Thru
+/// on again brings back nothing of it.
+#[test]
+fn midi_thru_switched_off_while_stopped_lets_a_held_note_ring_out_before_rendering_stops() {
+    let (mut st, tx, feed, mut s, t) = keyboard_session();
+    feed.set_clock(1);
+    // A release that outlasts a few callbacks.
+    s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("amp_release".into(), 1_000.0);
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+    feed.receive(0, &[0x90, 60, 100]);
+    assert!(heard(&mut st, 4), "the key plays the record-enabled instrument");
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, true);
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), None)).unwrap();
+    assert!(heard(&mut st, 2), "the released note rings out");
+    assert!(!heard(&mut st, 400), "and is over");
+    s.edit.set_flag(soundcraft_mix::NO_MIDI_THRU, false);
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), None)).unwrap();
+    assert!(!heard(&mut st, 1), "Thru on again: nothing of the old note sounds");
+}

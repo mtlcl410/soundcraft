@@ -1667,6 +1667,19 @@ impl MixEngine {
         self.strips.values().any(|s| s.live.auditioning())
     }
 
+    /// Whether a track that no longer plays live MIDI input (disarmed, no longer monitored,
+    /// Options › MIDI Thru off) still has live input's notes or controllers on its instrument: a
+    /// stopped host renders it once more to let go of them, then while they ring out
+    /// ([`Self::auditioning`]).
+    pub fn live_to_release(&self, s: &Session) -> bool {
+        self.strips.iter().any(|(id, st)| {
+            st.live.touched()
+                && !st.plays_frozen
+                && st.instrument.as_ref().is_some_and(|i| !i.failed)
+                && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t) && !midi_thru(s, t))
+        })
+    }
+
     /// Decides which strips play their frozen audio in this block.
     fn pick_frozen(&mut self, s: &Session, any_solo: bool, pos: Samples) {
         for t in &s.tracks {
