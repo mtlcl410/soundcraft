@@ -309,7 +309,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.autosave_dir = Some(dir.clone());
-        let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1, bus: false };
+        let take = Take { track: soundcraft_model::TrackId(1), path: dir.join("Vox_01.wav"), channels: 1, bus: false, input_offset: 0 };
         app.take_plan = Some(Recording {
             start: 48_000,
             pass: None,
