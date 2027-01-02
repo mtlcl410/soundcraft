@@ -1111,6 +1111,11 @@ impl SoundApp {
                     self.stop_for_pass_from_stop(waiting.asked);
                 }
                 self.begin_recording(waiting.takes, Some(at), waiting.asked, waiting.from_stop);
+                // A pass from stop records where it was pressed: a selection made during the wait is one made during
+                // the pass, which Stop keeps.
+                if waiting.from_stop && waiting.asked.is_some() {
+                    self.record_selection = waiting.asked;
+                }
             }
             Ok(soundcraft_playback::record::Armed::Waiting) => self.record_arming = Some(waiting),
             Err(err) => {
@@ -3649,7 +3654,8 @@ impl SoundApp {
                     self.cancel_take(reqs.as_slice());
                 }
                 // Recording goes on: the selection the command moved applies after Stop.
-                TransportRequest::Cue(_) if self.engine.transport.recording => self.selection_cued = true,
+                // So it does while a pass waits for its input: the pass records where it was pressed.
+                TransportRequest::Cue(_) if self.engine.transport.recording || self.record_arming.is_some() => self.selection_cued = true,
                 TransportRequest::Locate(at) | TransportRequest::Cue(at) => {
                     self.locate_showing(at, marker_shown);
                 }
@@ -5873,9 +5879,10 @@ mod tests {
         assert!(!app.engine.transport.recording && !app.is_playing(), "nothing starts: {}", app.ui.status);
     }
 
-    /// A punch on the fly waiting for its input is given up by what moves playback elsewhere or changes its speed
-    /// (Locate, Play from a position, Play Edit, Half-Speed), as a running punch ends there: armed later, it would
-    /// record at the new place, over what is there, or at the wrong speed.
+    /// A punch on the fly waiting for its input is given up by a transport request that moves playback elsewhere or
+    /// changes its speed (Locate, Play from a position, and Play Edit or Half-Speed asked before the wait began, whose
+    /// commands are refused during it), as a running punch ends there: armed later, it would record at the new place,
+    /// over what is there, or at the wrong speed.
     #[test]
     fn a_punch_waiting_to_be_armed_is_given_up_when_playback_moves_or_changes_speed() {
         let ways = [
@@ -5906,8 +5913,8 @@ mod tests {
         }
     }
 
-    /// A pass from stop records where Record was pressed: an insertion point moved while it waits for its input
-    /// doesn't move it (its MIDI take began at the press).
+    /// A pass from stop records where Record was pressed: an insertion point moved or cued while it waits for its
+    /// input doesn't move it (its MIDI take began at the press), and is kept at Stop, as one moved during the pass is.
     #[test]
     fn a_pass_from_stop_waiting_to_be_armed_keeps_the_place_it_was_pressed_at() {
         let dir = tempfile::tempdir().unwrap();
@@ -5917,6 +5924,10 @@ mod tests {
         app.handle_transport(0.0);
         assert!(app.record_arming.is_some(), "the pass waits: {}", app.ui.status);
         app.run("edit.select", json!({"start": 96_000, "end": 96_000})).unwrap();
+        // A Cue (Tab to a transient, a marker) leaves the waiting pass alone, as it leaves a running one.
+        app.engine.transport_requests.push(TransportRequest::Cue(96_000));
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the pass still waits: {}", app.ui.status);
         if let Some(r) = &app.recorder {
             r.input_callback_for_test();
         }
@@ -5924,6 +5935,29 @@ mod tests {
         assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
         assert_eq!(app.record_start, 48_000, "where Record was pressed");
         assert_eq!(app.take_plan.as_ref().map(|p| p.start), Some(48_000));
+        app.engine.session_mut().edit.insertion_follows_playback = true;
+        app.stop_play();
+        assert_eq!(app.engine.session().edit.selection.start, 96_000, "the insertion point moved during the wait stays");
+    }
+
+    /// Play Edit, Play Timeline and Half-Speed wait for a take being recorded, and so they do for a punch waiting for
+    /// its input: they are refused, and the punch waits on.
+    #[test]
+    fn play_edit_play_timeline_and_half_speed_are_refused_while_a_punch_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_whose_input_is_held_up(dir.path());
+        app.run("options.quickpunch", json!({"value": true})).unwrap();
+        app.engine.transport_requests.push(TransportRequest::Play);
+        app.handle_transport(0.0);
+        app.engine.transport_requests.push(TransportRequest::Record);
+        app.handle_transport(0.0);
+        assert!(app.record_arming.is_some(), "the punch waits: {}", app.ui.status);
+        for id in ["transport.play_selection", "edit.play_timeline", "transport.half_speed"] {
+            let refused = app.run(id, json!({}));
+            assert!(refused.as_ref().is_err_and(|e| e.to_lowercase().contains("stop recording first")), "{id}: {refused:?}");
+            app.handle_transport(0.0);
+            assert!(app.record_arming.is_some(), "{id}: the punch waits on");
+        }
         app.stop_play();
     }
 
@@ -6894,7 +6928,7 @@ mod tests {
         // The insertion elsewhere, and at the very place the timeline selection starts.
         for from in [192_000, 48_000] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
             app.run("edit.select", json!({"start": from, "end": from})).unwrap();
             app.engine.session_mut().edit.timeline_selection = Range::new(48_000, 96_000);
@@ -7055,7 +7089,7 @@ mod tests {
     fn a_locate_during_loop_record_ends_the_pass_and_plays_on_in_a_line() {
         for at in [288_000, 480_000] {
             let mut app = midi_loop_pass();
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             app.run("transport.locate", json!({"at": at})).unwrap();
             app.handle_transport(1.0 / 60.0);
             assert!(!app.engine.transport.recording, "located to {at}: the loop pass ends");
@@ -7168,7 +7202,7 @@ mod tests {
     #[test]
     fn a_selection_kept_from_a_pass_punched_out_on_the_fly_is_not_the_next_ones() {
         let mut app = midi_pass();
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
         app.run("transport.record", json!({})).unwrap();
         app.handle_transport(1.0 / 60.0);
@@ -7355,7 +7389,7 @@ mod tests {
         let mut app = midi_punch_with_post_roll(96_000);
         app.handle_transport(3.5);
         assert!(app.is_playing() && !app.engine.transport.recording);
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("transport.rtz", json!({})).unwrap();
         app.handle_transport(0.0);
         assert!(!app.is_playing());
@@ -7439,7 +7473,7 @@ mod tests {
             for recall_first in [false, true] {
                 let mut app = midi_pass();
                 app.run("markers.add", json!({"at": 96_000, "number": 1})).unwrap();
-                app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+                app.engine.session_mut().edit.insertion_follows_playback = true;
                 let pressed = app.engine.transport.position;
                 if recall_first {
                     app.run("markers.recall", json!({"number": 1})).unwrap();
@@ -7470,7 +7504,7 @@ mod tests {
     fn a_location_without_a_place_recalled_during_a_record_pass_leaves_the_insertion_to_playback() {
         let mut app = midi_pass();
         app.run("markers.add", json!({"at": 96_000, "number": 1, "kind": "none"})).unwrap();
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("markers.recall", json!({"number": 1})).unwrap();
         app.handle_transport(1.0 / 60.0);
         assert!(app.engine.transport.recording, "recording goes on");
@@ -7490,7 +7524,7 @@ mod tests {
         for how in ["next clip edge", "previous clip edge", "step input"] {
             let mut app = midi_pass();
             let t = app.engine.session().tracks[0].id;
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             let clip = app.run("midi.new_clip", json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
             app.run("midi.new_clip", json!({"track": t.0, "start": 480_000, "end": 528_000})).unwrap();
             app.run("edit.select", json!({"tracks": [t.0], "start": 240_000, "end": 240_000, "exact": true})).unwrap();
@@ -7526,7 +7560,7 @@ mod tests {
     fn a_selection_made_during_a_record_pass_is_kept_after_stop() {
         for drag in [true, false] {
             let mut app = midi_pass();
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             if drag {
                 app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
             }
@@ -7545,7 +7579,7 @@ mod tests {
     fn a_selection_made_during_a_record_pass_is_kept_with_a_move_right_after_the_stop() {
         for stop in ["transport.stop", "transport.cancel_take"] {
             let mut app = midi_pass();
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
             app.handle_transport(0.25);
             assert!(app.engine.transport.recording, "recording goes on");
@@ -8681,7 +8715,7 @@ mod tests {
     #[test]
     fn settling_a_deferred_punch_for_copy_preserves_the_edit_range() {
         let (mut app, track, path, _) = pending_large_take("copy-post-roll");
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         let range = Range::new(48_000, 60_000);
         app.engine.session_mut().edit.selection = range;
         app.run("edit.copy", json!({"tracks":[track]})).unwrap();
@@ -9452,7 +9486,7 @@ mod tests {
     #[test]
     fn cmd_period_while_stopped_keeps_the_selection() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("edit.select", json!({"tracks": ["Kick"], "start": 48_000, "end": 96_000})).unwrap();
         press_cmd_period(&mut app, egui::os::OperatingSystem::Mac);
         assert_eq!(app.engine.session().edit.selection, Range::new(48_000, 96_000));
@@ -9669,7 +9703,7 @@ mod tests {
         app.run("midi.new_clip", json!({"track": t.0, "start": 720_000, "end": 768_000})).unwrap();
         app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
         app.run("options.loop_record", json!({"value": true})).unwrap();
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
         app.run("edit.select", json!({"start": 192_000, "end": 384_000, "timeline": true})).unwrap();
         app.run("edit.select", json!({"tracks": [t.0], "start": 480_000, "end": 528_000, "exact": true})).unwrap();
@@ -9837,7 +9871,7 @@ mod tests {
             app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
             app.run("mix.record_arm", json!({"value": true})).unwrap();
             app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
-            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            app.engine.session_mut().edit.insertion_follows_playback = true;
             app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
             go(&mut app, "range");
             for step in steps {
@@ -9852,7 +9886,7 @@ mod tests {
     #[test]
     fn undo_after_an_unlinked_pass_that_changed_nothing_leaves_the_insertion_point() {
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
-        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.insertion_follows_playback = true;
         app.run("options.link_timeline_edit", json!({"value": false})).unwrap();
         app.run("edit.select", json!({"start": 48_000, "end": 96_000, "timeline": true})).unwrap();
         let point = json!({"track": "Kick", "param": "volume", "at": 48_000, "value": -6.0});

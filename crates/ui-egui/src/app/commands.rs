@@ -746,6 +746,13 @@ impl SoundApp {
         if let Some(why) = self.refused_while_opening(id) {
             return Err(why);
         }
+        // What waits for a take being recorded waits as well for a pass waiting for its input to be armed: it starts a
+        // take on a later frame. The engine doesn't know of that pass.
+        if self.record_arming.is_some() && matches!(id, "transport.play_selection" | "edit.play_timeline" | "transport.half_speed") {
+            let e = soundcraft_engine::EngineError::Disabled(id.to_owned(), "stop recording first".into());
+            self.show_command_error(id, &e);
+            return Err(self.ui.status.clone());
+        }
         if crate::export::is_detached(id) {
             self.settle_take_tail();
             self.finish_waiting_pass();
