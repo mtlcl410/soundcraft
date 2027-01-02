@@ -26,8 +26,9 @@ pub fn start(app: &mut SoundApp, params: &Value) -> bool {
         app.ui.say(crate::localization::text("Finish or cancel the freeze first").to_owned());
         return false;
     }
-    // Publication refuses to run during a take.
-    if app.engine.transport.recording {
+    // Publication refuses to run during a take, and a pass waiting for its input to be armed
+    // starts one on a later frame.
+    if app.engine.transport.recording || app.record_arming.is_some() {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
         return false;
     }
@@ -86,7 +87,7 @@ pub(crate) fn start_stems(app: &mut SoundApp, params: &Value, reply: std::sync::
         app.ui.say(crate::opening::wait_for_it().into());
         return Err(app.ui.status.clone());
     }
-    if app.engine.transport.recording {
+    if app.engine.transport.recording || app.record_arming.is_some() {
         app.ui.say(crate::localization::text("Finish recording before bouncing").to_owned());
         return Err(app.ui.status.clone());
     }
@@ -173,13 +174,15 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     }
     // Control commands run before this slice, but their transport requests are applied later
     // in the frame. Do not start a publication while a new take is about to be recorded, whether the
-    // request is a plain Record or a RecordInto that Return to Zero made of it.
+    // request is a plain Record or a RecordInto that Return to Zero made of it, or a pass waiting for
+    // its input to be armed, which starts on a later frame.
     if !publishing
-        && app
-            .engine
-            .transport_requests
-            .iter()
-            .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_)))
+        && (app.record_arming.is_some()
+            || app
+                .engine
+                .transport_requests
+                .iter()
+                .any(|r| matches!(r, soundcraft_engine::TransportRequest::Record | soundcraft_engine::TransportRequest::RecordInto(_))))
     {
         stop(app, "Finish or cancel the bounce before recording");
         return;

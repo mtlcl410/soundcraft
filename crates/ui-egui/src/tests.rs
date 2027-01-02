@@ -6829,6 +6829,33 @@ fn undo_of_a_stopped_group_move_gives_the_members_back_to_their_curves() {
     }
 }
 
+/// A pass waiting for its input to be armed starts a take on a later frame: a bounce is refused as during a take, and
+/// one already rendering when a pass begins to wait stops as for a Record in the queue.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_bounce_is_refused_or_stopped_while_a_pass_waits_to_be_armed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Mix.wav");
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let wait = |app: &mut SoundApp| {
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: app.armed_audio_inputs() });
+    };
+    wait(&mut app);
+    assert!(!crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 1024})));
+    assert!(app.bounce.is_none() && app.ui.status.contains("Finish recording"), "{}", app.ui.status);
+    app.ui.status.clear();
+    let (reply, _answer) = std::sync::mpsc::channel();
+    let stems = crate::bounce::start_stems(&mut app, &json!({"folder": dir.path(), "start": 0, "end": 1024}), reply);
+    assert!(stems.is_err_and(|e| e.contains("Finish recording")) && app.bounce.is_none(), "{}", app.ui.status);
+    // A bounce under way when a pass begins to wait.
+    app.record_arming = None;
+    assert!(crate::bounce::start(&mut app, &json!({"path": path, "start": 0, "end": 1024})), "{}", app.ui.status);
+    wait(&mut app);
+    crate::bounce::step(&mut app, &egui::Context::default());
+    assert!(app.bounce.is_none() && !path.exists(), "the bounce stops");
+    assert!(app.ui.status.contains("before recording"), "{}", app.ui.status);
+}
+
 /// A pass waiting for its input to be armed is given up by a Stop, a second Record, a new
 /// document, Cancel Record Take or Return to Zero queued in the same frame, before the frame
 /// retries the arming: it never starts.

@@ -114,13 +114,15 @@ impl Works {
 pub(crate) fn run(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
     // The browser has no threads. A take being recorded is placed in the session when it stops, an import
     // when it is read, a freeze when it is rendered, and a session being opened takes this one's place: none
-    // of them can wait for the command, so it runs the old way then.
+    // of them can wait for the command, so it runs the old way then; so does a pass waiting for its input to be armed,
+    // which starts a take on a later frame.
     let records = |r: &TransportRequest| matches!(r, TransportRequest::Record | TransportRequest::RecordInto(_));
     let now = cfg!(target_arch = "wasm32")
         || app.work.at_once
         || app.work.busy()
         || crate::bounce::publishing(app)
         || app.engine.transport.recording
+        || app.record_arming.is_some()
         || app.engine.transport_requests.iter().any(records)
         || app.freeze.is_some()
         || app.opening.pending()
@@ -339,6 +341,17 @@ mod tests {
         assert!(app.ui.announcement.contains("finished"), "{}", app.ui.announcement);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks[0].playlists == before.tracks[0].playlists);
+    }
+
+    /// A command asked for while a pass waits for its input to be armed runs at once, as during a take: the pass
+    /// starts a take on a later frame, which could not wait for a command in the background.
+    #[test]
+    fn a_long_command_runs_at_once_while_a_pass_waits_to_be_armed() {
+        let mut app = app_with_a_clip();
+        app.record_arming = Some(crate::WaitingPass { takes: Vec::new(), asked: None, from_stop: true, inputs: app.armed_audio_inputs() });
+        let answer = run(&mut app, "audiosuite.process", shift());
+        assert!(answer.is_ok_and(|v| !v.is_null()), "{}", app.ui.status);
+        assert!(!app.work.busy(), "nothing goes on in the background");
     }
 
     /// A freeze is stored once its render is done. A command asked for meanwhile runs at once, as during a take: in the
