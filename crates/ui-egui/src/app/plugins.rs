@@ -1219,15 +1219,21 @@ impl SoundApp {
         // A plugin window's edit while a punch is in its tail comes after the take, as an edit
         // made in the app does (`settle_take_tail_for`): a parameter it reported, and a state it
         // said changed (a preset chosen in its window) or that of a frozen track's plugin read once more (`take_settled`).
-        // The settle can wait up to about 2 s: the reports already read are still judged as of now, so
-        // a linked value's echo among them is not taken for a new edit after its guard ran out.
-        if !(reports.is_empty() && changed.is_empty()) && self.take_tail.is_some() {
+        // The settle can wait up to about 2 s: the reports already read are judged as of when they
+        // were read, so a linked value's echo among them is not taken for a new edit after its
+        // guard ran out. A long take that waits for the end of its post-roll (`defer`) is not
+        // settled: mixing doesn't need it, and it plays on, as for a mix command.
+        if !(reports.is_empty() && changed.is_empty()) && self.take_tail.as_ref().is_some_and(|t| !t.defer) {
             let read_at = self.clock_now();
             self.settle_take_tail();
             self.editor_reports_at = Some(read_at);
         }
         let Some(p) = &self.player else {
+            // (the settle doesn't take the player away; stored as without one, all the same)
             self.editor_reports_at = None;
+            if !reports.is_empty() {
+                self.store_editor_changes(reports, Vec::new());
+            }
             return;
         };
         let reported = reports.iter().map(|e| (e.0, e.1)).chain(changed.iter().copied());

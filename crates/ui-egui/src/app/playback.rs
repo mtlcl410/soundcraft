@@ -1478,7 +1478,7 @@ impl SoundApp {
         // The input also hands over what it captured only in its callbacks: the take waits, too,
         // until it holds the input that covers the punch end as the take is placed.
         // Loop Record waits as well: its last round reaches the input a round trip after Stop,
-        // and every finished round is kept whole (`punch_frames` counts them all).
+        // and every finished round is kept whole (`punch_frames_until` counts them all).
         // A MIDI-only pass records no audio take: nothing to wait for.
         let audio_punch = self.punch.is_some() && self.take_plan.as_ref().is_some_and(|p| p.takes.iter().any(|t| !t.bus));
         let rate = self.engine.session().sample_rate.as_f64();
@@ -12484,6 +12484,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         (clips, kept, app.ui.status.clone())
     }
+    /// A plugin window's edit while a long take waits for the end of its post-roll (`defer`) does not
+    /// settle it: the transport plays on and the take still waits, as for a mix command.
+    #[test]
+    fn a_plugin_edit_in_a_long_post_roll_leaves_the_take_waiting() {
+        let (mut app, track, file, _) = pending_large_take("post-roll-plugin-edit");
+        assert!(app.is_playing() && app.take_tail.as_ref().is_some_and(|tail| tail.defer));
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.changed_states_fixture = vec![(track, 0)];
+        app.editor_poll_due = true;
+        app.apply_editor_edits();
+        let waiting = app.take_tail.as_ref().is_some_and(|tail| tail.defer);
+        let playing = app.is_playing();
+        drop(app);
+        let _ = std::fs::remove_file(file);
+        assert!(waiting && playing, "waiting {waiting}, playing {playing}");
+    }
+
     /// The clips of a loop recording on `track`, round by round: with new playlists on, each
     /// round but the last is on a playlist of its own, in order, and the last is on the track's.
     fn round_clips(app: &SoundApp, track: TrackId) -> Vec<(Samples, Samples)> {
