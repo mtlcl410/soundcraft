@@ -82,7 +82,7 @@
 //! the oldest value still waiting.
 //!
 //! - The echo of thru is dropped before it is played, sent on or recorded. Thru's release of a
-//!   key the clips struck again while Thru held it (or of a pedal they put down meanwhile) goes
+//!   key the clips struck again while Thru held it (or of a pedal both put down) goes
 //!   out as the clips' own: the device sounded their note up to it, so its echo ends that note.
 //! - The echo of the clips is marked ([`LiveMidi::echo`]): the track whose MIDI output is that
 //!   device and channel neither plays nor records it (it is its own playback), while another

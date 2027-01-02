@@ -1450,7 +1450,7 @@ fn the_release_that_ends_a_key_the_clips_struck_while_thru_held_it_echoes_as_the
     assert_eq!(release.as_slice(), [(0x80, 0, true)], "it ends the clips' note there, as their echo: {back:?}");
 }
 
-/// The same with the sustain pedal: the clips put it down while Thru holds it down, and the
+/// The same with the sustain pedal: the clips and Thru both put it down, in either order, and the
 /// player's pedal up, which lifts it at last, comes back as the clips' echo.
 #[test]
 fn the_pedal_up_that_lifts_a_pedal_the_clips_put_down_while_thru_held_it_echoes_as_the_clips() {
@@ -1468,25 +1468,35 @@ fn the_pedal_up_that_lifts_a_pedal_the_clips_put_down_while_thru_held_it_echoes_
     let feed = Arc::new(MidiFeed::default());
     let syn = feed.ports().assign("SYN");
     feed.attach_thru(std::thread::current());
-    let mut port = active_port(0, false);
-    port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("SYN");
-    port.echo = Some(feed.clone());
     let stats = Stats::default();
-    send_thru_on("SYN", &mut port, &[0xB0, 64, 127], &feed, &stats, None);
-    for ms in 0..700 {
-        port.poll("SYN", base + Duration::from_millis(ms), &s, &view, &stats, &mut Vec::new());
+    // Thru first, then the clips; or the clips first, with Thru's pedal down while they hold it.
+    for (thru_at, clips_first) in [(0, false), (300, true)] {
+        let mut port = active_port(0, false);
+        port.routes[0].as_mut().unwrap().encoder = crate::track_midi::TrackMidi::boxed("SYN");
+        port.echo = Some(feed.clone());
+        for ms in 0..700 {
+            if ms == thru_at {
+                send_thru_on("SYN", &mut port, &[0xB0, 64, 127], &feed, &stats, None);
+            }
+            port.poll("SYN", base + Duration::from_millis(ms), &s, &view, &stats, &mut Vec::new());
+        }
+        send_thru_on("SYN", &mut port, &[0xB0, 64, 0], &feed, &stats, None);
+        let sent: Vec<_> = port.link.take().unwrap().messages.into_iter().map(|(_, m)| m).filter(|m| m.get(1) == Some(&64)).collect();
+        assert_eq!(sent, [vec![0xB0, 64, 127], vec![0xB0, 64, 127], vec![0xB0, 64, 0]], "clips first: {clips_first}");
+        let back: Vec<_> = sent
+            .iter()
+            .map(|m| {
+                feed.receive(syn, m);
+                std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.data2, e.echo)).collect::<Vec<_>>()
+            })
+            .collect();
+        let down = if clips_first { [vec![(127, true)], vec![]] } else { [vec![], vec![(127, true)]] };
+        assert_eq!(
+            back,
+            [down[0].clone(), down[1].clone(), vec![(0, true)]],
+            "Thru's pedal down is dropped; the pedal up is the clips': clips first: {clips_first}"
+        );
     }
-    send_thru_on("SYN", &mut port, &[0xB0, 64, 0], &feed, &stats, None);
-    let sent: Vec<_> = port.link.take().unwrap().messages.into_iter().map(|(_, m)| m).filter(|m| m.get(1) == Some(&64)).collect();
-    assert_eq!(sent, [vec![0xB0, 64, 127], vec![0xB0, 64, 127], vec![0xB0, 64, 0]]);
-    let back: Vec<_> = sent
-        .iter()
-        .map(|m| {
-            feed.receive(syn, m);
-            std::iter::from_fn(|| feed.next()).map(|(_, e)| (e.data2, e.echo)).collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(back, [vec![], vec![(127, true)], vec![(0, true)]], "Thru's pedal down is dropped; the pedal up is the clips'");
 }
 
 /// Two keyboards hold one key on a port that is a keyboard too (one of the two). Its release may

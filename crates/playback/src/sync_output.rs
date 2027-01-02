@@ -460,8 +460,9 @@ struct Port<C> {
     /// the clips' note until Thru lets go of it: that Note-Off goes out as the clips' own, so that
     /// on a port that is also an input its echo ends the clips' note there, as their echo.
     clips_struck: [u128; 16],
-    /// The channels of [`Self::thru_pedal`] where the clips put the pedal down while Thru held it
-    /// down (bit `c`): Thru's pedal up there goes out as the clips' own, as for [`Self::clips_struck`].
+    /// The channels of [`Self::thru_pedal`] where the clips and Thru both put the pedal down, in
+    /// either order (bit `c`): the clips' pedal up is held back while Thru holds it, so Thru's
+    /// pedal up there goes out as the clips' own, as for [`Self::clips_struck`].
     clips_pedal: u16,
 }
 /// The channel and key of a Note-Off (or Note-On at velocity 0).
@@ -778,6 +779,11 @@ fn send_thru_on<C: SyncPort>(name: &str, p: &mut Port<C>, msg: &[u8], feed: &Mid
     } else if let Some((channel, down)) = pedal(msg) {
         if down {
             p.thru_pedal |= 1 << channel;
+            // The clips hold the pedal down here already: their pedal up is held back from now
+            // on, and Thru's lifts it for them too.
+            if p.routes.iter().flatten().any(|r| r.encoder.holds_pedal(channel)) {
+                p.clips_pedal |= 1 << channel;
+            }
         } else {
             p.thru_pedal &= !(1 << channel);
             if p.clips_pedal & (1 << channel) != 0 {
