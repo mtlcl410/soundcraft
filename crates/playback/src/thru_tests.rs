@@ -188,12 +188,15 @@ fn a_second_track_on_the_destination_keeps_the_notes_another_leaves() {
 }
 
 #[test]
-fn an_instrument_track_mute_is_for_its_audio_and_does_not_stop_thru() {
+fn an_instrument_track_mute_stops_thru_as_it_stops_the_clips_midi_output() {
     let (mut s, names) = (session(), names());
     let t = track(&mut s, TrackKind::Instrument, "PC1X", 0);
-    s.track_mut(t).unwrap().mixer.mute = true;
     let mut thru = Thru::default();
     assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100)]).len(), 1);
+    // Muted while the key is held: the note ends, and nothing more goes out.
+    s.track_mut(t).unwrap().mixer.mute = true;
+    assert_eq!(follow(&mut thru, &s, &names).len(), 1, "the held note ends");
+    assert!(play(&mut thru, &s, &names, &[ev(0, 0x90, 62, 100)]).is_empty());
 }
 
 #[test]
@@ -251,7 +254,8 @@ fn channel_mode_messages_end_what_the_sending_input_holds_and_are_not_sent_on() 
     assert!(thru.holds());
     let mut wire = play(&mut thru, &s, &names, &[ev(1, 0xB3, 123, 0)]);
     wire.sort();
-    assert_eq!(wire, [w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0x80, 62, 0]), w("PC1X", &[0xB0, 64, 0])]);
+    assert_eq!(wire, [w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0x80, 62, 0])], "All Notes Off leaves the pedal down");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(1, 0xB3, 120, 0)]), [w("PC1X", &[0xB0, 64, 0])], "All Sound Off lifts it");
     assert!(!thru.holds());
     // The mode messages never reach the device, whoever sends them.
     for controller in [120, 121, 122, 123, 124, 125, 126, 127] {
@@ -337,4 +341,175 @@ fn looking_up_outputs_allocates_nothing_whatever_the_flags_say() {
     });
     assert_eq!((memory.count_total, memory.count_current), (0, 0));
     assert_eq!(MidiOutput::all(&s.edit).count(), 1);
+}
+
+/// A control back at rest that may be a late echo (marked as an echo) brings back to rest only
+/// what its port and channel moved, once; the same from a port that moved nothing goes nowhere.
+#[test]
+fn a_control_back_at_rest_that_may_be_an_echo_goes_only_where_its_port_moved_it() {
+    let (mut s, names) = (session(), names());
+    let t = track(&mut s, TrackKind::Midi, "PC1X", 2);
+    let mut thru = Thru::default();
+    let late = |port, status, data1, data2| LiveMidi { echo: true, ..ev(port, status, data1, data2) };
+    let wire = play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100), ev(0, 0xB0, 1, 90), ev(0, 0xD0, 50, 0), ev(0, 0xD0, 0, 0)]);
+    assert_eq!(wire.len(), 4);
+    let wire = play(
+        &mut thru,
+        &s,
+        &names,
+        &[late(1, 0xE0, 0, 64), late(0, 0xB0, 66, 0), late(0, 0xD0, 0, 0), late(0, 0xE0, 0, 64), late(0, 0xB0, 1, 0), late(0, 0xE0, 0, 64)],
+    );
+    assert_eq!(wire, [w("PC1X", &[0xE2, 0, 64]), w("PC1X", &[0xB2, 1, 0])], "the bend and the wheel the keys moved, once each");
+    // A track that no longer plays the keys is not brought back to rest by them.
+    play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100)]);
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(play(&mut thru, &s, &names, &[late(0, 0xE0, 0, 64)]).is_empty());
+}
+
+/// Some keyboards send All Notes Off when their last key comes up. It ends their own notes and
+/// leaves their pedal down; it is not sent on, so the other keyboard's notes and the clips' on
+/// that channel go on.
+#[test]
+fn a_keyboards_all_notes_off_ends_only_its_own_notes() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 0);
+    let (note_off, pedal_up) = (w("PC1X", &[0x80, 60, 0]), w("PC1X", &[0xB0, 64, 0]));
+    for (mode, sent) in [(123, vec![note_off.clone()]), (120, vec![note_off, pedal_up.clone()]), (121, vec![pedal_up]), (122, vec![])] {
+        let mut thru = Thru::default();
+        play(&mut thru, &s, &names, &[ev(0, 0x90, 60, 100), ev(1, 0x90, 64, 100), ev(0, 0xB0, 64, 127)]);
+        assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, mode, 0)]), sent, "controller {mode}");
+        assert_eq!(play(&mut thru, &s, &names, &[ev(1, 0x80, 64, 0)]), [w("PC1X", &[0x80, 64, 0])], "the pads let go later");
+    }
+}
+
+/// The user's Stop ends what arrived up to it; a key pressed after it, which the worker sent on
+/// before it heard of the Stop, stays held until its own release.
+#[test]
+fn a_stop_ends_only_what_arrived_before_it() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    let mut wire = Wire::new();
+    let mut send = |d: &str, m: &[u8]| wire.push((d.to_owned(), m.to_vec()));
+    thru.route(&s, &names, 0, &ev(0, 0x90, 60, 100), 100, &mut send);
+    thru.route(&s, &names, 0, &ev(0, 0x90, 62, 100), 300, &mut send);
+    thru.release_before(200, &mut send);
+    assert_eq!(wire[2..], [w("SYN", &[0x80, 60, 0])]);
+    assert!(thru.holds(), "the key pressed after the Stop");
+}
+
+/// Reset All Controllers from a keyboard lifts its pedal and brings back to rest the wheel,
+/// expression and pressure it moved, on the destinations it still reaches. A control another
+/// keyboard holds off rest there stays, and so do that keyboard's own.
+#[test]
+fn reset_all_controllers_brings_back_what_the_keyboard_moved() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    let keys = [(0xE0, 0, 80), (0xB0, 1, 40), (0xB0, 11, 20), (0xB0, 7, 50), (0xD0, 30, 0), (0xA0, 60, 30), (0xB0, 64, 127)];
+    let pads = [(0xB0, 66, 127), (0xB0, 1, 100)];
+    let mut events: Vec<LiveMidi> = keys.iter().map(|&(st, a, b)| ev(0, st, a, b)).collect();
+    events.extend(pads.iter().map(|&(st, a, b)| ev(1, st, a, b)));
+    events.push(ev(0, 0x90, 60, 100));
+    play(&mut thru, &s, &names, &events);
+    let mut wire = play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]);
+    wire.sort();
+    let mut want =
+        vec![w("SYN", &[0xA0, 60, 0]), w("SYN", &[0xB0, 11, 127]), w("SYN", &[0xB0, 64, 0]), w("SYN", &[0xD0, 0]), w("SYN", &[0xE0, 0, 64])];
+    want.sort();
+    assert_eq!(wire, want, "not the mod wheel Pads holds, nor the volume");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0x80, 60, 0)]), [w("SYN", &[0x80, 60, 0])], "the note was not ended");
+    let mut wire = play(&mut thru, &s, &names, &[ev(1, 0xB0, 121, 0)]);
+    wire.sort();
+    assert_eq!(wire, [w("SYN", &[0xB0, 1, 0]), w("SYN", &[0xB0, 66, 0])], "Pads' own");
+}
+
+/// Reset All Controllers from a keyboard is not sent on, so Thru brings back what that keyboard moved on the
+/// device. What another keyboard moved there stays, and so does the volume, as the message leaves it.
+#[test]
+fn a_keyboards_reset_brings_back_what_it_moved_itself() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "PC1X", 4);
+    let mut thru = Thru::default();
+    let moved = [ev(0, 0xE0, 0, 100), ev(0, 0xD0, 80, 0), ev(0, 0xA0, 60, 50), ev(0, 0xB0, 1, 90), ev(0, 0xB0, 11, 40), ev(0, 0xB0, 66, 127)];
+    play(&mut thru, &s, &names, &moved);
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 7, 50), ev(1, 0xB0, 2, 70), ev(1, 0xB0, 67, 127)]);
+    let reset = [ev(0, 0xB0, 121, 0)];
+    assert_eq!(
+        play(&mut thru, &s, &names, &reset),
+        [
+            w("PC1X", &[0xE4, 0, 64]),
+            w("PC1X", &[0xD4, 0]),
+            w("PC1X", &[0xA4, 60, 0]),
+            w("PC1X", &[0xB4, 1, 0]),
+            w("PC1X", &[0xB4, 11, 127]),
+            w("PC1X", &[0xB4, 66, 0]),
+        ]
+    );
+    assert!(play(&mut thru, &s, &names, &reset).is_empty(), "they are at rest now");
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 11, 40), ev(0, 0xB0, 11, 127)]);
+    assert!(play(&mut thru, &s, &names, &reset).is_empty(), "the player brought the expression back");
+}
+
+/// Stop ends the notes and the pedal, not the wheels: a keyboard's Reset All Controllers after it
+/// still brings back what that keyboard moved.
+#[test]
+fn a_reset_after_stop_still_brings_back_what_the_keyboard_moved() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(0, 0xE0, 0, 100), ev(0, 0xB0, 1, 90), ev(0, 0xB0, 64, 127)]);
+    let mut wire = Wire::new();
+    thru.release_all(&mut |d, m| wire.push((d.to_owned(), m.to_vec())));
+    assert_eq!(wire, [w("SYN", &[0xB0, 64, 0])]);
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xE0, 0, 64]), w("SYN", &[0xB0, 1, 0])]);
+}
+
+/// A keyboard that moved the same control but no longer reaches the destination (its track
+/// disarmed here) holds nothing there: the other keyboard's Reset All Controllers brings it back.
+#[test]
+fn a_reset_is_not_held_back_by_a_keyboard_that_no_longer_reaches_the_device() {
+    let (mut s, names) = (session(), names());
+    let keys = track(&mut s, TrackKind::Midi, "SYN", 0);
+    let pads = track(&mut s, TrackKind::Midi, "SYN", 0);
+    s.track_mut(keys).unwrap().mixer.input = Route::Hardware("MIDI:*:Keys".into());
+    s.track_mut(pads).unwrap().mixer.input = Route::Hardware("MIDI:*:Pads".into());
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(1, 0xB0, 1, 50)]);
+    s.track_mut(pads).unwrap().mixer.record_arm = false;
+    assert!(follow(&mut thru, &s, &names).is_empty());
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 90)]);
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xB0, 1, 0])]);
+}
+
+/// A keyboard that brings a control back to rest while it does not reach the device (its track
+/// disarmed) no longer holds it there when it reaches again: the other keyboard's reset brings
+/// the control back.
+#[test]
+fn a_control_put_back_while_away_no_longer_holds_back_a_reset() {
+    let (mut s, names) = (session(), names());
+    let keys = track(&mut s, TrackKind::Midi, "SYN", 0);
+    let pads = track(&mut s, TrackKind::Midi, "SYN", 0);
+    s.track_mut(keys).unwrap().mixer.input = Route::Hardware("MIDI:*:Keys".into());
+    s.track_mut(pads).unwrap().mixer.input = Route::Hardware("MIDI:*:Pads".into());
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(1, 0xB0, 1, 50)]);
+    s.track_mut(pads).unwrap().mixer.record_arm = false;
+    assert!(play(&mut thru, &s, &names, &[ev(1, 0xB0, 1, 0)]).is_empty());
+    s.track_mut(pads).unwrap().mixer.record_arm = true;
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 90)]);
+    assert_eq!(play(&mut thru, &s, &names, &[ev(0, 0xB0, 121, 0)]), [w("SYN", &[0xB0, 1, 0])]);
+}
+
+/// A control back at rest that may be a late echo leaves the control where another keyboard that
+/// still reaches the destination holds it off rest, as Reset All Controllers does.
+#[test]
+fn a_control_back_at_rest_that_may_be_an_echo_leaves_what_another_keyboard_holds() {
+    let (mut s, names) = (session(), names());
+    track(&mut s, TrackKind::Midi, "SYN", 0);
+    let mut thru = Thru::default();
+    play(&mut thru, &s, &names, &[ev(0, 0xB0, 1, 90), ev(1, 0xB0, 1, 40)]);
+    let late = LiveMidi { echo: true, ..ev(0, 0xB0, 1, 0) };
+    assert!(play(&mut thru, &s, &names, &[late]).is_empty(), "Pads still holds the wheel");
+    assert_eq!(play(&mut thru, &s, &names, &[ev(1, 0xB0, 121, 0)]), [w("SYN", &[0xB0, 1, 0])], "Pads' own reset brings it back");
 }
