@@ -881,6 +881,8 @@ struct TakeEnd {
     /// No Stop the user asked for ended the pass (the device went, the disk failed, the session
     /// closes): every loop pass it reached is kept.
     unasked: bool,
+    /// What the pass does with a take that would change an edit-locked clip.
+    over_edit_locked: soundcraft_engine::io::OverEditLocked,
     /// Stop moved the selection along before the take was placed: the edit and timeline selections of the pass, and where
     /// they went.
     followed: Option<((Range, Range), Range)>,
@@ -984,6 +986,18 @@ pub struct SoundApp {
     /// back before it later: the pass ran through its range, so a take it couldn't read waits.
     punch_reached: bool,
     recorder_failed: bool,
+    /// The input opened first with the output (at launch, Apply or Reconnect) and the system
+    /// default input has not been checked against it since: with no input chosen, the first record
+    /// or monitor reopens the input when the default is another device now (see
+    /// `SoundApp::recheck_default_input`).
+    default_input_unchecked: bool,
+    /// The tuner, shown with no track or take asking, has looked at that default for itself: it
+    /// does not ask again while it is shown, and the record's check stays due
+    /// (`default_input_unchecked`).
+    default_input_tuner_checked: bool,
+    /// What the status line said for want of an audio input, to go once an input opens (see
+    /// `SoundApp::input_back`).
+    input_problem: Option<String>,
     /// When the audio devices were last reopened automatically after a device reset, so a device
     /// that keeps resetting is left to the user (see `SoundApp::reopen_after_reset`). Cleared by
     /// a user's open (Apply, Reconnect).
@@ -1064,6 +1078,11 @@ pub struct SoundApp {
     pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// The edit selection as it stood when Pause was pressed, before Insertion Follows Playback
+    /// could turn it into a point. A resume plays this range (its loop or end), not the point.
+    /// A locate that keeps the pause on the current selection sets it to that selection.
+    /// It matters only while the engine reports the transport as paused.
+    paused_play_range: Option<Range>,
     /// This pass must leave the edit selection alone when it stops.
     auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).
@@ -1120,6 +1139,11 @@ pub struct SoundApp {
     copy_to_send_status: Option<String>,
     /// What the last save said about plugin settings it couldn't read, taken off the status line by one that reads them.
     save_note: Option<String>,
+    /// The last unread-settings notice from a stems export. A later successful
+    /// export may clear it only if nothing else has been announced since.
+    stems_note: Option<(u64, String)>,
+    /// Unread plugin names held for the completion of a background Bounce Mix.
+    bounce_settings_warning: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.
